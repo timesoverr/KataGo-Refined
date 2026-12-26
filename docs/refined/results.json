@@ -1,0 +1,283 @@
+{
+  "upstream": "7c2d949c89872bcb040e8ee1189cd3193ee4a3bb",
+  "source_commit": "45e1a4554e8604ac79f73ca8e13983062ac90c24",
+  "definition": "One comparison per upstream/refined pair on the same backend. Fixed batches of 1 to 8. Returned values are float32.",
+  "source_inventory": {
+    "originalSha256": "a9e1f5c4ba92b8dd0b163fbbb2bc3499875240b8331250050eda70b08ddb4b87",
+    "revision": "7c2d949c89872bcb040e8ee1189cd3193ee4a3bb",
+    "files": 1964,
+    "original_files": 1952,
+    "changed_source": 117,
+    "added_source": 12,
+    "changed_tests": 7,
+    "preserved_files": 1828,
+    "engine_before": [
+      129479,
+      102822,
+      5108199,
+      3416456
+    ],
+    "engine_after": [
+      110098,
+      87375,
+      4427627,
+      2950332
+    ],
+    "groups": {
+      "book": [
+        [
+          4744,
+          3784,
+          198999,
+          133276
+        ],
+        [
+          4361,
+          3498,
+          183186,
+          121550
+        ]
+      ],
+      "command": [
+        [
+          24554,
+          19045,
+          969100,
+          640778
+        ],
+        [
+          19943,
+          16504,
+          818948,
+          570667
+        ]
+      ],
+      "core": [
+        [
+          9903,
+          7685,
+          304604,
+          211317
+        ],
+        [
+          9700,
+          7492,
+          302278,
+          209082
+        ]
+      ],
+      "dataio": [
+        [
+          5686,
+          4585,
+          207025,
+          139640
+        ],
+        [
+          4964,
+          3944,
+          189642,
+          126371
+        ]
+      ],
+      "distributed": [
+        [
+          1727,
+          1461,
+          67711,
+          48285
+        ],
+        [
+          1698,
+          1432,
+          67328,
+          47912
+        ]
+      ],
+      "game": [
+        [
+          5874,
+          4403,
+          219626,
+          130761
+        ],
+        [
+          5042,
+          3735,
+          194477,
+          113083
+        ]
+      ],
+      "main.cpp": [
+        [
+          363,
+          318,
+          13543,
+          11006
+        ],
+        [
+          316,
+          272,
+          11665,
+          9498
+        ]
+      ],
+      "main.h": [
+        [
+          82,
+          69,
+          4146,
+          3405
+        ],
+        [
+          82,
+          69,
+          4146,
+          3405
+        ]
+      ],
+      "neuralnet": [
+        [
+          56375,
+          45491,
+          2269432,
+          1512811
+        ],
+        [
+          45585,
+          35986,
+          1880407,
+          1226063
+        ]
+      ],
+      "program": [
+        [
+          7926,
+          6375,
+          361000,
+          257745
+        ],
+        [
+          7508,
+          5970,
+          323844,
+          228038
+        ]
+      ],
+      "search": [
+        [
+          12245,
+          9606,
+          493013,
+          327432
+        ],
+        [
+          10899,
+          8473,
+          451706,
+          294663
+        ]
+      ]
+    }
+  },
+  "fixed_batches": {
+    "cuda": {
+      "bytes": 6877440,
+      "sha256_both": "22511e91fbc02b01efe6aaa6a9ec0b5baf974b93f66649af3bc28ddcf382389b",
+      "calls": 960,
+      "rows": 4320,
+      "float32_values": 1719360
+    },
+    "opencl": {
+      "bytes": 6877440,
+      "sha256_both": "f6e9e86b33fe0437e8b3d83c5a6f0b48cd5bf75b5e1a79508c9c196329404e22",
+      "calls": 960,
+      "rows": 4320,
+      "float32_values": 1719360
+    },
+    "eigen": {
+      "bytes": 3438720,
+      "sha256_both": "861cd23d634b6081773d78ac3d96ab0dc1b513a2a668f5f8a52dac2702082da5",
+      "calls": 480,
+      "rows": 2160,
+      "float32_values": 859680
+    },
+    "ort": {
+      "bytes": 3438720,
+      "sha256_both": "1e0312996210f7faae05f6d375bbb907f96e30d2fb9293294af3936af7b8768a",
+      "calls": 480,
+      "rows": 2160,
+      "float32_values": 859680
+    }
+  },
+  "reference_summary": {
+    "eigen": {
+      "checked": 20,
+      "both_pass": 20,
+      "single_matching": 20,
+      "all_printed_margins_matching": 20
+    },
+    "opencl": {
+      "checked": 20,
+      "both_pass": 20,
+      "single_matching": 20,
+      "all_printed_margins_matching": 20
+    },
+    "cuda-fp32": {
+      "checked": 20,
+      "both_pass": 20,
+      "single_matching": 20,
+      "all_printed_margins_matching": 7
+    },
+    "cuda-fp16": {
+      "checked": 20,
+      "both_pass": 20,
+      "single_matching": 20,
+      "all_printed_margins_matching": 8
+    },
+    "ort-fp32": {
+      "checked": 20,
+      "both_pass": 20,
+      "single_matching": 20,
+      "all_printed_margins_matching": 12
+    }
+  },
+  "sgfs": [
+    {
+      "name": "19-Japanese",
+      "visits": 96,
+      "model": "g170-b6c96-s175395328-d26788732.bin.gz",
+      "moves": 252,
+      "score": "W+4.5",
+      "sha256": "a0b5484d4aeb082b06dbdcedb99f4fa68c1958f880a1ffe97d944fed1d77175f",
+      "sgfReloaded": true
+    },
+    {
+      "name": "19-Chinese",
+      "visits": 96,
+      "model": "g170-b6c96-s175395328-d26788732.bin.gz",
+      "moves": 292,
+      "score": "W+8.5",
+      "sha256": "c488d1564bacca606e9865971ce1fc64d0fc3ae5451a0bcc83c42d6170b934d2",
+      "sgfReloaded": true
+    },
+    {
+      "name": "13-AGA",
+      "visits": 80,
+      "model": "b7c96h3tfrs-test5-cnorm.bin.gz",
+      "moves": 139,
+      "score": "W+16.5",
+      "sha256": "130c3bd5119200699d40cc77b802ac7c4ca8c8eed14c7cf58e687dbcca01cc1f",
+      "sgfReloaded": true
+    },
+    {
+      "name": "19-Chinese-1024",
+      "visits": 1024,
+      "model": "g170-b6c96-s175395328-d26788732.bin.gz",
+      "moves": 299,
+      "score": "B+15.5",
+      "sha256": "a3b62173b7a03cfff0a5b6ee0004b38850011b41919f7d6a6fa2132f436675c1",
+      "sgfReloaded": true
+    }
+  ]
+}

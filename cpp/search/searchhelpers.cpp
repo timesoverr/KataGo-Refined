@@ -181,8 +181,7 @@ std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thre
 
     double maxValue = 0.0;
     for(int i = 0; i<policySize; i++) {
-      double prob = noisedPolicyProbs[i];
-      if(prob > maxValue)
+      if(double prob = noisedPolicyProbs[i]; prob > maxValue)
         maxValue = prob;
     }
     testAssert(maxValue > 0.0);
@@ -218,8 +217,7 @@ std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thre
       double policySum = 0.0;
       for(Loc loc = 0; loc<Board::MAX_ARR_SIZE; loc++) {
         if((rootBoard.isOnBoard(loc) || loc == Board::PASS_LOC) && avoidMoveUntilByLoc[loc] <= 0) {
-          int pos = getPos(loc);
-          if(noisedPolicyProbs[pos] > 0) {
+          if(int pos = getPos(loc); noisedPolicyProbs[pos] > 0) {
             policySum += noisedPolicyProbs[pos];
           }
         }
@@ -237,8 +235,7 @@ std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thre
   //Move a small amount of policy to the hint move, around the same level that noising it would achieve
   if(rootHintLoc != Board::NULL_LOC) {
     const float propToMove = 0.02f;
-    int pos = getPos(rootHintLoc);
-    if(noisedPolicyProbs[pos] >= 0) {
+    if(int pos = getPos(rootHintLoc); noisedPolicyProbs[pos] >= 0) {
       double amountToMove = 0.0;
       for(int i = 0; i<policySize; i++) {
         if(noisedPolicyProbs[i] >= 0) {
@@ -351,8 +348,7 @@ void Search::computeRootSymRepresentativeLocs() {
       continue;
     rootSymRepresentativeLoc[loc] = Board::NULL_LOC;
     for(int symmetry: rootSymmetries) {
-      Loc symLoc = SymmetryHelpers::getSymLoc(loc, rootBoard, symmetry);
-      if(!rootSymDupLoc[symLoc]) {
+      if(Loc symLoc = SymmetryHelpers::getSymLoc(loc, rootBoard, symmetry); !rootSymDupLoc[symLoc]) {
         rootSymRepresentativeLoc[loc] = symLoc;
         break;
       }
@@ -435,10 +431,7 @@ double Search::getEndingWhiteScoreBonus(const SearchNode& parent, Loc moveLoc) c
     }
   }
 
-  if(rootPla == P_WHITE)
-    return extraRootPoints;
-  else
-    return -extraRootPoints;
+  return rootPla == P_WHITE ? extraRootPoints : -extraRootPoints;
 }
 
 //Hack to encourage well-behaved dame filling behavior under territory scoring
@@ -469,8 +462,7 @@ bool Search::shouldSuppressPass(const SearchNode* n) const {
     const SearchNode* child = childPointer.getIfAllocated();
     if(child == NULL)
       break;
-    Loc moveLoc = childPointer.getMoveLocRelaxed();
-    if(moveLoc == Board::PASS_LOC) {
+    if(Loc moveLoc = childPointer.getMoveLocRelaxed(); moveLoc == Board::PASS_LOC) {
       passNode = child;
       passEdgeVisits = childPointer.getEdgeVisits();
       break;
@@ -515,8 +507,7 @@ bool Search::shouldSuppressPass(const SearchNode* n) const {
     bool oppOwned = plaOwnership < -extreme;
     bool adjToPlaOwned = false;
     for(int j = 0; j<4; j++) {
-      Loc adj = moveLoc + rootBoard.adj_offsets[j];
-      if(rootBoard.isOnBoard(adj)) {
+      if(Loc adj = moveLoc + rootBoard.adj_offsets[j]; rootBoard.isOnBoard(adj)) {
         int adjPos = NNPos::locToPos(adj,rootBoard.x_size,nnXLen,nnYLen);
         double adjPlaOwnership = rootPla == P_WHITE ? whiteOwnerMap[adjPos] : -whiteOwnerMap[adjPos];
         if(adjPlaOwnership > extreme) {

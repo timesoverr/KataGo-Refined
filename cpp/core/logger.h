@@ -26,8 +26,8 @@ class Logger {
   Logger(const Logger& other) = delete;
   Logger& operator=(const Logger& other) = delete;
 
-  bool isLoggingToStdout() const;
-  bool isLoggingToStderr() const;
+  bool isLoggingToStdout() const { return logToStdout; }
+  bool isLoggingToStderr() const { return logToStderr; }
 
   void addOStream(std::ostream& out, bool afterCreation = true); // User responsible for cleaning up the ostream, logger does not take ownership
   void addFile(const std::string& file, bool afterCreation = true);
@@ -48,16 +48,16 @@ class Logger {
   bool logToStdout;
   bool logToStderr;
   bool logTime;
-  std::string header;
+  std::string header{};
 
   //------------
 
-  std::vector<std::ostream*> ostreams;
-  std::vector<std::ofstream*> files;
-  std::vector<LogBuf*> logBufs;
-  std::mutex mutex;
+  std::vector<std::ostream*> ostreams{};
+  std::vector<std::ofstream*> files{};
+  std::vector<LogBuf*> logBufs{};
+  std::mutex mutex{};
 
-  bool isDisabled;
+  bool isDisabled = false;
 
   void write(const std::string& str, bool endLine);
   void writeLocked(const std::string& str, bool endLine, std::ostream& out, const time_t& time);

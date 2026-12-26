@@ -2,6 +2,7 @@
 
 #include "core/os.h"
 #include "core/mainargs.h"
+#include "command/commandline.h"
 
 #ifdef NO_GIT_REVISION
 #define GIT_REVISION "<omitted>"
@@ -81,131 +82,84 @@ runsekitrainwritetests : Run some tests involving seki train output
 }
 
 static int handleSubcommand(const string& subcommand, const vector<string>& args) {
-  vector<string> subArgs(args.begin()+1,args.end());
-  if(subcommand == "analysis")
-    return MainCmds::analysis(subArgs);
-  else if(subcommand == "benchmark")
-    return MainCmds::benchmark(subArgs);
-  else if(subcommand == "benchmarknn")
-    return MainCmds::benchmarknn(subArgs);
-  else if(subcommand == "contribute")
-    return MainCmds::contribute(subArgs);
-  else if(subcommand == "evalsgf")
-    return MainCmds::evalsgf(subArgs);
-  else if(subcommand == "gatekeeper")
-    return MainCmds::gatekeeper(subArgs);
-  else if(subcommand == "genconfig")
-    return MainCmds::genconfig(subArgs,args[0]);
-  else if(subcommand == "gtp")
-    return MainCmds::gtp(subArgs);
-  else if(subcommand == "tuner")
-    return MainCmds::tuner(subArgs);
-  else if(subcommand == "match")
-    return MainCmds::match(subArgs);
-  else if(subcommand == "selfplay")
-    return MainCmds::selfplay(subArgs);
-  else if(subcommand == "testgpuerror")
-    return MainCmds::testgpuerror(subArgs);
-  else if(subcommand == "testbackendreference")
-    return MainCmds::testbackendreference(subArgs);
-  else if(subcommand == "dumponnx")
-    return MainCmds::dumponnx(subArgs);
-  else if(subcommand == "runtests")
-    return MainCmds::runtests(subArgs);
-  else if(subcommand == "runnnlayertests")
-    return MainCmds::runnnlayertests(subArgs);
-  else if(subcommand == "runnnontinyboardtest")
-    return MainCmds::runnnontinyboardtest(subArgs);
-  else if(subcommand == "runnnsymmetriestest")
-    return MainCmds::runnnsymmetriestest(subArgs);
-  else if(subcommand == "runownershiptests")
-    return MainCmds::runownershiptests(subArgs);
-  else if(subcommand == "runoutputtests")
-    return MainCmds::runoutputtests(subArgs);
-  else if(subcommand == "runsearchtests")
-    return MainCmds::runsearchtests(subArgs);
-  else if(subcommand == "runsearchtestsv3")
-    return MainCmds::runsearchtestsv3(subArgs);
-  else if(subcommand == "runsearchtestsv8")
-    return MainCmds::runsearchtestsv8(subArgs);
-  else if(subcommand == "runsearchtestsv9")
-    return MainCmds::runsearchtestsv9(subArgs);
-  else if(subcommand == "runselfplayinittests")
-    return MainCmds::runselfplayinittests(subArgs);
-  else if(subcommand == "runselfplayinitstattests")
-    return MainCmds::runselfplayinitstattests(subArgs);
-  else if(subcommand == "runsekitrainwritetests")
-    return MainCmds::runsekitrainwritetests(subArgs);
-  else if(subcommand == "runnnonmanyposestest")
-    return MainCmds::runnnonmanyposestest(subArgs);
-  else if(subcommand == "runnnbatchingtest")
-    return MainCmds::runnnbatchingtest(subArgs);
-  else if(subcommand == "runtinynntests")
-    return MainCmds::runtinynntests(subArgs);
-  else if(subcommand == "runnnevalcanarytests")
-    return MainCmds::runnnevalcanarytests(subArgs);
-  else if(subcommand == "runonnxmodelfiletests")
-    return MainCmds::runonnxmodelfiletests(subArgs);
-  else if(subcommand == "runconfigtests")
-    return MainCmds::runconfigtests(subArgs);
-  else if(subcommand == "samplesgfs")
-    return MainCmds::samplesgfs(subArgs);
-  else if(subcommand == "dataminesgfs")
-    return MainCmds::dataminesgfs(subArgs);
-  else if(subcommand == "genbook")
-    return MainCmds::genbook(subArgs);
-  else if(subcommand == "writebook")
-    return MainCmds::writebook(subArgs);
-  else if(subcommand == "checkbook")
-    return MainCmds::checkbook(subArgs);
-  else if(subcommand == "booktoposes")
-    return MainCmds::booktoposes(subArgs);
-  else if(subcommand == "comparebooks")
-    return MainCmds::comparebooks(subArgs);
-  else if(subcommand == "findbookbottlenecks")
-    return MainCmds::findbookbottlenecks(subArgs);
-  else if(subcommand == "mergebookreeval")
-    return MainCmds::mergebookreeval(subArgs);
-  else if(subcommand == "trystartposes")
-    return MainCmds::trystartposes(subArgs);
-  else if(subcommand == "viewstartposes")
-    return MainCmds::viewstartposes(subArgs);
-  else if(subcommand == "checksgfhintpolicy")
-    return MainCmds::checksgfhintpolicy(subArgs);
-  else if(subcommand == "genposesfromselfplayinit")
-    return MainCmds::genposesfromselfplayinit(subArgs);
-  else if(subcommand == "writetrainingdata")
-    return MainCmds::writetrainingdata(subArgs);
-  else if(subcommand == "sampleinitializations")
-    return MainCmds::sampleinitializations(subArgs);
-  else if(subcommand == "evalrandominits")
-    return MainCmds::evalrandominits(subArgs);
-  else if(subcommand == "searchentropyanalysis")
-    return MainCmds::searchentropyanalysis(subArgs);
-  else if(subcommand == "selfplaysurprisedump")
-    return MainCmds::selfplaysurprisedump(subArgs);
-  else if(subcommand == "runbeginsearchspeedtest")
-    return MainCmds::runbeginsearchspeedtest(subArgs);
-  else if(subcommand == "runownershipspeedtest")
-    return MainCmds::runownershipspeedtest(subArgs);
-  else if(subcommand == "runsleeptest")
-    return MainCmds::runsleeptest(subArgs);
-  else if(subcommand == "printclockinfo")
-    return MainCmds::printclockinfo(subArgs);
-  else if(subcommand == "sandbox")
+  struct Command {
+    const char* name;
+    int (*run)(const vector<string>&);
+  };
+  static constexpr Command commands[] = {
+    {"analysis",MainCmds::analysis},
+    {"benchmark",MainCmds::benchmark},
+    {"benchmarknn",MainCmds::benchmarknn},
+    {"contribute",MainCmds::contribute},
+    {"evalsgf",MainCmds::evalsgf},
+    {"gatekeeper",MainCmds::gatekeeper},
+    {"gtp",MainCmds::gtp},
+    {"tuner",MainCmds::tuner},
+    {"match",MainCmds::match},
+    {"selfplay",MainCmds::selfplay},
+    {"testgpuerror",MainCmds::testgpuerror},
+    {"testbackendreference",MainCmds::testbackendreference},
+    {"dumponnx",MainCmds::dumponnx},
+    {"runtests",MainCmds::runtests},
+    {"runnnlayertests",MainCmds::runnnlayertests},
+    {"runnnontinyboardtest",MainCmds::runnnontinyboardtest},
+    {"runnnsymmetriestest",MainCmds::runnnsymmetriestest},
+    {"runownershiptests",MainCmds::runownershiptests},
+    {"runoutputtests",MainCmds::runoutputtests},
+    {"runsearchtests",MainCmds::runsearchtests},
+    {"runsearchtestsv3",MainCmds::runsearchtestsv3},
+    {"runsearchtestsv8",MainCmds::runsearchtestsv8},
+    {"runsearchtestsv9",MainCmds::runsearchtestsv9},
+    {"runselfplayinittests",MainCmds::runselfplayinittests},
+    {"runselfplayinitstattests",MainCmds::runselfplayinitstattests},
+    {"runsekitrainwritetests",MainCmds::runsekitrainwritetests},
+    {"runnnonmanyposestest",MainCmds::runnnonmanyposestest},
+    {"runnnbatchingtest",MainCmds::runnnbatchingtest},
+    {"runtinynntests",MainCmds::runtinynntests},
+    {"runnnevalcanarytests",MainCmds::runnnevalcanarytests},
+    {"runonnxmodelfiletests",MainCmds::runonnxmodelfiletests},
+    {"runconfigtests",MainCmds::runconfigtests},
+    {"samplesgfs",MainCmds::samplesgfs},
+    {"dataminesgfs",MainCmds::dataminesgfs},
+    {"genbook",MainCmds::genbook},
+    {"writebook",MainCmds::writebook},
+    {"checkbook",MainCmds::checkbook},
+    {"booktoposes",MainCmds::booktoposes},
+    {"comparebooks",MainCmds::comparebooks},
+    {"findbookbottlenecks",MainCmds::findbookbottlenecks},
+    {"mergebookreeval",MainCmds::mergebookreeval},
+    {"trystartposes",MainCmds::trystartposes},
+    {"viewstartposes",MainCmds::viewstartposes},
+    {"checksgfhintpolicy",MainCmds::checksgfhintpolicy},
+    {"genposesfromselfplayinit",MainCmds::genposesfromselfplayinit},
+    {"writetrainingdata",MainCmds::writetrainingdata},
+    {"sampleinitializations",MainCmds::sampleinitializations},
+    {"evalrandominits",MainCmds::evalrandominits},
+    {"searchentropyanalysis",MainCmds::searchentropyanalysis},
+    {"selfplaysurprisedump",MainCmds::selfplaysurprisedump},
+    {"runbeginsearchspeedtest",MainCmds::runbeginsearchspeedtest},
+    {"runownershipspeedtest",MainCmds::runownershipspeedtest},
+    {"runsleeptest",MainCmds::runsleeptest},
+    {"printclockinfo",MainCmds::printclockinfo},
+  };
+
+  if(subcommand == "sandbox")
     return MainCmds::sandbox();
-  else if(subcommand == "version") {
+  if(subcommand == "version") {
     cout << Version::getKataGoVersionFullInfo() << std::flush;
     return 0;
   }
-  else {
-    cout << "Unknown subcommand: " << subcommand << endl;
-    printHelp(args);
-    return 1;
+  vector<string> subArgs(args.begin()+1,args.end());
+  if(subcommand == "genconfig")
+    return MainCmds::genconfig(subArgs,args[0]);
+  for(const auto& cmd: commands) {
+    if(subcommand == cmd.name)
+      return cmd.run(subArgs);
   }
-  return 0;
+  cout << "Unknown subcommand: " << subcommand << endl;
+  printHelp(args);
+  return 1;
 }
-
 
 int main(int argc, const char* const* argv) {
   vector<string> args = MainArgs::getCommandLineArgsUTF8(argc,argv);
@@ -221,14 +175,16 @@ int main(int argc, const char* const* argv) {
     return 0;
   }
 
-#if defined(OS_IS_WINDOWS)
-  //On windows, uncaught exceptions reaching toplevel don't normally get printed out,
-  //so explicitly catch everything and print
-  int result;
   try {
-    result = handleSubcommand(cmdArg, args);
+    return handleSubcommand(cmdArg,args);
   }
-  catch(std::exception& e) {
+  catch(TCLAP::ArgException& e) {
+    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
+    return 1;
+  }
+#if defined(OS_IS_WINDOWS)
+  // Uncaught exceptions reaching the top level are normally silent on Windows.
+  catch(const std::exception& e) {
     cerr << "Uncaught exception: " << e.what() << endl;
     return 1;
   }
@@ -236,9 +192,6 @@ int main(int argc, const char* const* argv) {
     cerr << "Uncaught exception that is not a std::exception... exiting due to unknown error" << endl;
     return 1;
   }
-  return result;
-#else
-  return handleSubcommand(cmdArg, args);
 #endif
 }
 

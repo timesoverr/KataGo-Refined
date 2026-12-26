@@ -19,22 +19,11 @@
 
 #include <cstdio>
 #include <chrono>
-#include <csignal>
+#include "../command/stopsignals.h"
 
 using namespace std;
 
-static std::atomic<bool> sigReceived(false);
-static std::atomic<bool> shouldStop(false);
-static void signalHandler(int signal)
-{
-  if(signal == SIGINT || signal == SIGTERM) {
-    sigReceived.store(true);
-    shouldStop.store(true);
-  }
-}
-
 //-----------------------------------------------------------------------------------------
-
 
 //Wraps together a neural net and handles for outputting training data for it.
 //There should be one of these active for each gatekeeping match we run, and one active thread
@@ -51,21 +40,21 @@ namespace {
     string testModelFile;
     string testModelDir;
 
-    ThreadSafeQueue<FinishedGameData*> finishedGameQueue;
-    int numGameThreads;
-    bool isDraining;
+    ThreadSafeQueue<FinishedGameData*> finishedGameQueue{};
+    int numGameThreads = 0;
+    bool isDraining = false;
 
-    double drawEquivalentWinsForWhite;
-    double noResultUtilityForWhite;
+    double drawEquivalentWinsForWhite = 0.5;
+    double noResultUtilityForWhite = 0.0;
 
-    int numGamesTallied;
-    double numBaselineWinPoints;
-    double numCandidateWinPoints;
+    int numGamesTallied = 0;
+    double numBaselineWinPoints = 0.0;
+    double numCandidateWinPoints = 0.0;
     double requiredCandidateWinProp;
 
     ofstream* sgfOut;
 
-    std::atomic<bool> terminated;
+    std::atomic<bool> terminated{false};
 
   public:
     NetAndStuff(
@@ -86,17 +75,8 @@ namespace {
        matchPairer(NULL),
        testModelFile(tModelFile),
        testModelDir(tModelDir),
-       finishedGameQueue(),
-       numGameThreads(0),
-       isDraining(false),
-       drawEquivalentWinsForWhite(0.5),
-       noResultUtilityForWhite(0.0),
-       numGamesTallied(0),
-       numBaselineWinPoints(0.0),
-       numCandidateWinPoints(0.0),
        requiredCandidateWinProp(reqWinProp),
-       sgfOut(sOut),
-       terminated(false)
+       sgfOut(sOut)
     {
       SearchParams baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
 
@@ -121,15 +101,13 @@ namespace {
       delete matchPairer;
       delete nnEvalCandidate;
       delete nnEvalBaseline;
-      if(sgfOut != NULL)
-        delete sgfOut;
+      delete sgfOut;
     }
 
     void runWriteDataLoop(Logger& logger) {
       while(true) {
         FinishedGameData* data;
-        bool suc = finishedGameQueue.waitPop(data);
-        if(!suc || data == NULL)
+        if(!(finishedGameQueue.waitPop(data)) || data == NULL)
           break;
 
         double whitePoints;
@@ -240,9 +218,7 @@ static void moveModel(const string& modelName, const string& modelFile, const st
   }
 }
 
-
 //-----------------------------------------------------------------------------------------
-
 
 int MainCmds::gatekeeper(const vector<string>& args) {
   Board::initHash();
@@ -259,40 +235,24 @@ int MainCmds::gatekeeper(const vector<string>& args) {
   double requiredCandidateWinProp;
   bool noAutoRejectOldModels;
   bool quitIfNoNetsToTest;
-  try {
+  {
     KataGoCommandLine cmd("Test neural nets to see if they should be accepted for self-play training data generation.");
     cmd.addConfigFileArg("","");
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> testModelsDirArg("","test-models-dir","Dir to poll and load models from",true,string(),"DIR");
-    TCLAP::ValueArg<string> sgfOutputDirArg("","sgf-output-dir","Dir to output sgf files",true,string(),"DIR");
-    TCLAP::ValueArg<string> acceptedModelsDirArg("","accepted-models-dir","Dir to write good models to",true,string(),"DIR");
-    TCLAP::ValueArg<string> rejectedModelsDirArg("","rejected-models-dir","Dir to write bad models to",true,string(),"DIR");
-    TCLAP::ValueArg<string> selfplayDirArg("","selfplay-dir","Dir where selfplay data will be produced if a model passes",false,string(),"DIR");
-    TCLAP::ValueArg<double> requiredCandidateWinPropArg("","required-candidate-win-prop","Required win prop to accept",false,0.5,"PROP");
-    TCLAP::SwitchArg noAutoRejectOldModelsArg("","no-autoreject-old-models","Test older models than the latest accepted model");
-    TCLAP::SwitchArg quitIfNoNetsToTestArg("","quit-if-no-nets-to-test","Terminate instead of waiting for a new net to test");
-    cmd.add(testModelsDirArg);
-    cmd.add(sgfOutputDirArg);
-    cmd.add(acceptedModelsDirArg);
-    cmd.add(rejectedModelsDirArg);
-    cmd.add(selfplayDirArg);
-    cmd.add(requiredCandidateWinPropArg);
+    cmd.bindValue(testModelsDir, "test-models-dir","Dir to poll and load models from",true,string(),"DIR");
+    cmd.bindValue(sgfOutputDir, "sgf-output-dir","Dir to output sgf files",true,string(),"DIR");
+    cmd.bindValue(acceptedModelsDir, "accepted-models-dir","Dir to write good models to",true,string(),"DIR");
+    cmd.bindValue(rejectedModelsDir, "rejected-models-dir","Dir to write bad models to",true,string(),"DIR");
+    cmd.bindValue(selfplayDir, "selfplay-dir","Dir where selfplay data will be produced if a model passes",false,string(),"DIR");
+    cmd.bindValue(requiredCandidateWinProp, "required-candidate-win-prop","Required win prop to accept",false,0.5,"PROP");
     cmd.setShortUsageArgLimit();
-    cmd.add(noAutoRejectOldModelsArg);
-    cmd.add(quitIfNoNetsToTestArg);
+    cmd.bindSwitch(noAutoRejectOldModels, "no-autoreject-old-models","Test older models than the latest accepted model");
+    cmd.bindSwitch(quitIfNoNetsToTest, "quit-if-no-nets-to-test","Terminate instead of waiting for a new net to test");
     cmd.parseArgs(args);
 
-    testModelsDir = testModelsDirArg.getValue();
-    sgfOutputDir = sgfOutputDirArg.getValue();
-    acceptedModelsDir = acceptedModelsDirArg.getValue();
-    rejectedModelsDir = rejectedModelsDirArg.getValue();
-    selfplayDir = selfplayDirArg.getValue();
-    requiredCandidateWinProp = requiredCandidateWinPropArg.getValue();
     if(!(requiredCandidateWinProp >= 0.0 && requiredCandidateWinProp <= 1.0))
       throw StringError("-required-candidate-win-prop must be between 0 and 1");
-    noAutoRejectOldModels = noAutoRejectOldModelsArg.getValue();
-    quitIfNoNetsToTest = quitIfNoNetsToTestArg.getValue();
 
     auto checkDirNonEmpty = [](const char* flag, const string& s) {
       if(s.length() <= 0)
@@ -308,10 +268,6 @@ int MainCmds::gatekeeper(const vector<string>& args) {
 
     cmd.getConfig(cfg);
     overrideConfigArgs = cmd.getOverrideConfigArgs();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   MakeDir::make(testModelsDir);
@@ -351,8 +307,7 @@ int MainCmds::gatekeeper(const vector<string>& args) {
 
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
+  installStopSignals();
 
   std::mutex netAndStuffMutex;
   NetAndStuff* netAndStuff = NULL;

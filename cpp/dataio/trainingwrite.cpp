@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "../dataio/trainingwrite.h"
 
 #include "../core/fileutils.h"
@@ -7,119 +8,39 @@
 
 using namespace std;
 
-ValueTargets::ValueTargets()
-  :win(0),
-   loss(0),
-   noResult(0),
-   score(0),
-   hasLead(false),
-   lead(0)
-{}
-ValueTargets::~ValueTargets()
-{}
+ValueTargets::ValueTargets() = default;
+ValueTargets::~ValueTargets() = default;
 
 //-------------------------------------------------------------------------------------
 
 SidePosition::SidePosition()
-  :board(),
-   hist(),
-   pla(P_BLACK),
-   unreducedNumVisits(),
-   policyTarget(),
-   policySurprise(),
-   policyEntropy(),
-   searchEntropy(),
-   whiteValueTargets(),
-   whiteQValueTargets(),
-   targetWeight(),
-   targetWeightUnrounded(),
-   numNeuralNetChangesSoFar(),
-   playoutDoublingAdvantagePla(C_EMPTY),
-   playoutDoublingAdvantage(0.0)
+  :targetWeight(),
+   targetWeightUnrounded()
 {}
 
 SidePosition::SidePosition(const Board& b, const BoardHistory& h, Player p, int numNNChangesSoFar)
   :board(b),
    hist(h),
    pla(p),
-   unreducedNumVisits(),
-   policyTarget(),
-   policySurprise(),
-   policyEntropy(),
-   searchEntropy(),
-   whiteValueTargets(),
-   whiteQValueTargets(),
    targetWeight(1.0f),
    targetWeightUnrounded(1.0f),
-   numNeuralNetChangesSoFar(numNNChangesSoFar),
-   playoutDoublingAdvantagePla(C_EMPTY),
-   playoutDoublingAdvantage(0.0)
+   numNeuralNetChangesSoFar(numNNChangesSoFar)
 {}
 
-SidePosition::~SidePosition()
-{}
+SidePosition::~SidePosition() = default;
 
 //-------------------------------------------------------------------------------------
 
-FinishedGameData::FinishedGameData()
-  :bName(),
-   wName(),
-   bIdx(0),
-   wIdx(0),
-
-   startBoard(),
-   startHist(),
-   endHist(),
-   startPla(P_BLACK),
-   gameHash(),
-
-   drawEquivalentWinsForWhite(0.0),
-   playoutDoublingAdvantagePla(P_BLACK),
-   playoutDoublingAdvantage(0.0),
-
-   hitTurnLimit(false),
-
-   numExtraBlack(0),
-   mode(0),
-   beganInEncorePhase(0),
-   usedInitialPosition(0),
-
-   hasFullData(false),
-   targetWeightByTurn(),
-   targetWeightByTurnUnrounded(),
-   policyTargetsByTurn(),
-   whiteValueTargetsByTurn(),
-   whiteQValueTargetsByTurn(),
-   nnRawStatsByTurn(),
-   reanalysisByTurn(),
-   finalFullArea(NULL),
-   finalOwnership(NULL),
-   finalSekiAreas(NULL),
-   finalWhiteScoring(NULL),
-
-   trainingWeight(1.0),
-
-   sidePositions(),
-   changedNeuralNets(),
-   bTimeUsed(0.0),
-   wTimeUsed(0.0),
-   bMoveCount(0),
-   wMoveCount(0)
-{
-}
+FinishedGameData::FinishedGameData() = default;
 
 FinishedGameData::~FinishedGameData() {
   for(size_t i = 0; i<policyTargetsByTurn.size(); i++)
     delete policyTargetsByTurn[i].policyTargets;
 
-  if(finalFullArea != NULL)
-    delete[] finalFullArea;
-  if(finalOwnership != NULL)
-    delete[] finalOwnership;
-  if(finalSekiAreas != NULL)
-    delete[] finalSekiAreas;
-  if(finalWhiteScoring != NULL)
-    delete[] finalWhiteScoring;
+  delete[] finalFullArea;
+  delete[] finalOwnership;
+  delete[] finalSekiAreas;
+  delete[] finalWhiteScoring;
 
   for(size_t i = 0; i<sidePositions.size(); i++)
     delete sidePositions[i];
@@ -271,7 +192,6 @@ void FinishedGameData::printDebug(ostream& out) const {
 
 //-------------------------------------------------------------------------------------
 
-
 //Don't forget to update everything else in the header file and the code below too if changing any of these
 //And update the python code
 static const int POLICY_TARGET_NUM_CHANNELS = 2;
@@ -334,19 +254,9 @@ static void packBits(const float* binaryFloats, int len, uint8_t* bits) {
   }
 }
 
-static void zeroPolicyTarget(int policySize, int16_t* target) {
-  for(int pos = 0; pos<policySize; pos++)
-    target[pos] = 0;
-}
-
-static void uniformPolicyTarget(int policySize, int16_t* target) {
-  for(int pos = 0; pos<policySize; pos++)
-    target[pos] = 1;
-}
-
 //Copy playouts into target, expanding out the sparse representation into a full plane.
 static void fillPolicyTarget(const vector<PolicyTargetMove>& policyTargetMoves, int policySize, int dataXLen, int dataYLen, int boardXSize, int16_t* target) {
-  zeroPolicyTarget(policySize,target);
+  std::fill_n(target,policySize,0);
   size_t size = policyTargetMoves.size();
   for(size_t i = 0; i<size; i++) {
     const PolicyTargetMove& move = policyTargetMoves[i];
@@ -506,33 +416,9 @@ void TrainingWriteBuffers::addRow(
     float* rowBin = binaryInputNCHWUnpacked;
     float* rowGlobal = globalInputNC.data + curRows * numGlobalChannels;
     static_assert(NNModelVersion::latestInputsVersionImplemented == 7, "");
-    if(inputsVersion == 3) {
-      testAssert(NNInputs::NUM_FEATURES_SPATIAL_V3 == numBinaryChannels);
-      testAssert(NNInputs::NUM_FEATURES_GLOBAL_V3 == numGlobalChannels);
-      NNInputs::fillRowV3(board, hist, nextPlayer, nnInputParams, dataXLen, dataYLen, inputsUseNHWC, rowBin, rowGlobal);
-    }
-    else if(inputsVersion == 4) {
-      testAssert(NNInputs::NUM_FEATURES_SPATIAL_V4 == numBinaryChannels);
-      testAssert(NNInputs::NUM_FEATURES_GLOBAL_V4 == numGlobalChannels);
-      NNInputs::fillRowV4(board, hist, nextPlayer, nnInputParams, dataXLen, dataYLen, inputsUseNHWC, rowBin, rowGlobal);
-    }
-    else if(inputsVersion == 5) {
-      testAssert(NNInputs::NUM_FEATURES_SPATIAL_V5 == numBinaryChannels);
-      testAssert(NNInputs::NUM_FEATURES_GLOBAL_V5 == numGlobalChannels);
-      NNInputs::fillRowV5(board, hist, nextPlayer, nnInputParams, dataXLen, dataYLen, inputsUseNHWC, rowBin, rowGlobal);
-    }
-    else if(inputsVersion == 6) {
-      testAssert(NNInputs::NUM_FEATURES_SPATIAL_V6 == numBinaryChannels);
-      testAssert(NNInputs::NUM_FEATURES_GLOBAL_V6 == numGlobalChannels);
-      NNInputs::fillRowV6(board, hist, nextPlayer, nnInputParams, dataXLen, dataYLen, inputsUseNHWC, rowBin, rowGlobal);
-    }
-    else if(inputsVersion == 7) {
-      testAssert(NNInputs::NUM_FEATURES_SPATIAL_V7 == numBinaryChannels);
-      testAssert(NNInputs::NUM_FEATURES_GLOBAL_V7 == numGlobalChannels);
-      NNInputs::fillRowV7(board, hist, nextPlayer, nnInputParams, dataXLen, dataYLen, inputsUseNHWC, rowBin, rowGlobal);
-    }
-    else
-      ASSERT_UNREACHABLE;
+    const auto shape = NNInputs::featureShape(inputsVersion);
+    testAssert(shape.spatial == numBinaryChannels && shape.global == numGlobalChannels);
+    NNInputs::fillRow(inputsVersion,board,hist,nextPlayer,nnInputParams,dataXLen,dataYLen,inputsUseNHWC,rowBin,rowGlobal);
 
     //Pack bools bitwise into uint8_t
     uint8_t* rowBinPacked = binaryInputNCHWPacked.data + curRows * numBinaryChannels * packedBoardArea;
@@ -555,7 +441,7 @@ void TrainingWriteBuffers::addRow(
     rowGlobal[26] = 1.0f;
   }
   else {
-    uniformPolicyTarget(policySize, rowPolicy + 0 * policySize);
+    std::fill_n(rowPolicy + 0 * policySize,policySize,1);
     rowGlobal[26] = 0.0f;
   }
 
@@ -564,7 +450,7 @@ void TrainingWriteBuffers::addRow(
     rowGlobal[28] = 1.0f;
   }
   else {
-    uniformPolicyTarget(policySize, rowPolicy + 1 * policySize);
+    std::fill_n(rowPolicy + 1 * policySize,policySize,1);
     rowGlobal[28] = 0.0f;
   }
 
@@ -729,10 +615,8 @@ void TrainingWriteBuffers::addRow(
   if(finalOwnership == NULL || (actualGameEndHist.isGameFinished && actualGameEndHist.isNoResult)) {
     rowGlobal[27] = 0.0f;
     rowGlobal[20] = 0.0f;
-    for(int i = 0; i<posArea*2; i++)
-      rowOwnership[i] = 0;
-    for(int i = 0; i<scoreDistrLen; i++)
-      rowScoreDistr[i] = 0;
+    std::fill_n(rowOwnership,posArea*2,0);
+    std::fill_n(rowScoreDistr,scoreDistrLen,0);
     //Dummy value, to make sure it still sums to 100
     rowScoreDistr[scoreDistrMid-1] = 50;
     rowScoreDistr[scoreDistrMid] = 50;
@@ -749,26 +633,21 @@ void TrainingWriteBuffers::addRow(
     rowGlobal[20] = score;
 
     //Fill with zeros in case the buffers differ in size
-    for(int i = 0; i<posArea*2; i++)
-      rowOwnership[i] = 0;
+    std::fill_n(rowOwnership,posArea*2,0);
 
     //Fill ownership info
     Player opp = getOpp(nextPlayer);
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        int pos = NNPos::xyToPos(x,y,dataXLen);
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(finalOwnership[loc] == nextPlayer) rowOwnership[pos] = 1;
-        else if(finalOwnership[loc] == opp) rowOwnership[pos] = -1;
-        //Mark full area points that ended up not being owned
-        if(finalFullArea[loc] != C_EMPTY && finalOwnership[loc] == C_EMPTY)
-          rowOwnership[pos+posArea] = (finalFullArea[loc] == nextPlayer ? 1 : -1);
-      }
-    }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc loc) {
+      int pos = NNPos::xyToPos(x,y,dataXLen);
+      if(finalOwnership[loc] == nextPlayer) rowOwnership[pos] = 1;
+      else if(finalOwnership[loc] == opp) rowOwnership[pos] = -1;
+      //Mark full area points that ended up not being owned
+      if(finalFullArea[loc] != C_EMPTY && finalOwnership[loc] == C_EMPTY)
+        rowOwnership[pos+posArea] = (finalFullArea[loc] == nextPlayer ? 1 : -1);
+    });
 
     //Fill score vector "onehot"-like
-    for(int i = 0; i<scoreDistrLen; i++)
-      rowScoreDistr[i] = 0;
+    std::fill_n(rowScoreDistr,scoreDistrLen,0);
     int centerScore = (int)round(score);
     int lowerIdx = centerScore+scoreDistrMid-1;
     int upperIdx = centerScore+scoreDistrMid;
@@ -810,18 +689,14 @@ void TrainingWriteBuffers::addRow(
     }
     Player pla = nextPlayer;
     Player opp = getOpp(nextPlayer);
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        int pos = NNPos::xyToPos(x,y,dataXLen);
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(board2.colors[loc] == pla) rowOwnership[pos+posArea*2] = 1;
-        else if(board2.colors[loc] == opp) rowOwnership[pos+posArea*2] = -1;
-        if(board3.colors[loc] == pla) rowOwnership[pos+posArea*3] = 1;
-        else if(board3.colors[loc] == opp) rowOwnership[pos+posArea*3] = -1;
-      }
-    }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc loc) {
+      int pos = NNPos::xyToPos(x,y,dataXLen);
+      if(board2.colors[loc] == pla) rowOwnership[pos+posArea*2] = 1;
+      else if(board2.colors[loc] == opp) rowOwnership[pos+posArea*2] = -1;
+      if(board3.colors[loc] == pla) rowOwnership[pos+posArea*3] = 1;
+      else if(board3.colors[loc] == opp) rowOwnership[pos+posArea*3] = -1;
+    });
   }
-
 
   if(finalWhiteScoring == NULL || (actualGameEndHist.isGameFinished && actualGameEndHist.isNoResult)) {
     rowGlobal[34] = 0.0f;
@@ -837,17 +712,13 @@ void TrainingWriteBuffers::addRow(
       rowOwnership[i+posArea*4] = 0;
     }
 
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        int pos = NNPos::xyToPos(x,y,dataXLen);
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        float scoring = (nextPlayer == P_WHITE ? finalWhiteScoring[loc] : -finalWhiteScoring[loc]);
-        testAssert(scoring <= 1.0f && scoring >= -1.0f);
-        rowOwnership[pos+posArea*4] = clampToRadius120(scoring*120.0f,rand);
-      }
-    }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc loc) {
+      int pos = NNPos::xyToPos(x,y,dataXLen);
+      float scoring = (nextPlayer == P_WHITE ? finalWhiteScoring[loc] : -finalWhiteScoring[loc]);
+      testAssert(scoring <= 1.0f && scoring >= -1.0f);
+      rowOwnership[pos+posArea*4] = clampToRadius120(scoring*120.0f,rand);
+    });
   }
-
 
   //Q values
   {
@@ -865,138 +736,64 @@ void TrainingWriteBuffers::addRow(
   curRows++;
 }
 
+namespace {
+enum class TextFormat { Hex, Number, Integer, GlobalTargets };
+
+// The on-disk arrays and the diagnostic dump must stay in the same order.
+template<class Visitor>
+void visitTrainingBuffers(TrainingWriteBuffers& b, Visitor visit) {
+  visit("binaryInputNCHWPacked", b.binaryInputNCHWPacked, TextFormat::Hex);
+  visit("globalInputNC", b.globalInputNC, TextFormat::Number);
+  visit("policyTargetsNCMove", b.policyTargetsNCMove, TextFormat::Number);
+  visit("globalTargetsNC", b.globalTargetsNC, TextFormat::GlobalTargets);
+  visit("scoreDistrN", b.scoreDistrN, TextFormat::Integer);
+  visit("valueTargetsNCHW", b.valueTargetsNCHW, TextFormat::Integer);
+  visit("qValueTargetsNCMove", b.qValueTargetsNCMove, TextFormat::Integer);
+  if(b.hasMetadataInput)
+    visit("metadataInputNC", b.metadataInputNC, TextFormat::Integer);
+}
+}
+
 void TrainingWriteBuffers::writeToZipFile(const string& fileName) {
   ZipFile zipFile(fileName);
-
-  uint64_t numBytes;
-
-  numBytes = binaryInputNCHWPacked.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("binaryInputNCHWPacked", binaryInputNCHWPacked.dataIncludingHeader, numBytes);
-
-  numBytes = globalInputNC.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("globalInputNC", globalInputNC.dataIncludingHeader, numBytes);
-
-  numBytes = policyTargetsNCMove.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("policyTargetsNCMove", policyTargetsNCMove.dataIncludingHeader, numBytes);
-
-  numBytes = globalTargetsNC.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("globalTargetsNC", globalTargetsNC.dataIncludingHeader, numBytes);
-
-  numBytes = scoreDistrN.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("scoreDistrN", scoreDistrN.dataIncludingHeader, numBytes);
-
-  numBytes = valueTargetsNCHW.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("valueTargetsNCHW", valueTargetsNCHW.dataIncludingHeader, numBytes);
-
-  numBytes = qValueTargetsNCMove.prepareHeaderWithNumRows(curRows);
-  zipFile.writeBuffer("qValueTargetsNCMove", qValueTargetsNCMove.dataIncludingHeader, numBytes);
-
-  if(hasMetadataInput) {
-    numBytes = metadataInputNC.prepareHeaderWithNumRows(curRows);
-    zipFile.writeBuffer("metadataInputNC", metadataInputNC.dataIncludingHeader, numBytes);
-  }
-
+  visitTrainingBuffers(*this,[&](const char* name, auto& buf, TextFormat) {
+    const uint64_t bytes = buf.prepareHeaderWithNumRows(curRows);
+    zipFile.writeBuffer(name,buf.dataIncludingHeader,bytes);
+  });
   zipFile.close();
 }
 
 void TrainingWriteBuffers::writeToTextOstream(ostream& out, bool maskBackendCode) {
-  int64_t len;
-
-  auto printHeader = [&out](const char* dataIncludingHeader) {
-    //In actuality our headers aren't that long, so we cut it off at half the total header bytes
+  visitTrainingBuffers(*this,[&](const char* name, auto& buf, TextFormat format) {
+    out << name << endl;
+    buf.prepareHeaderWithNumRows(curRows);
+    const char* header = reinterpret_cast<const char*>(buf.dataIncludingHeader);
     for(int i = 0; i<10; i++)
-      out << (int)dataIncludingHeader[i] << " ";
+      out << (int)header[i] << " ";
+    // Only show the first half of the padded header.
     for(int i = 10; i<NumpyBuffer<int>::TOTAL_HEADER_BYTES/2; i++)
-      out << dataIncludingHeader[i];
+      out << header[i];
     out << endl;
-  };
 
-  out << "binaryInputNCHWPacked" << endl;
-  binaryInputNCHWPacked.prepareHeaderWithNumRows(curRows);
-  char buf[32];
-  printHeader((const char*)binaryInputNCHWPacked.dataIncludingHeader);
-  len = binaryInputNCHWPacked.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    sprintf(buf,"%02X",binaryInputNCHWPacked.data[i]);
-    out << buf;
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  out << "globalInputNC" << endl;
-  globalInputNC.prepareHeaderWithNumRows(curRows);
-  printHeader((const char*)globalInputNC.dataIncludingHeader);
-  len = globalInputNC.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    out << globalInputNC.data[i] << " ";
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  out << "policyTargetsNCMove" << endl;
-  policyTargetsNCMove.prepareHeaderWithNumRows(curRows);
-  printHeader((const char*)policyTargetsNCMove.dataIncludingHeader);
-  len = policyTargetsNCMove.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    out << policyTargetsNCMove.data[i] << " ";
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  out << "globalTargetsNC" << endl;
-  globalTargetsNC.prepareHeaderWithNumRows(curRows);
-  printHeader((const char*)globalTargetsNC.dataIncludingHeader);
-  len = globalTargetsNC.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    if(maskBackendCode && i % GLOBAL_TARGET_NUM_CHANNELS == 71)
-      out << "*" << " ";
-    else
-      out << globalTargetsNC.data[i] << " ";
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  out << "scoreDistrN" << endl;
-  scoreDistrN.prepareHeaderWithNumRows(curRows);
-  printHeader((const char*)scoreDistrN.dataIncludingHeader);
-  len = scoreDistrN.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    out << (int)scoreDistrN.data[i] << " ";
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  out << "valueTargetsNCHW" << endl;
-  valueTargetsNCHW.prepareHeaderWithNumRows(curRows);
-  printHeader((const char*)valueTargetsNCHW.dataIncludingHeader);
-  len = valueTargetsNCHW.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    out << (int)valueTargetsNCHW.data[i] << " ";
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  out << "qValueTargetsNCMove" << endl;
-  qValueTargetsNCMove.prepareHeaderWithNumRows(curRows);
-  printHeader((const char*)qValueTargetsNCMove.dataIncludingHeader);
-  len = qValueTargetsNCMove.getActualDataLen(curRows);
-  for(int i = 0; i<len; i++) {
-    out << (int)qValueTargetsNCMove.data[i] << " ";
-    if((i+1) % (len/curRows) == 0) out << endl;
-  }
-  out << endl;
-
-  if(hasMetadataInput) {
-    out << "metadataInputNC" << endl;
-    metadataInputNC.prepareHeaderWithNumRows(curRows);
-    printHeader((const char*)metadataInputNC.dataIncludingHeader);
-    len = metadataInputNC.getActualDataLen(curRows);
-    for(int i = 0; i<len; i++) {
-      out << (int)metadataInputNC.data[i] << " ";
-      if((i+1) % (len/curRows) == 0) out << endl;
+    const int64_t len = buf.getActualDataLen(curRows);
+    const int64_t rowLen = curRows == 0 ? 0 : len / curRows;
+    for(int64_t i = 0; i<len; i++) {
+      if(format == TextFormat::Hex) {
+        const char* digits = "0123456789ABCDEF";
+        const unsigned x = (unsigned)buf.data[i];
+        out << digits[(x >> 4) & 15] << digits[x & 15];
+      }
+      else if(format == TextFormat::Integer)
+        out << (int)buf.data[i] << " ";
+      else if(format == TextFormat::GlobalTargets && maskBackendCode && i % GLOBAL_TARGET_NUM_CHANNELS == 71)
+        out << "* ";
+      else
+        out << buf.data[i] << " ";
+      if((i+1) % rowLen == 0)
+        out << endl;
     }
     out << endl;
-  }
+  });
 }
 
 //-------------------------------------------------------------------------------------
@@ -1009,50 +806,18 @@ TrainingDataWriter::TrainingDataWriter(ostream* dbgOut, bool dbgMaskBackendCode,
 {}
 
 TrainingDataWriter::TrainingDataWriter(const string& outDir, ostream* dbgOut, bool dbgMaskBackendCode, int iVersion, int maxRowsPerFile, double firstFileMinRandProp, int dataXLen, int dataYLen, int onlyEvery, const string& randSeed)
-  :outputDir(outDir),inputsVersion(iVersion),rand(randSeed),writeBuffers(NULL),debugOut(dbgOut),debugMaskBackendCode(dbgMaskBackendCode),debugOnlyWriteEvery(onlyEvery),rowCount(0)
+  :outputDir(outDir),inputsVersion(iVersion),rand(randSeed),writeBuffers(nullptr),debugOut(dbgOut),debugMaskBackendCode(dbgMaskBackendCode),debugOnlyWriteEvery(onlyEvery),rowCount(0)
 {
-  int numBinaryChannels;
-  int numGlobalChannels;
-  //Note that this inputsVersion is for data writing, it might be different than the inputsVersion used
-  //to feed into a model during selfplay
-  static_assert(NNModelVersion::latestInputsVersionImplemented == 7, "");
-  if(inputsVersion == 3) {
-    numBinaryChannels = NNInputs::NUM_FEATURES_SPATIAL_V3;
-    numGlobalChannels = NNInputs::NUM_FEATURES_GLOBAL_V3;
-  }
-  else if(inputsVersion == 4) {
-    numBinaryChannels = NNInputs::NUM_FEATURES_SPATIAL_V4;
-    numGlobalChannels = NNInputs::NUM_FEATURES_GLOBAL_V4;
-  }
-  else if(inputsVersion == 5) {
-    numBinaryChannels = NNInputs::NUM_FEATURES_SPATIAL_V5;
-    numGlobalChannels = NNInputs::NUM_FEATURES_GLOBAL_V5;
-  }
-  else if(inputsVersion == 6) {
-    numBinaryChannels = NNInputs::NUM_FEATURES_SPATIAL_V6;
-    numGlobalChannels = NNInputs::NUM_FEATURES_GLOBAL_V6;
-  }
-  else if(inputsVersion == 7) {
-    numBinaryChannels = NNInputs::NUM_FEATURES_SPATIAL_V7;
-    numGlobalChannels = NNInputs::NUM_FEATURES_GLOBAL_V7;
-  }
-  else {
+  // The training format can differ from the network used for self-play.
+  if(inputsVersion < 3 || inputsVersion > NNModelVersion::latestInputsVersionImplemented)
     throw StringError("TrainingDataWriter: Unsupported inputs version: " + Global::intToString(inputsVersion));
-  }
-
-  const bool hasMetadataInput = false;
-  writeBuffers = new TrainingWriteBuffers(
-    inputsVersion,
-    maxRowsPerFile,
-    numBinaryChannels,
-    numGlobalChannels,
-    dataXLen,
-    dataYLen,
-    hasMetadataInput
-  );
 
   if(firstFileMinRandProp < 0 || firstFileMinRandProp > 1)
     throw StringError("TrainingDataWriter: firstFileMinRandProp not in [0,1]: " + Global::doubleToString(firstFileMinRandProp));
+  const auto shape = NNInputs::featureShape(inputsVersion);
+  writeBuffers = std::make_unique<TrainingWriteBuffers>(
+    inputsVersion,maxRowsPerFile,shape.spatial,shape.global,dataXLen,dataYLen,/*includeMetadata=*/false
+  );
   isFirstFile = true;
   if(firstFileMinRandProp >= 1.0)
     firstFileMaxRows = maxRowsPerFile;
@@ -1060,30 +825,11 @@ TrainingDataWriter::TrainingDataWriter(const string& outDir, ostream* dbgOut, bo
     firstFileMaxRows = maxRowsPerFile - (int)(maxRowsPerFile * (1.0-firstFileMinRandProp) * rand.nextDouble());
 }
 
-
-
-TrainingDataWriter::~TrainingDataWriter()
-{
-  delete writeBuffers;
-}
-
-bool TrainingDataWriter::isEmpty() const {
-  return writeBuffers->curRows <= 0;
-}
-int64_t TrainingDataWriter::numRowsInBuffer() const {
-  return writeBuffers->curRows;
-}
-int64_t TrainingDataWriter::numRowsWritten() const {
-  return rowCount.load(std::memory_order_relaxed);
-}
-
 void TrainingDataWriter::writeAndClearIfFull() {
   if(writeBuffers->curRows >= writeBuffers->maxRows || (isFirstFile && writeBuffers->curRows >= firstFileMaxRows)) {
     flushIfNonempty();
   }
 }
-
-
 
 void TrainingDataWriter::flushIfNonempty() {
   string resultingFilename;
@@ -1264,7 +1010,6 @@ void TrainingDataWriter::writeGame(const FinishedGameData& data) {
       targetWeight -= 1.0;
     }
 
-
     Move move = data.endHist.moveHistory[turnIdx];
     testAssert(move.pla == nextPlayer);
     testAssert(hist.isLegal(board,move.loc,move.pla));
@@ -1275,8 +1020,7 @@ void TrainingDataWriter::writeGame(const FinishedGameData& data) {
   //Write side rows
   vector<ValueTargets> whiteValueTargetsBuf(1);
   vector<QValueTargets> whiteQValueTargetsBuf(1);
-  for(int i = 0; i<data.sidePositions.size(); i++) {
-    SidePosition* sp = data.sidePositions[i];
+  for(SidePosition* sp: data.sidePositions) {
 
     double targetWeight = sp->targetWeight;
     while(targetWeight > 0.0) {

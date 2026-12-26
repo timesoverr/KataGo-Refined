@@ -35,44 +35,29 @@ int MainCmds::dumponnx(const vector<string>& args) {
   bool requireExactNNLen;
   bool transformerNHWC;
   bool skipScale8;
-  try {
+  {
     KataGoCommandLine cmd("Dump the ONNX graph that KataGo builds for a model.");
     cmd.addModelFileArg();
 
-    TCLAP::ValueArg<string> outputFileArg(
-      "", "out", "Path of the .onnx file to write.", true, string(), "FILE");
-    TCLAP::ValueArg<int> nnXLenArg(
-      "", "nn-x-len", "Board width the graph is built for (default 19).", false, 19, "LEN");
-    TCLAP::ValueArg<int> nnYLenArg(
-      "", "nn-y-len", "Board height the graph is built for (default 19).", false, 19, "LEN");
-    TCLAP::SwitchArg requireExactNNLenArg(
-      "", "require-exact-nnlen",
-      "Build a graph with no board masking, only correct if every position fills the whole buffer. "
-      "Matches requireMaxBoardSize = true in a config.");
     // A string arg rather than ValueArg<bool>: TCLAP's bool parsing accepts only 0/1, not the
     // true/false used everywhere in KataGo configs.
     TCLAP::ValueArg<string> transformerNHWCArg(
       "", "transformer-nhwc",
       "Run transformer trunk blocks channel-last (default true). No effect on models without "
       "transformer blocks.", false, "true", "BOOL");
-    TCLAP::SwitchArg skipScale8Arg(
-      "", "skip-scale8",
+    cmd.bindValue(outputFile, "out", "Path of the .onnx file to write.", true, string(), "FILE");
+    cmd.bindValue(nnXLen, "nn-x-len", "Board width the graph is built for (default 19).", false, 19, "LEN");
+    cmd.bindValue(nnYLen, "nn-y-len", "Board height the graph is built for (default 19).", false, 19, "LEN");
+    cmd.bindSwitch(requireExactNNLen, "require-exact-nnlen",
+      "Build a graph with no board masking, only correct if every position fills the whole buffer. "
+      "Matches requireMaxBoardSize = true in a config.");
+    cmd.add(transformerNHWCArg);
+    cmd.bindSwitch(skipScale8, "skip-scale8",
       "Skip the 1/8 activation rescaling that keeps convnet activations inside the FP16 range. "
       "Matches onnxSkipScale8 = true in a config; the TensorRT backend always applies it.");
-    cmd.add(outputFileArg);
-    cmd.add(nnXLenArg);
-    cmd.add(nnYLenArg);
-    cmd.add(requireExactNNLenArg);
-    cmd.add(transformerNHWCArg);
-    cmd.add(skipScale8Arg);
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
-    outputFile = outputFileArg.getValue();
-    nnXLen = nnXLenArg.getValue();
-    nnYLen = nnYLenArg.getValue();
-    requireExactNNLen = requireExactNNLenArg.getValue();
-    skipScale8 = skipScale8Arg.getValue();
 
     const string& nhwcStr = transformerNHWCArg.getValue();
     if(nhwcStr == "0")
@@ -83,10 +68,6 @@ int MainCmds::dumponnx(const vector<string>& args) {
       cerr << "-transformer-nhwc must be true or false, got: " << nhwcStr << endl;
       return 1;
     }
-  }
-  catch(TCLAP::ArgException& e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   if(nnXLen < 2 || nnXLen > NNPos::MAX_BOARD_LEN || nnYLen < 2 || nnYLen > NNPos::MAX_BOARD_LEN) {
@@ -105,9 +86,7 @@ int MainCmds::dumponnx(const vector<string>& args) {
   }
 
   const bool logToStdout = true;
-  const bool logToStderr = false;
-  const bool logTime = false;
-  Logger logger(nullptr, logToStdout, logToStderr, logTime);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, /*logTime=*/false);
 
   ModelDesc modelDesc;
   ModelDesc::loadFromFileMaybeGZipped(modelFile, modelDesc, "");

@@ -7,9 +7,9 @@
 #include "../search/mutexpool.h"
 
 struct FirstExploreEval {
-  float avgWinLoss;
-  float avgScoreMean;
-  float cacheWeight;
+  float avgWinLoss = 0.0f;
+  float avgScoreMean = 0.0f;
+  float cacheWeight = 0.0f;
   FirstExploreEval();
   FirstExploreEval(float avgWinLoss, float avgScoreMean, float cacheWeight);
 };
@@ -17,12 +17,12 @@ struct FirstExploreEval {
 struct SearchNode;
 
 struct EvalCacheEntry {
-  float avgWinLoss;
-  float avgNoResult;
-  float avgScoreMean;
-  float avgLead;
-  float cacheWeight;
-  std::map<Loc,FirstExploreEval> firstExploreEvals;
+  float avgWinLoss = 0.0f;
+  float avgNoResult = 0.0f;
+  float avgScoreMean = 0.0f;
+  float avgLead = 0.0f;
+  float cacheWeight = 0.0f;
+  std::map<Loc,FirstExploreEval> firstExploreEvals{};
 
   EvalCacheEntry();
 };

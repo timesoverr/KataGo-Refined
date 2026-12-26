@@ -104,6 +104,21 @@ namespace NNInputs {
   const int NUM_FEATURES_SPATIAL_V7 = 22;
   const int NUM_FEATURES_GLOBAL_V7 = 19;
 
+  struct FeatureShape {
+    int spatial;
+    int global;
+  };
+  inline FeatureShape featureShape(int version) {
+    switch(version) {
+      case 3: return {NUM_FEATURES_SPATIAL_V3,NUM_FEATURES_GLOBAL_V3};
+      case 4: return {NUM_FEATURES_SPATIAL_V4,NUM_FEATURES_GLOBAL_V4};
+      case 5: return {NUM_FEATURES_SPATIAL_V5,NUM_FEATURES_GLOBAL_V5};
+      case 6: return {NUM_FEATURES_SPATIAL_V6,NUM_FEATURES_GLOBAL_V6};
+      case 7: return {NUM_FEATURES_SPATIAL_V7,NUM_FEATURES_GLOBAL_V7};
+      default: ASSERT_UNREACHABLE;
+    }
+  }
+
   Hash128 getHash(
     const Board& board, const BoardHistory& boardHistory, Player nextPlayer,
     const MiscNNInputParams& nnInputParams
@@ -129,7 +144,7 @@ namespace NNInputs {
     const Board& board, const BoardHistory& boardHistory, Player nextPlayer,
     const MiscNNInputParams& nnInputParams, int nnXLen, int nnYLen, bool useNHWC, float* rowBin, float* rowGlobal
   );
-  // Calls the fillRowV<inputsVersion> above (see NNModelVersion::getInputsVersion).
+  // Shared implementation for all supported input versions (see NNModelVersion::getInputsVersion).
   void fillRow(
     int inputsVersion,
     const Board& board, const BoardHistory& boardHistory, Player nextPlayer,

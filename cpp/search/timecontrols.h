@@ -16,19 +16,19 @@ struct TimeControls {
     each one of perPeriodTime long, and does not get used up if we play numStonesPerPeriod stones during
     that period. numPeriodsLeft
   */
-  double originalMainTime;
-  double increment;
-  double mainTimeLimit;
-  double maxTimePerMove;
-  int originalNumPeriods;
-  int numStonesPerPeriod;
-  double perPeriodTime;
+  double originalMainTime = TimeControls::UNLIMITED_TIME_DEFAULT;
+  double increment = 0.0;
+  double mainTimeLimit = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
+  double maxTimePerMove = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
+  int originalNumPeriods = 0;
+  int numStonesPerPeriod = 0;
+  double perPeriodTime = 0.0;
 
-  double mainTimeLeft;
-  bool inOvertime;
-  int numPeriodsLeftIncludingCurrent;
-  int numStonesLeftInPeriod;
-  double timeLeftInPeriod;
+  double mainTimeLeft = TimeControls::UNLIMITED_TIME_DEFAULT;
+  bool inOvertime = false;
+  int numPeriodsLeftIncludingCurrent = 0;
+  int numStonesLeftInPeriod = 0;
+  double timeLeftInPeriod = 0.0;
 
   //Construct a TimeControls with unlimited main time and otherwise zero initialized.
   TimeControls();
@@ -66,6 +66,9 @@ struct TimeControls {
 
   std::string toDebugString() const;
   std::string toDebugString(const Board& board, const BoardHistory& hist, double lagBuffer) const;
+
+ private:
+  std::string debugState(const char* sep) const;
 };
 
 #endif  // SEARCH_TIMECONTROLS_H_

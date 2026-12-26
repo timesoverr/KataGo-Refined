@@ -83,9 +83,7 @@ struct LoadedModel {
    */
   LoadedModel(const string& fileName, const string& expectedSha256);
 
-  LoadedModel() = delete;
-  LoadedModel(const LoadedModel&) = delete;
-  LoadedModel& operator=(const LoadedModel&) = delete;
+  KATAGO_DISABLE_COPY(LoadedModel);
 };
 
 /**
@@ -135,9 +133,7 @@ struct ComputeContext {
   ComputeContext(int nnX, int nnY, enabled_t useFP16Mode);
 
   ~ComputeContext();
-  ComputeContext() = delete;
-  ComputeContext(const ComputeContext&) = delete;
-  ComputeContext& operator=(const ComputeContext&) = delete;
+  KATAGO_DISABLE_COPY(ComputeContext);
 };
 
 /**
@@ -239,9 +235,7 @@ struct ComputeHandle {
     int maxBatchSize);
 
   ~ComputeHandle();
-  ComputeHandle() = delete;
-  ComputeHandle(const ComputeHandle&) = delete;
-  ComputeHandle& operator=(const ComputeHandle&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandle);
 };
 
 /**
@@ -292,9 +286,7 @@ struct InputBuffers {
 
   InputBuffers(const LoadedModel* loadedModel, int maxBatchSz, int nnXLen, int nnYLen);
   ~InputBuffers();
-  InputBuffers() = delete;
-  InputBuffers(const InputBuffers&) = delete;
-  InputBuffers& operator=(const InputBuffers&) = delete;
+  KATAGO_DISABLE_COPY(InputBuffers);
 };
 
 #endif // USE_METAL_BACKEND

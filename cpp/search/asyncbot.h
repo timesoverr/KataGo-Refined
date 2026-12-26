@@ -26,14 +26,14 @@ class AsyncBot {
   //Unless otherwise specified, functions in this class are NOT threadsafe, although they may spawn off asynchronous events.
   //Usage of this API should be single-threaded!
 
-  const Board& getRootBoard() const;
-  const BoardHistory& getRootHist() const;
-  Player getRootPla() const;
-  Player getPlayoutDoublingAdvantagePla() const;
-  const SearchParams& getParams() const;
+  const Board& getRootBoard() const { return search->rootBoard; }
+  const BoardHistory& getRootHist() const { return search->rootHistory; }
+  Player getRootPla() const { return search->rootPla; }
+  Player getPlayoutDoublingAdvantagePla() const { return search->getPlayoutDoublingAdvantagePla(); }
+  const SearchParams& getParams() const { return search->searchParams; }
 
   //Get the search directly. If the asyncbot is doing anything asynchronous, the search MAY STILL BE RUNNING!
-  const Search* getSearch() const;
+  const Search* getSearch() const { return search; }
   //Get the search, after stopping and waiting to terminate any existing search
   //Note that one still should NOT mind any threading issues using this search object and other asyncBot calls at the same time.
   Search* getSearchStopAndWait();
@@ -65,8 +65,8 @@ class AsyncBot {
   //If the move is not legal for the current player, returns false and does nothing, else returns true
   bool makeMove(Loc moveLoc, Player movePla);
   bool makeMove(Loc moveLoc, Player movePla, bool preventEncore);
-  bool isLegalTolerant(Loc moveLoc, Player movePla) const;
-  bool isLegalStrict(Loc moveLoc, Player movePla) const;
+  bool isLegalTolerant(Loc moveLoc, Player movePla) const { return search->isLegalTolerant(moveLoc,movePla); }
+  bool isLegalStrict(Loc moveLoc, Player movePla) const { return search->isLegalStrict(moveLoc,movePla); }
 
   //Begin searching and produce a move.
   //Will stop any ongoing search, waiting for a full stop.
@@ -78,8 +78,10 @@ class AsyncBot {
   void genMoveAsync(Player movePla, int searchId, const TimeControls& tc, double searchFactor, const std::function<void(Loc,int,Search*)>& onMove, const std::function<void()>& onSearchBegun);
 
   //Same as genMove, but waits directly for the move and returns it here.
-  Loc genMoveSynchronous(Player movePla, const TimeControls& tc);
-  Loc genMoveSynchronous(Player movePla, const TimeControls& tc, double searchFactor);
+  Loc genMoveSynchronous(Player movePla, const TimeControls& tc) { return genMoveSynchronous(movePla,tc,1.0,nullptr); }
+  Loc genMoveSynchronous(Player movePla, const TimeControls& tc, double searchFactor) {
+    return genMoveSynchronous(movePla,tc,searchFactor,nullptr);
+  }
   Loc genMoveSynchronous(Player movePla, const TimeControls& tc, double searchFactor, const std::function<void()>& onSearchBegun);
 
   //Begin pondering, returning immediately. Future genMoves may be faster if this is called.
@@ -149,25 +151,25 @@ class AsyncBot {
 
 
  private:
-  Search* search;
+  Search* search = nullptr;
 
-  std::mutex controlMutex;
-  std::condition_variable threadWaitingToSearch;
-  std::condition_variable userWaitingForStop;
-  std::thread searchThread;
+  std::mutex controlMutex{};
+  std::condition_variable threadWaitingToSearch{};
+  std::condition_variable userWaitingForStop{};
+  std::thread searchThread{};
 
-  bool isRunning;
-  bool isPondering;
-  bool isKilled;
-  std::atomic<bool> shouldStopNow;
-  int queuedSearchId;
-  std::function<void(Loc,int,Search*)> queuedOnMove;
-  TimeControls timeControls;
-  double searchFactor;
-  double analyzeCallbackPeriod;
-  double analyzeFirstCallbackAfter;
-  std::function<void(const Search* search)> analyzeCallback;
-  std::function<void()> searchBegunCallback;
+  bool isRunning = false;
+  bool isPondering = false;
+  bool isKilled = false;
+  std::atomic<bool> shouldStopNow{false};
+  int queuedSearchId = 0;
+  std::function<void(Loc,int,Search*)> queuedOnMove{};
+  TimeControls timeControls{};
+  double searchFactor = 1.0;
+  double analyzeCallbackPeriod = -1;
+  double analyzeFirstCallbackAfter = -1;
+  std::function<void(const Search* search)> analyzeCallback{};
+  std::function<void()> searchBegunCallback{};
 
   void stopAndWaitAlreadyLocked(std::unique_lock<std::mutex>& lock);
   void waitForSearchToEndAlreadyLocked(std::unique_lock<std::mutex>& lock);

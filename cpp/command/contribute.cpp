@@ -24,8 +24,7 @@
 
 #ifndef BUILD_DISTRIBUTED
 
-int MainCmds::contribute(const std::vector<std::string>& args) {
-  (void)args;
+int MainCmds::contribute(const std::vector<std::string>& /*args*/) {
   std::cout << "This version of KataGo was NOT compiled with support for distributed training." << std::endl;
   std::cout << "Compile with -DBUILD_DISTRIBUTED=1 in CMake, and/or see notes at https://github.com/lightvector/KataGo#compiling-katago" << std::endl;
   return 0;
@@ -34,8 +33,7 @@ int MainCmds::contribute(const std::vector<std::string>& args) {
 #else
 #if defined(CACHE_TENSORRT_PLAN) && defined(USE_TENSORRT_BACKEND)
 
-int MainCmds::contribute(const std::vector<std::string>& args) {
-  (void)args;
+int MainCmds::contribute(const std::vector<std::string>& /*args*/) {
   std::cout << "This version of KataGo was compiled with CACHE_TENSORRT_PLAN enabled, which does not support contribute due to excessive disk space usage and possible performance issues." << std::endl;
   std::cout << "Compile with CACHE_TENSORRT_PLAN=0 (-DUSE_CACHE_TENSORRT_PLAN=0 in CMake) instead." << std::endl;
   return 0;
@@ -81,7 +79,6 @@ static std::atomic<bool> shouldStopPrinted(false);
 
 static std::mutex controlMutex;
 
-
 // Some OSes, like windows, don't have SIGPIPE
 #ifdef SIGPIPE
 static std::atomic<int> sigPipeReceivedCount(0);
@@ -92,9 +89,8 @@ static void sigPipeHandler(int signal)
   }
 }
 
-static void sigPipeHandlerDoNothing(int signal)
+static void sigPipeHandlerDoNothing(int /*signal*/)
 {
-  (void)signal;
 }
 #endif
 
@@ -280,14 +276,11 @@ static void runAndUploadSingleGame(
 
       json initialStones = json::array();
       const Board& initialBoard = hist.initialBoard;
-      for(int y = 0; y < initialBoard.y_size; y++) {
-        for(int x = 0; x < initialBoard.x_size; x++) {
-          Loc loc = Location::getLoc(x, y, initialBoard.x_size);
-          Player locOwner = initialBoard.colors[loc];
-          if(locOwner != C_EMPTY)
-            initialStones.push_back(json::array({PlayerIO::playerToStringShort(locOwner), Location::toString(loc, initialBoard)}));
-        }
-      }
+      Location::forEachPoint(initialBoard.x_size,initialBoard.y_size,[&](int, int, Loc loc) {
+        Player locOwner = initialBoard.colors[loc];
+        if(locOwner != C_EMPTY)
+          initialStones.push_back(json::array({PlayerIO::playerToStringShort(locOwner), Location::toString(loc, initialBoard)}));
+      });
       ret["initialStones"] = initialStones;
       ret["initialPlayer"] = PlayerIO::playerToStringShort(hist.initialPla);
       ret["initialTurnNumber"] = hist.initialTurnNumber;
@@ -360,9 +353,8 @@ static void runAndUploadSingleGame(
         gameTask.blackManager->withDataWriters(
           nnEvalBlack,
           [gameData,&resultingFilename,&numDataRows,&producedFile](
-            TrainingDataWriter* tdataWriter, std::ofstream* sgfOut
+            TrainingDataWriter* tdataWriter, std::ofstream* /*sgfOut*/
           ) {
-            (void)sgfOut;
             testAssert(tdataWriter->isEmpty());
             tdataWriter->writeGame(*gameData);
             numDataRows = tdataWriter->numRowsInBuffer();
@@ -413,7 +405,6 @@ static void runAndUploadSingleGame(
   delete gameRunner;
 }
 
-
 int MainCmds::contribute(const vector<string>& args) {
   Board::initHash();
   ScoreValue::initTables();
@@ -424,37 +415,19 @@ int MainCmds::contribute(const vector<string>& args) {
   string userConfigFile;
   string overrideUserConfig;
   string caCertsFile;
-  try {
+  {
     KataGoCommandLine cmd("Run KataGo to generate training data for distributed training");
-    TCLAP::ValueArg<string> baseDirArg(
-      "","base-dir","Directory to download models, write game results, etc. (default ./katago_contribute)",
-      false,defaultBaseDir,"DIR"
-    );
-    TCLAP::ValueArg<double> deleteUnusedModelsAfterDaysArg(
-      "","delete-unused-models-after","After a model is unused for this many days, delete it from disk (default "+ Global::doubleToString(defaultDeleteUnusedModelsAfterDays)+")",
-      false,defaultDeleteUnusedModelsAfterDays,"DAYS"
-    );
-    TCLAP::ValueArg<string> userConfigFileArg("","config","Config file to use for server connection and/or GPU settings",false,string(),"FILE");
-    TCLAP::ValueArg<string> overrideUserConfigArg("","override-config","Override config parameters. Format: \"key=value, key=value,...\"",false,string(),"KEYVALUEPAIRS");
-    TCLAP::ValueArg<string> caCertsFileArg("","cacerts","CA certificates file for SSL (cacerts.pem, ca-bundle.crt)",false,string(),"FILE");
-    cmd.add(baseDirArg);
-    cmd.add(deleteUnusedModelsAfterDaysArg);
-    cmd.add(userConfigFileArg);
-    cmd.add(overrideUserConfigArg);
-    cmd.add(caCertsFileArg);
+    cmd.bindValue(baseDir, "base-dir","Directory to download models, write game results, etc. (default ./katago_contribute)",
+      false,defaultBaseDir,"DIR");
+    cmd.bindValue(deleteUnusedModelsAfterDays, "delete-unused-models-after","After a model is unused for this many days, delete it from disk (default "+ Global::doubleToString(defaultDeleteUnusedModelsAfterDays)+")",
+      false,defaultDeleteUnusedModelsAfterDays,"DAYS");
+    cmd.bindValue(userConfigFile, "config","Config file to use for server connection and/or GPU settings",false,string(),"FILE");
+    cmd.bindValue(overrideUserConfig, "override-config","Override config parameters. Format: \"key=value, key=value,...\"",false,string(),"KEYVALUEPAIRS");
+    cmd.bindValue(caCertsFile, "cacerts","CA certificates file for SSL (cacerts.pem, ca-bundle.crt)",false,string(),"FILE");
     cmd.parseArgs(args);
-    baseDir = baseDirArg.getValue();
-    deleteUnusedModelsAfterDays = deleteUnusedModelsAfterDaysArg.getValue();
-    userConfigFile = userConfigFileArg.getValue();
-    overrideUserConfig = overrideUserConfigArg.getValue();
-    caCertsFile = caCertsFileArg.getValue();
 
     if(!std::isfinite(deleteUnusedModelsAfterDays) || deleteUnusedModelsAfterDays < 0 || deleteUnusedModelsAfterDays > 20000)
       throw StringError("-delete-unused-models-after: invalid value");
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   ConfigParser* userCfg;
@@ -512,8 +485,7 @@ int MainCmds::contribute(const vector<string>& args) {
     bool foundCaCerts = false;
     for(const string& path: possiblePaths) {
       std::ifstream infile;
-      bool couldOpen = FileUtils::tryOpen(infile,path);
-      if(couldOpen) {
+      if(FileUtils::tryOpen(infile,path)) {
         foundCaCerts = true;
         caCertsFile = path;
         break;
@@ -531,8 +503,7 @@ int MainCmds::contribute(const vector<string>& args) {
   else {
     if(caCertsFile != "/dev/null") {
       std::ifstream infile;
-      bool couldOpen = FileUtils::tryOpen(infile,caCertsFile);
-      if(!couldOpen) {
+      if(!FileUtils::tryOpen(infile,caCertsFile)) {
         throw StringError("cacerts file was not found or could not be opened: " + caCertsFile);
       }
     }
@@ -540,10 +511,8 @@ int MainCmds::contribute(const vector<string>& args) {
 
   const bool logToStdoutDefault = true;
   const bool logToStderrDefault = false;
-  const bool logTime = true;
   // Explicitly avoid logging config contents, this contains the user's password.
-  const bool logConfigContents = false;
-  Logger logger(userCfg, logToStdoutDefault, logToStderrDefault, logTime, logConfigContents);
+  Logger logger(userCfg, logToStdoutDefault, logToStderrDefault, /*logTime=*/true, /*logConfigContents=*/false);
 
   logger.write("Distributed Self Play Engine starting...");
 
@@ -688,9 +657,7 @@ int MainCmds::contribute(const vector<string>& args) {
   logger.write(string("Git revision: ") + Version::getGitRevision());
 
   {
-    const bool randFileName = true;
-    const double errorTolFactor = 1.0;
-    NNEvaluator* tinyNNEval = TinyModelTest::runTinyModelTest(baseDir, logger, *userCfg, randFileName, errorTolFactor);
+    NNEvaluator* tinyNNEval = TinyModelTest::runTinyModelTest(baseDir, logger, *userCfg, /*randFileName=*/true, /*errorTolFactor=*/1.0);
     //Before we delete the tinyNNEval, it conveniently has all the info about what gpuidxs the user wants from the config, so
     //use it to tune everything.
 #ifdef USE_OPENCL_BACKEND
@@ -858,8 +825,7 @@ int MainCmds::contribute(const vector<string>& args) {
     Rand thisLoopSeedRand;
     while(true) {
       GameTask gameTask;
-      bool success = gameTaskQueue.waitPop(gameTask);
-      if(!success)
+      if(!gameTaskQueue.waitPop(gameTask))
         break;
       shouldPause->waitUntilFalse();
       if(!shouldStopGracefullyFunc()) {
@@ -902,8 +868,7 @@ int MainCmds::contribute(const vector<string>& args) {
     try {
       modelInfo.failIfSha256Mismatch(modelFile);
     }
-    catch(const StringError& e) {
-      (void)e;
+    catch(const StringError& /*e*/) {
       //If it's wrong, fail (it means someone modified the file on disk, or there was harddrive corruption, or something, since that file
       //must have been valid at download time), but also rename the file out of the way so that if we restart the program, the next try
       //will do a fresh download.
@@ -1189,8 +1154,7 @@ int MainCmds::contribute(const vector<string>& args) {
 
       //Make sure that among multiple task loops, that we can't loop or query too fast.
       {
-        double now = timer.getSeconds();
-        if(now < lastTaskQueryTime + taskLoopSleepTime)
+        if(double now = timer.getSeconds(); now < lastTaskQueryTime + taskLoopSleepTime)
           continue;
       }
 
@@ -1311,14 +1275,8 @@ int MainCmds::contribute(const vector<string>& args) {
 
       //If we happen to be rating the same net as for selfplay, then just load it from the selfplay manager
       if(task.isRatingGame) {
-        if(selfplayManager->hasModel(task.modelBlack.name))
-          blackManager = selfplayManager;
-        else
-          blackManager = ratingManager;
-        if(selfplayManager->hasModel(task.modelWhite.name))
-          whiteManager = selfplayManager;
-        else
-          whiteManager = ratingManager;
+        blackManager = selfplayManager->hasModel(task.modelBlack.name) ? selfplayManager : ratingManager;
+        whiteManager = selfplayManager->hasModel(task.modelWhite.name) ? selfplayManager : ratingManager;
       }
       else {
         blackManager = selfplayManager;
@@ -1336,8 +1294,7 @@ int MainCmds::contribute(const vector<string>& args) {
         if(taskCfg.contains("backendRefTestLenienceFactor"))
           backendRefLenienceFactor = taskCfg.getDouble("backendRefTestLenienceFactor", 0.01, 10000.0);
       }
-      catch(const StringError& e) {
-        (void)e;
+      catch(const StringError& /*e*/) {
       }
 
       suc = loadNeuralNetIntoManager(blackManager,task.modelBlack,modelFileBlack,task.isRatingGame,backendRefLenienceFactor);

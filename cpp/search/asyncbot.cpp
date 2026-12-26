@@ -27,14 +27,6 @@ AsyncBot::AsyncBot(
   Logger* l,
   const string& randSeed
 )
-  :search(NULL),
-   controlMutex(),threadWaitingToSearch(),userWaitingForStop(),searchThread(),
-   isRunning(false),isPondering(false),isKilled(false),shouldStopNow(false),
-   queuedSearchId(0),queuedOnMove(),timeControls(),searchFactor(1.0),
-   analyzeCallbackPeriod(-1),
-   analyzeFirstCallbackAfter(-1),
-   analyzeCallback(),
-   searchBegunCallback()
 {
   search = new Search(params,nnEval,l,randSeed);
   searchThread = std::thread(searchThreadLoop,this,l);
@@ -47,14 +39,6 @@ AsyncBot::AsyncBot(
   Logger* l,
   const string& randSeed
 )
-  :search(NULL),
-   controlMutex(),threadWaitingToSearch(),userWaitingForStop(),searchThread(),
-   isRunning(false),isPondering(false),isKilled(false),shouldStopNow(false),
-   queuedSearchId(0),queuedOnMove(),timeControls(),searchFactor(1.0),
-   analyzeCallbackPeriod(-1),
-   analyzeFirstCallbackAfter(-1),
-   analyzeCallback(),
-   searchBegunCallback()
 {
   search = new Search(params,nnEval,humanEval,l,randSeed);
   searchThread = std::thread(searchThreadLoop,this,l);
@@ -72,29 +56,9 @@ AsyncBot::~AsyncBot() {
   delete search;
 }
 
-
-const Board& AsyncBot::getRootBoard() const {
-  return search->rootBoard;
-}
-const BoardHistory& AsyncBot::getRootHist() const {
-  return search->rootHistory;
-}
-Player AsyncBot::getRootPla() const {
-  return search->rootPla;
-}
-Player AsyncBot::getPlayoutDoublingAdvantagePla() const {
-  return search->getPlayoutDoublingAdvantagePla();
-}
-
 Search* AsyncBot::getSearchStopAndWait() {
   stopAndWait();
   return search;
-}
-const Search* AsyncBot::getSearch() const {
-  return search;
-}
-const SearchParams& AsyncBot::getParams() const {
-  return search->searchParams;
 }
 
 void AsyncBot::setPosition(Player pla, const Board& board, const BoardHistory& history) {
@@ -171,13 +135,6 @@ bool AsyncBot::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
   return search->makeMove(moveLoc,movePla,preventEncore);
 }
 
-bool AsyncBot::isLegalTolerant(Loc moveLoc, Player movePla) const {
-  return search->isLegalTolerant(moveLoc,movePla);
-}
-bool AsyncBot::isLegalStrict(Loc moveLoc, Player movePla) const {
-  return search->isLegalStrict(moveLoc,movePla);
-}
-
 void AsyncBot::genMoveAsync(Player movePla, int searchId, const TimeControls& tc, const std::function<void(Loc,int,Search*)>& onMove) {
   genMoveAsync(movePla,searchId,tc,1.0,onMove,nullptr);
 }
@@ -209,14 +166,6 @@ void AsyncBot::genMoveAsync(Player movePla, int searchId, const TimeControls& tc
   searchBegunCallback = onSearchBegun;
   lock.unlock();
   threadWaitingToSearch.notify_all();
-}
-
-Loc AsyncBot::genMoveSynchronous(Player movePla, const TimeControls& tc) {
-  return genMoveSynchronous(movePla,tc,1.0,nullptr);
-}
-
-Loc AsyncBot::genMoveSynchronous(Player movePla, const TimeControls& tc, double sf) {
-  return genMoveSynchronous(movePla,tc,sf,nullptr);
 }
 
 Loc AsyncBot::genMoveSynchronous(Player movePla, const TimeControls& tc, double sf, const std::function<void()>& onSearchBegun) {

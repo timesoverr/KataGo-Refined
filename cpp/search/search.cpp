@@ -38,17 +38,11 @@ static string makeSeed(const Search& search, int threadIdx) {
 
 SearchThread::SearchThread(int tIdx, const Search& search)
   :threadIdx(tIdx),
-   pla(search.rootPla),board(search.rootBoard),
+   pla(search.rootPla),
+   board(search.rootBoard),
    history(search.rootHistory),
    graphHash(search.rootGraphHash),
-   graphPath(),
-   shouldCountPlayout(false),
-   rand(makeSeed(search,tIdx)),
-   nnResultBuf(),
-   statsBuf(),
-   upperBoundVisitsLeft(1e30),
-   oldNNOutputsToCleanUp(),
-   illegalMoveHashes()
+   rand(makeSeed(search,tIdx))
 {
   statsBuf.resize(NNPos::MAX_NN_POLICY_SIZE);
   graphPath.reserve(256);
@@ -70,49 +64,12 @@ Search::Search(const SearchParams& params, NNEvaluator* nnEval, Logger* lg, cons
   :Search(params,nnEval,NULL,lg,rSeed)
 {}
 Search::Search(const SearchParams& params, NNEvaluator* nnEval, NNEvaluator* humanEval, Logger* lg, const string& rSeed)
-  :rootPla(P_BLACK),
-   rootBoard(),
-   rootHistory(),
-   rootGraphHash(),
-   rootHintLoc(Board::NULL_LOC),
-   avoidMoveUntilByLocBlack(),avoidMoveUntilByLocWhite(),avoidMoveUntilRescaleRoot(false),
-   rootFocus(nullptr),rootFocusCleanupMutex(),rootFocusToCleanUp(),
-   rootSymmetries(),
-   rootPruneOnlySymmetries(),
-   rootSafeArea(NULL),
-   recentScoreCenter(0.0),
-   mirroringPla(C_EMPTY),
-   mirrorAdvantage(0.0),
-   mirrorCenterSymmetryError(1e10),
-   alwaysIncludeOwnerMap(false),
-   searchParams(params),numSearchesBegun(0),searchNodeAge(0),
-   plaThatSearchIsFor(C_EMPTY),plaThatSearchIsForLastSearch(C_EMPTY),
-   visitCapForBlack(0),visitCapForWhite(0),
-   lastSearchNumPlayouts(0),
-   effectiveSearchTimeCarriedOver(0.0),
+  :searchParams(params),
    randSeed(rSeed),
-   rootKoHashTable(NULL),
-   valueWeightDistribution(NULL),
-   patternBonusTable(NULL),
-   externalPatternBonusTable(nullptr),
-   evalCache(nullptr),
    nonSearchRand(rSeed + string("$nonSearchRand")),
    logger(lg),
    nnEvaluator(nnEval),
-   humanEvaluator(humanEval),
-   nnXLen(),
-   nnYLen(),
-   policySize(),
-   rootNode(NULL),
-   nodeTable(NULL),
-   mutexPool(NULL),
-   subtreeValueBiasTable(NULL),
-   numThreadsSpawned(0),
-   threads(NULL),
-   threadTasks(NULL),
-   threadTasksRemaining(NULL),
-   oldNNOutputsToCleanUpMutex(),
-   oldNNOutputsToCleanUp()
+   humanEvaluator(humanEval)
 {
   testAssert(logger != NULL);
   nnXLen = nnEval->getNNXLen();
@@ -161,16 +118,6 @@ Search::~Search() {
   delete subtreeValueBiasTable;
   delete patternBonusTable;
   killThreads();
-}
-
-const Board& Search::getRootBoard() const {
-  return rootBoard;
-}
-const BoardHistory& Search::getRootHist() const {
-  return rootHistory;
-}
-Player Search::getRootPla() const {
-  return rootPla;
 }
 
 Player Search::getPlayoutDoublingAdvantagePla() const {
@@ -283,8 +230,7 @@ void Search::setRootFocus(const std::vector<Loc>& moves, const std::vector<doubl
     newFocus->prob = std::min(prob, MAX_ROOT_FOCUS_PROB);
   }
   //Search threads may still be using the old struct, so defer freeing it until no search is running.
-  FocusMoves* oldFocus = rootFocus.exchange(newFocus, std::memory_order_acq_rel);
-  if(oldFocus != nullptr) {
+  if(FocusMoves* oldFocus = rootFocus.exchange(newFocus, std::memory_order_acq_rel); oldFocus != nullptr) {
     std::lock_guard<std::mutex> lock(rootFocusCleanupMutex);
     rootFocusToCleanUp.push_back(oldFocus);
   }
@@ -318,7 +264,6 @@ void Search::setRootSymmetryPruningOnly(const std::vector<int>& v) {
   clearSearch();
   rootPruneOnlySymmetries = v;
 }
-
 
 void Search::setParams(const SearchParams& params) {
   clearSearch();
@@ -387,18 +332,9 @@ bool Search::isLegalTolerant(Loc moveLoc, Player movePla) const {
   //A move by the player not to move is made after restarting the history (setPlayerAndClearHistory), which removes
   //all ko recapture blocks, so it can never be a pass for ko and must be an ordinary legal move.
   if(movePla != rootPla) {
-    const bool multiStoneSuicideLegal = true;
-    return rootBoard.isLegalIgnoringKo(moveLoc,movePla,multiStoneSuicideLegal);
+    return rootBoard.isLegalIgnoringKo(moveLoc,movePla,/*multiStoneSuicideLegal=*/true);
   }
   return rootHistory.isLegalTolerant(rootBoard,moveLoc,movePla);
-}
-
-bool Search::isLegalStrict(Loc moveLoc, Player movePla) const {
-  return movePla == rootPla && rootHistory.isLegal(rootBoard,moveLoc,movePla);
-}
-
-bool Search::makeMove(Loc moveLoc, Player movePla) {
-  return makeMove(moveLoc,movePla,false);
 }
 
 bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
@@ -437,8 +373,7 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
     //This is a safeguard against any oddity involving node preservation into states that
     //were considered terminal.
     if(child != NULL) {
-      NNOutput* nnOutput = child->getNNOutput();
-      if(nnOutput == NULL)
+      if(NNOutput* nnOutput = child->getNNOutput(); nnOutput == NULL)
         child = NULL;
     }
 
@@ -456,9 +391,8 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
       SearchNode* oldRootNode = rootNode;
 
       //Okay, this is now our new root! Create a copy so as to keep the root out of the node table.
-      const bool copySubtreeValueBias = false;
       const bool forceNonTerminal = rootHistory.isGameFinished; // Make sure the root isn't considered terminal if game would be finished.
-      rootNode = new SearchNode(*child, forceNonTerminal, copySubtreeValueBias);
+      rootNode = new SearchNode(*child, forceNonTerminal, /*copySubtreeValueBias=*/false);
       //Sweep over the new root marking it as good (calling NULL function), and then delete anything unmarked.
       //This will include the old copy of the child that we promoted to root.
       applyRecursivelyAnyOrderMulithreaded({rootNode}, NULL);
@@ -493,11 +427,6 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
     clearSearch();
 
   return true;
-}
-
-
-Loc Search::runWholeSearchAndGetMove(Player movePla) {
-  return runWholeSearchAndGetMove(movePla,false);
 }
 
 Loc Search::runWholeSearchAndGetMove(Player movePla, bool pondering) {
@@ -575,8 +504,7 @@ void Search::runWholeSearch(
   int capThreads = 0x3fffFFFF;
   if(searchParams.minPlayoutsPerThread > 0.0) {
     int64_t numNewPlayouts = std::min(maxVisits - numNonPlayoutVisits, maxPlayouts);
-    double cap = numNewPlayouts / searchParams.minPlayoutsPerThread;
-    if(!std::isnan(cap) && cap < (double)0x3fffFFFF) {
+    if(double cap = numNewPlayouts / searchParams.minPlayoutsPerThread; !std::isnan(cap) && cap < (double)0x3fffFFFF) {
       capThreads = std::max(1, (int)floor(cap));
     }
   }
@@ -887,8 +815,7 @@ void Search::beginSearch(bool pondering) {
         //Fix up the number of visits of the root node after doing this filtering
         int64_t newNumVisits = 0;
         for(int i = 0; i<childrenCapacity; i++) {
-          const SearchNode* child = children[i].getIfAllocated();
-          if(child == NULL)
+          if(const SearchNode* child = children[i].getIfAllocated(); child == NULL)
             break;
           int64_t edgeVisits = children[i].getEdgeVisits();
           newNumVisits += edgeVisits;
@@ -1094,8 +1021,7 @@ void Search::recursivelyRecomputeStats(SearchNode& n) {
     int childrenCapacity = children.getCapacity();
     int i = 0;
     for(; i<childrenCapacity; i++) {
-      SearchNode* child = children[i].getIfAllocated();
-      if(child == NULL)
+      if(SearchNode* child = children[i].getIfAllocated(); child == NULL)
         break;
       foundAnyChildren = true;
     }
@@ -1189,7 +1115,6 @@ void Search::recursivelyRecordEvalCache(SearchNode& n) {
   applyRecursivelyPostOrderMulithreaded(nodes,&f);
 }
 
-
 //The caps are tracked by color rather than relative to the root player, so that a tree built while pondering
 //stays valid for the following search on our own turn, and vice versa.
 void Search::applyVisitCapsForSearch() {
@@ -1214,13 +1139,12 @@ void Search::computeRootValues() {
   //rootSafeArea is strictly pass-alive groups and strictly safe territory.
   bool nonPassAliveStones = false;
   bool safeBigTerritories = false;
-  bool unsafeBigTerritories = false;
   bool isMultiStoneSuicideLegal = rootHistory.suicideLegalForPassAlive();
   rootBoard.calculateArea(
     rootSafeArea,
     nonPassAliveStones,
     safeBigTerritories,
-    unsafeBigTerritories,
+    /*unsafeBigTerritories=*/false,
     isMultiStoneSuicideLegal
   );
 
@@ -1242,8 +1166,7 @@ void Search::computeRootValues() {
     //Grab a neural net evaluation for the current position and use that as the center
     if(!foundExpectedScoreFromTree) {
       NNResultBuf nnResultBuf;
-      bool includeOwnerMap = true;
-      computeRootNNEvaluation(nnResultBuf,includeOwnerMap);
+      computeRootNNEvaluation(nnResultBuf,/*includeOwnerMap=*/true);
       expectedScore = nnResultBuf.result->whiteScoreMean;
     }
 
@@ -1266,7 +1189,6 @@ void Search::computeRootValues() {
     subtreeValueBiasTable = NULL;
   }
 }
-
 
 bool Search::runSinglePlayout(SearchThread& thread, double upperBoundVisitsLeft) {
   //Store this value, used for futile-visit pruning this thread's root children selections.
@@ -1391,8 +1313,7 @@ bool Search::playoutDescend(
         }
       }
 
-      bool isReInit = true;
-      initNodeNNOutput(thread,node,isRoot,true,isReInit);
+      initNodeNNOutput(thread,node,isRoot,true,/*isReInit=*/true);
 
       {
         NNOutput* nnOutput = node.getNNOutput();
@@ -1563,7 +1484,6 @@ bool Search::playoutDescend(
 
   return shouldUpdateChildAncestors;
 }
-
 
 //If edge visits is too much smaller than the child's visits, we can avoid descending.
 //Instead just add edge visits and return immediately.

@@ -706,8 +706,7 @@ struct Builder {
 
   // SwiGLU FFN block, NHWC-core: input/output both NHWC [N,H,W,C].
   string buildTransformerFFNBlockNhwc(const string& inNhwc, const TransformerFFNDesc& ffn) {
-    if(!ffn.useSwiGLU)
-      throw StringError("OnnxModelBuilder: non-SwiGLU transformer FFN not supported");
+    StringError::raiseIf(!ffn.useSwiGLU, "OnnxModelBuilder: non-SwiGLU transformer FFN not supported");
     string xn = transformerRMSNormNhwc(inNhwc, ffn.preLN);        // [N,H,W,C]
     string a = projMatMulNhwc(xn, ffn.linear1);     // [N,H,W,ffnC]
     string g = projMatMulNhwc(xn, ffn.linearGate);  // [N,H,W,ffnC]
@@ -721,8 +720,7 @@ struct Builder {
 
   // SwiGLU FFN block, genuine NCHW (per-block): the trtTransformerNHWC=false path. All ops NCHW.
   string buildTransformerFFNBlock(const string& input, const TransformerFFNDesc& ffn, const string& maskName) {
-    if(!ffn.useSwiGLU)
-      throw StringError("OnnxModelBuilder: non-SwiGLU transformer FFN not supported");
+    StringError::raiseIf(!ffn.useSwiGLU, "OnnxModelBuilder: non-SwiGLU transformer FFN not supported");
     string xn = transformerRMSNorm(input, ffn.preLN, maskName);
     string a = projConv(xn, ffn.linear1);     // [N, ffnC, H, W]
     string g = projConv(xn, ffn.linearGate);  // [N, ffnC, H, W]

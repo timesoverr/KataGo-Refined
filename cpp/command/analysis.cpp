@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include "../core/global.h"
 #include "../core/config_parser.h"
 #include "../core/timer.h"
@@ -8,6 +10,7 @@
 #include "../program/setup.h"
 #include "../program/playutils.h"
 #include "../program/play.h"
+#include "../command/analysishelpers.h"
 #include "../command/commandline.h"
 #include "../core/test.h"
 #include "../main.h"
@@ -65,47 +68,47 @@ struct AnalyzeRequest {
 //Used when focusMoves is specified without focusProb.
 static constexpr double DEFAULT_FOCUS_PROB = 0.5;
 
-//Parse a json array of integers from min to max. Elements may also be floats with a whole number value, such as 1.0,
-//since some json libraries write numbers that way. Returns false if any element is not such a number.
-static bool tryParseIntegerArray(const json& value, int64_t min, int64_t max, vector<int64_t>& out) {
-  out.clear();
-  if(!value.is_array())
-    return false;
-  for(const json& elt: value) {
-    int64_t x;
-    if(elt.is_number_unsigned()) {
-      uint64_t u = elt.get<uint64_t>();
-      if(u > (uint64_t)std::numeric_limits<int64_t>::max())
-        return false;
-      x = (int64_t)u;
-    }
-    else if(elt.is_number_integer()) {
-      x = elt.get<int64_t>();
-    }
-    else if(elt.is_number_float()) {
-      double d = elt.get<double>();
-      //Check that the conversion is defined before doing it. Both bounds are exact as doubles. The range check against
-      //min and max is done below on the converted integer, since they may not be exact as doubles.
-      if(!std::isfinite(d) || d != std::floor(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0)
-        return false;
-      x = (int64_t)d;
-    }
-    else {
+// JSON stores large positive integers as uint64_t. Check their range before
+// conversion so a huge positive priority cannot wrap to a valid negative one.
+static bool readJsonInteger(const json& v, int64_t min, int64_t max, bool allowWholeFloat, int64_t& out) {
+  int64_t x;
+  if(v.is_number_unsigned()) {
+    const uint64_t u = v.get<uint64_t>();
+    if(u > (uint64_t)std::numeric_limits<int64_t>::max())
       return false;
-    }
-    if(x < min || x > max)
-      return false;
-    out.push_back(x);
+    x = (int64_t)u;
   }
+  else if(v.is_number_integer())
+    x = v.get<int64_t>();
+  else if(allowWholeFloat && v.is_number_float()) {
+    const double d = v.get<double>();
+    // Both bounds are exact as doubles. Check the caller's bounds as integers.
+    if(!std::isfinite(d) || d != std::floor(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+      return false;
+    x = (int64_t)d;
+  }
+  else
+    return false;
+  if(x < min || x > max)
+    return false;
+  out = x;
   return true;
 }
 
-static bool tryParseIntArray(const json& value, vector<int>& out) {
-  vector<int64_t> buf;
+// Arrays also accept whole-number floats since some clients emit e.g. 1.0.
+template<class T>
+static bool tryParseIntegerArray(const json& value, vector<T>& out) {
+  static_assert(std::is_same_v<T,int> || std::is_same_v<T,int64_t>);
   out.clear();
-  if(!tryParseIntegerArray(value, std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), buf))
+  if(!value.is_array())
     return false;
-  out.assign(buf.begin(), buf.end());
+  out.reserve(value.size());
+  for(const json& elt: value) {
+    int64_t x;
+    if(!readJsonInteger(elt,std::numeric_limits<T>::min(),std::numeric_limits<T>::max(),true,x))
+      return false;
+    out.push_back(static_cast<T>(x));
+  }
   return true;
 }
 
@@ -141,7 +144,7 @@ int MainCmds::analysis(const vector<string>& args) {
   bool quitWithoutWaiting;
 
   KataGoCommandLine cmd("Run KataGo parallel JSON-based analysis engine.");
-  try {
+  {
     cmd.addConfigFileArg("","analysis_example.cfg");
     cmd.addModelFileArg();
     cmd.addHumanModelFileArg();
@@ -149,22 +152,16 @@ int MainCmds::analysis(const vector<string>& args) {
     cmd.addOverrideConfigArg();
 
     TCLAP::ValueArg<int> numAnalysisThreadsArg("","analysis-threads","Analyze up to this many positions in parallel. Equivalent to numAnalysisThreads in the config.",false,0,"THREADS");
-    TCLAP::SwitchArg quitWithoutWaitingArg("","quit-without-waiting","When stdin is closed, quit quickly without waiting for queued tasks");
     cmd.add(numAnalysisThreadsArg);
-    cmd.add(quitWithoutWaitingArg);
+    cmd.bindSwitch(quitWithoutWaiting, "quit-without-waiting","When stdin is closed, quit quickly without waiting for queued tasks");
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
     humanModelFile = cmd.getHumanModelFile();
     numAnalysisThreadsCmdlineSpecified = numAnalysisThreadsArg.isSet();
     numAnalysisThreadsCmdline = numAnalysisThreadsArg.getValue();
-    quitWithoutWaiting = quitWithoutWaitingArg.getValue();
 
     cmd.getConfig(cfg);
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
   cfg.applyAlias("numSearchThreadsPerAnalysisThread", "numSearchThreads");
 
@@ -176,13 +173,11 @@ int MainCmds::analysis(const vector<string>& args) {
     throw StringError("Invalid value for numAnalysisThreads: " + Global::intToString(numAnalysisThreads));
 
   const bool forDeterministicTesting =
-    cfg.contains("forDeterministicTesting") ? cfg.getBool("forDeterministicTesting") : false;
+    cfg.getBoolOr("forDeterministicTesting",false);
   if(forDeterministicTesting)
     seedRand.init("forDeterministicTesting");
 
-  const bool logToStdoutDefault = false;
-  const bool logToStderrDefault = true;
-  Logger logger(&cfg, logToStdoutDefault, logToStderrDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/false, /*logToStderrDefault=*/true);
   const bool logToStderr = logger.isLoggingToStderr();
 
   logger.write("Analysis Engine starting...");
@@ -191,13 +186,13 @@ int MainCmds::analysis(const vector<string>& args) {
     cerr << Version::getKataGoVersionForHelp() << endl;
   }
 
-  const bool logAllRequests = cfg.contains("logAllRequests") ? cfg.getBool("logAllRequests") : false;
-  const bool logAllResponses = cfg.contains("logAllResponses") ? cfg.getBool("logAllResponses") : false;
-  const bool logErrorsAndWarnings = cfg.contains("logErrorsAndWarnings") ? cfg.getBool("logErrorsAndWarnings") : true;
-  const bool logSearchInfo = cfg.contains("logSearchInfo") ? cfg.getBool("logSearchInfo") : false;
+  const bool logAllRequests = cfg.getBoolOr("logAllRequests",false);
+  const bool logAllResponses = cfg.getBoolOr("logAllResponses",false);
+  const bool logErrorsAndWarnings = cfg.getBoolOr("logErrorsAndWarnings",true);
+  const bool logSearchInfo = cfg.getBoolOr("logSearchInfo",false);
   const PrintTreeOptions logSearchTreeOptions = Setup::loadLogSearchTreeOptions(cfg);
 
-  const bool warnUnusedFields = cfg.contains("warnUnusedFields") ? cfg.getBool("warnUnusedFields") : true;
+  const bool warnUnusedFields = cfg.getBoolOr("warnUnusedFields",true);
 
   auto loadParams = [&humanModelFile](ConfigParser& config, SearchParams& params, Player& perspective, Player defaultPerspective) {
     bool hasHumanModel = humanModelFile != "";
@@ -219,30 +214,21 @@ int MainCmds::analysis(const vector<string>& args) {
     patternBonusTable = std::move(tables[0]);
   }
 
-  const int analysisPVLen = cfg.contains("analysisPVLen") ? cfg.getInt("analysisPVLen",1,1000) : 15;
+  const int analysisPVLen = cfg.getIntOr("analysisPVLen",1,1000,15);
   const bool assumeMultipleStartingBlackMovesAreHandicap =
-    cfg.contains("assumeMultipleStartingBlackMovesAreHandicap") ? cfg.getBool("assumeMultipleStartingBlackMovesAreHandicap") : true;
-  const bool preventEncore = cfg.contains("preventCleanupPhase") ? cfg.getBool("preventCleanupPhase") : true;
+    cfg.getBoolOr("assumeMultipleStartingBlackMovesAreHandicap",true);
+  const bool preventEncore = cfg.getBoolOr("preventCleanupPhase",true);
 
   NNEvaluator* nnEval = NULL;
   NNEvaluator* humanEval = NULL;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = numAnalysisThreads * defaultParams.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::requireFromConfig(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    const Setup::LocalModelSetup models{
+      cfg,logger,seedRand,numAnalysisThreads * defaultParams.numThreads,Setup::SETUP_FOR_ANALYSIS,NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,false,Setup::MaxBatchSizeRequest::requireFromConfig()
+    };
+    nnEval = models.load(modelFile);
     if(humanModelFile != "") {
-      humanEval = Setup::initializeNNEvaluator(
-        humanModelFile,humanModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-        NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::requireFromConfig(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_ANALYSIS
-      );
+      humanEval = models.load(humanModelFile);
       if(!humanEval->requiresSGFMetadata()) {
         string warning;
         warning += "WARNING: Human model was not trained from SGF metadata to vary by rank! Did you pass the wrong model for -human-model?\n";
@@ -335,8 +321,7 @@ int MainCmds::analysis(const vector<string>& args) {
   auto writeLoop = [&toWriteQueue]() {
     while(true) {
       string* message;
-      bool suc = toWriteQueue.waitPop(message);
-      if(!suc)
+      if(!toWriteQueue.waitPop(message))
         break;
       cout << *message << endl;
       delete message;
@@ -348,8 +333,7 @@ int MainCmds::analysis(const vector<string>& args) {
     //of a response relative to the request or error that produced it does not depend on thread timing.
     if(logAllResponses)
       logger.write("Response: " + *s);
-    bool suc = toWriteQueue.forcePush(s);
-    if(!suc)
+    if(!toWriteQueue.forcePush(s))
       delete s;
   };
 
@@ -431,8 +415,7 @@ int MainCmds::analysis(const vector<string>& args) {
   ](AsyncBot* bot, int threadIdx) {
     while(true) {
       std::pair<std::pair<int64_t,int64_t>,AnalyzeRequest*> analysisItem;
-      bool suc = toAnalyzeQueue.waitPop(analysisItem);
-      if(!suc)
+      if(!toAnalyzeQueue.waitPop(analysisItem))
         break;
       AnalyzeRequest* request = analysisItem.second;
       int expected = AnalyzeRequest::STATUS_IN_QUEUE;
@@ -469,8 +452,7 @@ int MainCmds::analysis(const vector<string>& args) {
 
         if(request->reportDuringSearch) {
           std::function<void(const Search* search)> callback = [&request,&reportAnalysis](const Search* search) {
-            const bool isDuringSearch = true;
-            reportAnalysis(request,search,isDuringSearch);
+            reportAnalysis(request,search,/*isDuringSearch=*/true);
           };
           bot->genMoveSynchronousAnalyze(
             pla, TimeControls(), searchFactor,
@@ -489,9 +471,8 @@ int MainCmds::analysis(const vector<string>& args) {
         }
 
         {
-          const bool isDuringSearch = false;
           const Search* search = bot->getSearch();
-          bool analysisWritten = reportAnalysis(request,search,isDuringSearch);
+          bool analysisWritten = reportAnalysis(request,search,/*isDuringSearch=*/false);
           //If the search didn't have any root or root neural net output, it must have been interrupted and we must be quitting imminently
           if(!analysisWritten) {
             //If the reason we stopped was because we noticed a terminate, then we will write out a dummy response even if we didn't have
@@ -593,8 +574,7 @@ int MainCmds::analysis(const vector<string>& args) {
     request->focusMoves = focusMoves;
     request->focusWeights = focusWeights;
     request->focusProb = focusProb;
-    int status = request->status.load(std::memory_order_acquire);
-    if(status >= 0)
+    if(int status = request->status.load(std::memory_order_acquire); status >= 0)
       bots[status]->setRootFocus(focusMoves,focusWeights,focusProb);
   };
 
@@ -622,7 +602,7 @@ int MainCmds::analysis(const vector<string>& args) {
         continue;
       }
 
-      if(input.find("id") == input.end() || !input["id"].is_string()) {
+      if(!input.contains("id") || !input["id"].is_string()) {
         reportError("Request must have a string \"id\" field");
         continue;
       }
@@ -631,7 +611,7 @@ int MainCmds::analysis(const vector<string>& args) {
       rbase.id = input["id"].get<string>();
 
       //Special actions
-      if(input.find("action") != input.end() && input["action"].is_string()) {
+      if(input.contains("action") && input["action"].is_string()) {
         string action = input["action"].get<string>();
         auto broadActionKeysIter = broadActionKeys.find(action);
         if(warnUnusedFields && broadActionKeysIter != broadActionKeys.end()) {
@@ -664,27 +644,7 @@ int MainCmds::analysis(const vector<string>& args) {
           pushToWrite(new string(input.dump()));
         }
         else if(action == "query_models") {
-          input["models"] = json::array();
-          if(nnEval != NULL) {
-            json modelInfo;
-            modelInfo["name"] = nnEval->getModelName();
-            modelInfo["internalName"] = nnEval->getInternalModelName();
-            modelInfo["maxBatchSize"] = nnEval->getMaxBatchSize();
-            modelInfo["usesHumanSLProfile"] = nnEval->requiresSGFMetadata();
-            modelInfo["version"] = nnEval->getModelVersion();
-            modelInfo["usingFP16"] = nnEval->getUsingFP16Mode().toString();
-            input["models"].push_back(modelInfo);
-          }
-          if(humanEval != NULL) {
-            json modelInfo;
-            modelInfo["name"] = humanEval->getModelName();
-            modelInfo["internalName"] = humanEval->getInternalModelName();
-            modelInfo["maxBatchSize"] = humanEval->getMaxBatchSize();
-            modelInfo["usesHumanSLProfile"] = humanEval->requiresSGFMetadata();
-            modelInfo["version"] = humanEval->getModelVersion();
-            modelInfo["usingFP16"] = humanEval->getUsingFP16Mode().toString();
-            input["models"].push_back(modelInfo);
-          }
+          input["models"] = AnalysisIO::models(nnEval,humanEval);
           pushToWrite(new string(input.dump()));
         }
         else if(action == "clear_cache") {
@@ -696,57 +656,29 @@ int MainCmds::analysis(const vector<string>& args) {
             evalCache->clear();
           pushToWrite(new string(input.dump()));
         }
-        else if(action == "terminate") {
-
-          bool terminateIdFound = false;
-          string terminateId;
-          if(input.find("terminateId") != input.end() && input["terminateId"].is_string()) {
-            terminateId = input["terminateId"].get<string>();
-            terminateIdFound = true;
+        else if(action == "terminate" || action == "terminate_all") {
+          const bool all = action == "terminate_all";
+          string id;
+          if(!all) {
+            if(!input.contains("terminateId") || !input["terminateId"].is_string()) {
+              reportErrorForId(rbase.id, "terminateId", "Requests for a terminate action must have a string \"terminateId\" field");
+              continue;
+            }
+            id = input["terminateId"].get<string>();
           }
-          if(!terminateIdFound) {
-            reportErrorForId(rbase.id, "terminateId", "Requests for a terminate action must have a string \"terminateId\" field");
+          // An explicitly empty list matches no turns. An omitted list matches all.
+          const bool restricted = input.contains("turnNumbers");
+          vector<int> selected;
+          if(restricted && !tryParseIntegerArray(input["turnNumbers"],selected)) {
+            reportErrorForId(rbase.id,"turnNumbers","If provided, must be an array of integers indicating turns to terminate");
             continue;
           }
-
-          bool hasTurnNumbers = false;
-          vector<int> turnNumbers;
-          if(input.find("turnNumbers") != input.end()) {
-            if(!tryParseIntArray(input["turnNumbers"], turnNumbers)) {
-              reportErrorForId(rbase.id, "turnNumbers", "If provided, must be an array of integers indicating turns to terminate");
-              continue;
-            }
-            hasTurnNumbers = true;
-          }
-
+          const std::set<int> turns(selected.begin(),selected.end());
           {
             std::lock_guard<std::mutex> lock(openRequestsMutex);
-            std::set<int> turnNumbersSet(turnNumbers.begin(),turnNumbers.end());
-            for(auto it = openRequests.begin(); it != openRequests.end(); ++it) {
-              AnalyzeRequest* request = it->second;
-              if(request->id == terminateId && (!hasTurnNumbers || (turnNumbersSet.find(request->turnNumber) != turnNumbersSet.end())))
-                terminateRequest(request);
-            }
-          }
-          pushToWrite(new string(input.dump()));
-        }
-        else if(action == "terminate_all") {
-          bool hasTurnNumbers = false;
-          vector<int> turnNumbers;
-          if(input.find("turnNumbers") != input.end()) {
-            if(!tryParseIntArray(input["turnNumbers"], turnNumbers)) {
-              reportErrorForId(rbase.id, "turnNumbers", "If provided, must be an array of integers indicating turns to terminate");
-              continue;
-            }
-            hasTurnNumbers = true;
-          }
-
-          {
-            std::lock_guard<std::mutex> lock(openRequestsMutex);
-            std::set<int> turnNumbersSet(turnNumbers.begin(),turnNumbers.end());
-            for(auto it = openRequests.begin(); it != openRequests.end(); ++it) {
-              AnalyzeRequest* request = it->second;
-              if(!hasTurnNumbers || (turnNumbersSet.find(request->turnNumber) != turnNumbersSet.end()))
+            for(const auto& entry: openRequests) {
+              AnalyzeRequest* request = entry.second;
+              if((all || request->id == id) && (!restricted || turns.count(request->turnNumber)))
                 terminateRequest(request);
             }
           }
@@ -754,7 +686,7 @@ int MainCmds::analysis(const vector<string>& args) {
         }
         else if(action == "set_focus") {
           string targetId;
-          if(input.find("targetId") != input.end() && input["targetId"].is_string()) {
+          if(input.contains("targetId") && input["targetId"].is_string()) {
             targetId = input["targetId"].get<string>();
           }
           else {
@@ -764,8 +696,8 @@ int MainCmds::analysis(const vector<string>& args) {
 
           bool hasTurnNumbers = false;
           vector<int> turnNumbers;
-          if(input.find("turnNumbers") != input.end()) {
-            if(!tryParseIntArray(input["turnNumbers"], turnNumbers)) {
+          if(input.contains("turnNumbers")) {
+            if(!tryParseIntegerArray(input["turnNumbers"], turnNumbers)) {
               reportErrorForId(rbase.id, "turnNumbers", "If provided, must be an array of integers indicating turns to change the focus of");
               continue;
             }
@@ -773,7 +705,7 @@ int MainCmds::analysis(const vector<string>& args) {
           }
 
           vector<string> focusMoveStrs;
-          if(input.find("focusMoves") != input.end()) {
+          if(input.contains("focusMoves")) {
             try {
               focusMoveStrs = input["focusMoves"].get<vector<string> >();
             }
@@ -784,13 +716,13 @@ int MainCmds::analysis(const vector<string>& args) {
           }
 
           vector<double> focusWeights(focusMoveStrs.size(), 1.0);
-          if(input.find("focusWeights") != input.end()) {
+          if(input.contains("focusWeights")) {
             if(!parseFocusWeights(rbase.id, input, focusMoveStrs.size(), focusWeights))
               continue;
           }
 
           double focusProb = DEFAULT_FOCUS_PROB;
-          if(input.find("focusProb") != input.end()) {
+          if(input.contains("focusProb")) {
             bool valid = input["focusProb"].is_number();
             if(valid) {
               focusProb = input["focusProb"].get<double>();
@@ -864,205 +796,109 @@ int MainCmds::analysis(const vector<string>& args) {
       rbase.focusWeights.clear();
       rbase.focusProb = DEFAULT_FOCUS_PROB;
 
-      auto parseInteger = [&rbase,&reportErrorForId](const json& dict, const char* field, int64_t& buf, int64_t min, int64_t max, const char* errorMessage) {
-        try {
-          if(!dict[field].is_number_integer()) {
-            reportErrorForId(rbase.id, field, errorMessage);
-            return false;
-          }
-          int64_t x = dict[field].get<int64_t>();
-          if(x < min || x > max) {
-            reportErrorForId(rbase.id, field, errorMessage);
-            return false;
-          }
-          buf = x;
-          return true;
-        }
-        catch(nlohmann::detail::exception& e) {
-          (void)e;
-          reportErrorForId(rbase.id, field, errorMessage);
-          return false;
-        }
+      auto failField = [&](const char* field, const string& message) {
+        reportErrorForId(rbase.id,field,message);
+        return false;
       };
-
-      auto parseDouble = [&rbase,&reportErrorForId](const json& dict, const char* field, double& buf, double min, double max, const char* errorMessage) {
-        try {
-          if(!dict[field].is_number()) {
-            reportErrorForId(rbase.id, field, errorMessage);
-            return false;
-          }
-          double x = dict[field].get<double>();
-          if(!isfinite(x) || x < min || x > max) {
-            reportErrorForId(rbase.id, field, errorMessage);
-            return false;
-          }
-          buf = x;
-          return true;
-        }
-        catch(nlohmann::detail::exception& e) {
-          (void)e;
-          reportErrorForId(rbase.id, field, errorMessage);
-          return false;
-        }
+      auto parseInteger = [&](const json& dict, const char* field, int64_t& buf, int64_t min, int64_t max, const char* msg) {
+        if(auto it = dict.find(field); it == dict.end() || !readJsonInteger(*it,min,max,false,buf))
+          return failField(field,msg);
+        return true;
       };
-
-      auto parseBoolean = [&rbase,&reportErrorForId](const json& dict, const char* field, bool& buf, const char* errorMessage) {
-        try {
-          if(!dict[field].is_boolean()) {
-            reportErrorForId(rbase.id, field, errorMessage);
-            return false;
-          }
-          buf = dict[field].get<bool>();
-          return true;
-        }
-        catch(nlohmann::detail::exception& e) {
-          (void)e;
-          reportErrorForId(rbase.id, field, errorMessage);
-          return false;
-        }
+      auto parseDouble = [&](const json& dict, const char* field, double& buf, double min, double max, const char* msg) {
+        auto it = dict.find(field);
+        if(it == dict.end() || !it->is_number())
+          return failField(field,msg);
+        const double x = it->get<double>();
+        if(!std::isfinite(x) || x < min || x > max)
+          return failField(field,msg);
+        buf = x;
+        return true;
       };
-
-      auto parsePlayer = [&rbase,&reportErrorForId](const json& dict, const char* field, Player& buf) {
+      auto parsePlayer = [&](const json& dict, const char* field, Player& buf) {
+        auto it = dict.find(field);
         buf = C_EMPTY;
-        try {
-          string s = dict[field].get<string>();
-          PlayerIO::tryParsePlayer(s,buf);
-        }
-        catch(nlohmann::detail::exception&) {}
-        if(buf != P_BLACK && buf != P_WHITE) {
-          reportErrorForId(rbase.id, field, "Must be \"b\" or \"w\"");
-          return false;
-        }
-        return true;
+        if(it != dict.end() && it->is_string())
+          PlayerIO::tryParsePlayer(it->get_ref<const string&>(),buf);
+        return (buf == P_BLACK || buf == P_WHITE) || failField(field,"Must be \"b\" or \"w\"");
       };
 
-      int boardXSize;
-      int boardYSize;
-      {
-        int64_t xBuf;
-        int64_t yBuf;
-        static const string boardSizeError = string("Must provide an integer from 2 to ") + Global::intToString(Board::MAX_LEN);
-        if(input.find("boardXSize") == input.end()) {
-          reportErrorForId(rbase.id, "boardXSize", boardSizeError.c_str());
-          continue;
-        }
-        if(input.find("boardYSize") == input.end()) {
-          reportErrorForId(rbase.id, "boardYSize", boardSizeError.c_str());
-          continue;
-        }
-        if(!parseInteger(input, "boardXSize", xBuf, 2, Board::MAX_LEN, boardSizeError.c_str())) {
-          continue;
-        }
-        if(!parseInteger(input, "boardYSize", yBuf, 2, Board::MAX_LEN, boardSizeError.c_str())) {
-          continue;
-        }
-        boardXSize = (int)xBuf;
-        boardYSize = (int)yBuf;
-      }
-
-      auto parseBoardLocs = [boardXSize,boardYSize,&rbase,&reportErrorForId](const json& dict, const char* field, vector<Loc>& buf, bool allowPass) {
-        buf.clear();
-        if(!dict[field].is_array()) {
-          reportErrorForId(rbase.id, field, "Must be an array of GTP board vertices");
-          return false;
-        }
-        for(auto& elt : dict[field]) {
-          string s;
-          try {
-            s = elt.get<string>();
-          }
-          catch(nlohmann::detail::exception& e) {
-            (void)e;
-            reportErrorForId(rbase.id, field, "Must be an array of GTP board vertices");
-            return false;
-          }
-
-          Loc loc;
-          if(!Location::tryOfString(s, boardXSize, boardYSize, loc) ||
-             (!allowPass && loc == Board::PASS_LOC) ||
-             (loc == Board::NULL_LOC)) {
-            reportErrorForId(rbase.id, field, "Could not parse board location: " + s);
-            return false;
-          }
-          buf.push_back(loc);
-        }
-        return true;
-      };
-
-      auto parseBoardMoves = [boardXSize,boardYSize,&rbase,&reportErrorForId](const json& dict, const char* field, vector<Move>& buf, bool allowPass) {
-        buf.clear();
-        if(!dict[field].is_array()) {
-          reportErrorForId(rbase.id, field, "Must be an array of pairs of the form: [\"b\" or \"w\", GTP board vertex]");
-          return false;
-        }
-        for(auto& elt : dict[field]) {
-          if(!elt.is_array() || elt.size() != 2) {
-            reportErrorForId(rbase.id, field, "Must be an array of pairs of the form: [\"b\" or \"w\", GTP board vertex]");
-            return false;
-          }
-
-          string s0;
-          string s1;
-          try {
-            s0 = elt[0].get<string>();
-            s1 = elt[1].get<string>();
-          }
-          catch(nlohmann::detail::exception& e) {
-            (void)e;
-            reportErrorForId(rbase.id, field, "Must be an array of pairs of the form: [\"b\" or \"w\", GTP board vertex]");
-            return false;
-          }
-
-          Player pla;
-          if(!PlayerIO::tryParsePlayer(s0,pla)) {
-            reportErrorForId(rbase.id, field, "Could not parse player: " + s0);
-            return false;
-          }
-
-          Loc loc;
-          if(!Location::tryOfString(s1, boardXSize, boardYSize, loc) ||
-             (!allowPass && loc == Board::PASS_LOC) ||
-             (loc == Board::NULL_LOC)) {
-            reportErrorForId(rbase.id, field, "Could not parse board location: " + s1);
-            return false;
-          }
-          buf.emplace_back(loc,pla);
-        }
-        return true;
-      };
-
-      vector<Move> placements;
-      if(input.find("initialStones") != input.end()) {
-        if(!parseBoardMoves(input, "initialStones", placements, false))
-          continue;
-      }
-      vector<Move> moveHistory;
-      if(input.find("moves") != input.end()) {
-        if(!parseBoardMoves(input, "moves", moveHistory, true))
-          continue;
-      }
-      else {
-        reportErrorForId(rbase.id, "moves", "Must specify an array of [player,location] pairs");
+      // Preserve the missing-field error order before validating either value.
+      static const string boardSizeError = "Must provide an integer from 2 to " + Global::intToString(Board::MAX_LEN);
+      if(!input.contains("boardXSize") || !input.contains("boardYSize")) {
+        failField(input.contains("boardXSize") ? "boardYSize" : "boardXSize",boardSizeError);
         continue;
       }
-      Player initialPlayer = C_EMPTY;
-      if(input.find("initialPlayer") != input.end()) {
-        bool suc = parsePlayer(input, "initialPlayer", initialPlayer);
-        if(!suc)
-          continue;
+      int64_t xBuf, yBuf;
+      if(!parseInteger(input,"boardXSize",xBuf,2,Board::MAX_LEN,boardSizeError.c_str()) ||
+         !parseInteger(input,"boardYSize",yBuf,2,Board::MAX_LEN,boardSizeError.c_str()))
+        continue;
+      const int boardXSize = (int)xBuf;
+      const int boardYSize = (int)yBuf;
+
+      // Placement and move lists carry a player per vertex. Avoid, allow
+      // and focus lists carry bare vertices. Their pass rules differ by caller.
+      auto parseVertices = [&](const json& dict, const char* field, auto& buf, bool allowPass) {
+        using Item = typename std::decay_t<decltype(buf)>::value_type;
+        constexpr bool withPlayer = std::is_same_v<Item,Move>;
+        static_assert(withPlayer || std::is_same_v<Item,Loc>);
+        const char* format = withPlayer
+          ? "Must be an array of pairs of the form: [\"b\" or \"w\", GTP board vertex]"
+          : "Must be an array of GTP board vertices";
+        const auto list = dict.find(field);
+        if(list == dict.end() || !list->is_array())
+          return failField(field,format);
+        buf.clear();
+        buf.reserve(list->size());
+        for(const json& entry: *list) {
+          Player player = C_EMPTY;
+          const json* vertex = &entry;
+          if constexpr(withPlayer) {
+            if(!entry.is_array() || entry.size() != 2 || !entry[0].is_string() || !entry[1].is_string())
+              return failField(field,format);
+            const string& color = entry[0].get_ref<const string&>();
+            if(!PlayerIO::tryParsePlayer(color,player))
+              return failField(field,"Could not parse player: " + color);
+            vertex = &entry[1];
+          }
+          if(!vertex->is_string())
+            return failField(field,format);
+          const string& text = vertex->get_ref<const string&>();
+          Loc loc;
+          if(!Location::tryOfString(text,boardXSize,boardYSize,loc) || loc == Board::NULL_LOC ||
+             (!allowPass && loc == Board::PASS_LOC))
+            return failField(field,"Could not parse board location: " + text);
+          if constexpr(withPlayer)
+            buf.emplace_back(loc,player);
+          else
+            buf.push_back(loc);
+        }
+        return true;
+      };
+
+      vector<Move> placements, moveHistory;
+      if(input.contains("initialStones") && !parseVertices(input,"initialStones",placements,false))
+        continue;
+      if(!input.contains("moves")) {
+        failField("moves","Must specify an array of [player,location] pairs");
+        continue;
       }
+      if(!parseVertices(input,"moves",moveHistory,true))
+        continue;
+      Player initialPlayer = C_EMPTY;
+      if(input.contains("initialPlayer") && !parsePlayer(input,"initialPlayer",initialPlayer))
+        continue;
 
       vector<bool> shouldAnalyze(moveHistory.size()+1,false);
-      if(input.find("analyzeTurns") != input.end()) {
-        vector<int> analyzeTurns;
-        if(!tryParseIntArray(input["analyzeTurns"], analyzeTurns)) {
+      vector<int> analyzeTurns;
+      if(input.contains("analyzeTurns")) {
+        if(!tryParseIntegerArray(input["analyzeTurns"], analyzeTurns)) {
           reportErrorForId(rbase.id, "analyzeTurns", "Must specify an array of integers indicating turns to analyze");
           continue;
         }
 
         bool failed = false;
-        for(int i = 0; i<analyzeTurns.size(); i++) {
-          int turnNumber = analyzeTurns[i];
+        for(int turnNumber: analyzeTurns) {
           if(turnNumber < 0 || turnNumber >= shouldAnalyze.size()) {
             reportErrorForId(rbase.id, "analyzeTurns", "Invalid turn number: " + Global::intToString(turnNumber));
             failed = true;
@@ -1078,18 +914,16 @@ int MainCmds::analysis(const vector<string>& args) {
       }
 
       std::map<int,int64_t> priorities;
-      if(input.find("priorities") != input.end()) {
+      if(input.contains("priorities")) {
         vector<int64_t> prioritiesVec;
-        if(!tryParseIntegerArray(input["priorities"], std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max(), prioritiesVec)) {
+        if(!tryParseIntegerArray(input["priorities"], prioritiesVec)) {
           reportErrorForId(rbase.id, "priorities", "Must specify an array of integers indicating priorities");
           continue;
         }
-        if(input.find("analyzeTurns") == input.end()) {
+        if(!input.contains("analyzeTurns")) {
           reportErrorForId(rbase.id, "priorities", "Can only specify when also specifying analyzeTurns");
           continue;
         }
-        vector<int> analyzeTurns;
-        tryParseIntArray(input["analyzeTurns"], analyzeTurns); //Already validated above
         if(prioritiesVec.size() != analyzeTurns.size()) {
           reportErrorForId(rbase.id, "priorities", "Must be of matching length to analyzeTurns");
           continue;
@@ -1105,46 +939,28 @@ int MainCmds::analysis(const vector<string>& args) {
           }
           priorities[analyzeTurns[i]] = priority;
         }
-        if(failed) {
-          priorities.clear();
+        if(failed)
           continue;
-        }
       }
-
 
       Rules rules;
-      if(input.find("rules") != input.end()) {
-        if(input["rules"].is_string()) {
-          string s = input["rules"].get<string>();
-          if(!Rules::tryParseRules(s,rules)) {
-            reportErrorForId(rbase.id, "rules", "Could not parse rules: " + s);
-            continue;
-          }
-        }
-        else if(input["rules"].is_object()) {
-          string s = input["rules"].dump();
-          if(!Rules::tryParseRules(s,rules)) {
-            reportErrorForId(rbase.id, "rules", "Could not parse rules: " + s);
-            continue;
-          }
-        }
-        else {
-          reportErrorForId(rbase.id, "rules", "Must specify rules string, such as \"chinese\" or \"tromp-taylor\", or a JSON object with detailed rules parameters.");
-          continue;
-        }
-      }
-      else {
+      if(!input.contains("rules") || !(input["rules"].is_string() || input["rules"].is_object())) {
         reportErrorForId(rbase.id, "rules", "Must specify rules string, such as \"chinese\" or \"tromp-taylor\", or a JSON object with detailed rules parameters.");
         continue;
       }
+      const json& rulesField = input["rules"];
+      const string rulesText = rulesField.is_string() ? rulesField.get<string>() : rulesField.dump();
+      if(!Rules::tryParseRules(rulesText,rules)) {
+        reportErrorForId(rbase.id,"rules","Could not parse rules: " + rulesText);
+        continue;
+      }
 
-      if(input.find("komi") != input.end()) {
+      if(input.contains("komi")) {
         double komi;
         static_assert(Rules::MIN_USER_KOMI == -400.0f, "");
         static_assert(Rules::MAX_USER_KOMI == 400.0f, "");
         const char* msg = "Must be a integer or half-integer from -400.0 to 400.0";
-        bool suc = parseDouble(input, "komi", komi, Rules::MIN_USER_KOMI, Rules::MAX_USER_KOMI, msg);
-        if(!suc)
+        if(!parseDouble(input, "komi", komi, Rules::MIN_USER_KOMI, Rules::MAX_USER_KOMI, msg))
           continue;
         rules.komi = (float)komi;
         if(!Rules::komiIsIntOrHalfInt(rules.komi)) {
@@ -1153,7 +969,7 @@ int MainCmds::analysis(const vector<string>& args) {
         }
       }
 
-      if(input.find("whiteHandicapBonus") != input.end()) {
+      if(input.contains("whiteHandicapBonus")) {
         if(!input["whiteHandicapBonus"].is_string()) {
           reportErrorForId(rbase.id, "whiteHandicapBonus", "Must be a string");
           continue;
@@ -1169,7 +985,7 @@ int MainCmds::analysis(const vector<string>& args) {
         }
       }
 
-      if(input.find("overrideSettings") != input.end()) {
+      if(input.contains("overrideSettings")) {
         json settings = input["overrideSettings"];
         if(!settings.is_object()) {
           reportErrorForId(rbase.id, "overrideSettings", "Must be an object");
@@ -1212,94 +1028,67 @@ int MainCmds::analysis(const vector<string>& args) {
         }
       }
 
-      if(input.find("maxVisits") != input.end()) {
-        bool suc = parseInteger(input, "maxVisits", rbase.params.maxVisits, 1, (int64_t)1 << 50, "Must be an integer from 1 to 2^50");
-        if(!suc)
+      if(input.contains("maxVisits") &&
+         !parseInteger(input,"maxVisits",rbase.params.maxVisits,1,int64_t{1}<<50,"Must be an integer from 1 to 2^50"))
+        continue;
+      if(input.contains("analysisPVLen")) {
+        int64_t len;
+        if(!parseInteger(input,"analysisPVLen",len,1,1000,"Must be an integer from 1 to 1000"))
           continue;
+        rbase.analysisPVLen = (int)len;
       }
-
-      if(input.find("analysisPVLen") != input.end()) {
-        int64_t buf;
-        bool suc = parseInteger(input, "analysisPVLen", buf, 1, 1000, "Must be an integer from 1 to 1000");
-        if(!suc)
-          continue;
-        rbase.analysisPVLen = (int)buf;
-      }
-
-      if(input.find("rootFpuReductionMax") != input.end()) {
-        bool suc = parseDouble(input, "rootFpuReductionMax", rbase.params.rootFpuReductionMax, 0.0, 2.0, "Must be a number from 0.0 to 2.0");
-        if(!suc)
-          continue;
-      }
-      if(input.find("rootPolicyTemperature") != input.end()) {
-        bool suc = parseDouble(input, "rootPolicyTemperature", rbase.params.rootPolicyTemperature, 0.01, 100.0, "Must be a number from 0.01 to 100.0");
-        if(!suc)
+      if(input.contains("rootFpuReductionMax") &&
+         !parseDouble(input,"rootFpuReductionMax",rbase.params.rootFpuReductionMax,0.0,2.0,"Must be a number from 0.0 to 2.0"))
+        continue;
+      if(input.contains("rootPolicyTemperature")) {
+        if(!parseDouble(input,"rootPolicyTemperature",rbase.params.rootPolicyTemperature,0.01,100.0,
+                        "Must be a number from 0.01 to 100.0"))
           continue;
         rbase.params.rootPolicyTemperatureEarly = rbase.params.rootPolicyTemperature;
       }
-      if(input.find("includeMovesOwnership") != input.end()) {
-        bool suc = parseBoolean(input, "includeMovesOwnership", rbase.includeMovesOwnership, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("includeMovesOwnershipStdev") != input.end()) {
-        bool suc = parseBoolean(input, "includeMovesOwnershipStdev", rbase.includeMovesOwnershipStdev, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("includeOwnership") != input.end()) {
-        bool suc = parseBoolean(input, "includeOwnership", rbase.includeOwnership, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("includeOwnershipStdev") != input.end()) {
-        bool suc = parseBoolean(input, "includeOwnershipStdev", rbase.includeOwnershipStdev, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("includePolicy") != input.end()) {
-        bool suc = parseBoolean(input, "includePolicy", rbase.includePolicy, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("includePVVisits") != input.end()) {
-        bool suc = parseBoolean(input, "includePVVisits", rbase.includePVVisits, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("includeNoResultValue") != input.end()) {
-        bool suc = parseBoolean(input, "includeNoResultValue", rbase.includeNoResultValue, "Must be a boolean");
-        if(!suc)
-          continue;
-      }
-      if(input.find("reportDuringSearchEvery") != input.end()) {
-        bool suc = parseDouble(input, "reportDuringSearchEvery", rbase.reportDuringSearchEvery, 0.001, 1000000.0, "Must be number of seconds from 0.001 to 1000000.0");
-        if(!suc)
+
+      auto readFlag = [&](const char* key, bool& dest) {
+        const auto it = input.find(key);
+        if(it == input.end())
+          return true;
+        if(!it->is_boolean())
+          return failField(key,"Must be a boolean");
+        dest = it->get<bool>();
+        return true;
+      };
+      if(!readFlag("includeMovesOwnership",rbase.includeMovesOwnership) ||
+         !readFlag("includeMovesOwnershipStdev",rbase.includeMovesOwnershipStdev) ||
+         !readFlag("includeOwnership",rbase.includeOwnership) ||
+         !readFlag("includeOwnershipStdev",rbase.includeOwnershipStdev) ||
+         !readFlag("includePolicy",rbase.includePolicy) ||
+         !readFlag("includePVVisits",rbase.includePVVisits) ||
+         !readFlag("includeNoResultValue",rbase.includeNoResultValue))
+        continue;
+
+      const char* timeError = "Must be number of seconds from 0.001 to 1000000.0";
+      if(input.contains("reportDuringSearchEvery")) {
+        if(!parseDouble(input,"reportDuringSearchEvery",rbase.reportDuringSearchEvery,0.001,1000000.0,timeError))
           continue;
         rbase.reportDuringSearch = true;
         rbase.firstReportDuringSearchAfter = rbase.reportDuringSearchEvery;
       }
-      if(input.find("firstReportDuringSearchAfter") != input.end()) {
-        bool suc = parseDouble(input, "firstReportDuringSearchAfter", rbase.firstReportDuringSearchAfter, 0.001, 1000000.0, "Must be number of seconds from 0.001 to 1000000.0");
-        if(!suc)
+      if(input.contains("firstReportDuringSearchAfter")) {
+        if(!parseDouble(input,"firstReportDuringSearchAfter",rbase.firstReportDuringSearchAfter,0.001,1000000.0,timeError))
           continue;
         rbase.reportDuringSearch = true;
       }
-      if(input.find("priority") != input.end()) {
-        if(input.find("priorities") != input.end()) {
-          reportErrorForId(rbase.id, "priority", "Cannot specify both priority and priorities");
+      if(input.contains("priority")) {
+        if(input.contains("priorities")) {
+          failField("priority","Cannot specify both priority and priorities");
           continue;
         }
-        int64_t buf;
-        bool suc = parseInteger(input, "priority", buf, -0x3FFFffffFFFFffffLL,0x3FFFffffFFFFffffLL, "Must be a number between -2^62 and 2^62");
-        if(!suc)
+        constexpr int64_t limit = (int64_t{1}<<62) - 1;
+        if(!parseInteger(input,"priority",rbase.priority,-limit,limit,"Must be a number between -2^62 and 2^62"))
           continue;
-        rbase.priority = buf;
       }
 
-      bool hasAllowMoves = input.find("allowMoves") != input.end();
-      bool hasAvoidMoves = input.find("avoidMoves") != input.end();
-      if(hasAllowMoves || hasAvoidMoves) {
+      bool hasAllowMoves = input.contains("allowMoves");
+      if(bool hasAvoidMoves = input.contains("avoidMoves"); hasAllowMoves || hasAvoidMoves) {
         if(hasAllowMoves && hasAvoidMoves) {
           reportErrorForId(rbase.id, "allowMoves", string("Cannot specify both allowMoves and avoidMoves"));
           continue;
@@ -1318,11 +1107,10 @@ int MainCmds::analysis(const vector<string>& args) {
         bool failed = false;
         bool gotAllowMovesBlack = false;
         bool gotAllowMovesWhite = false;
-        for(size_t i = 0; i<avoidParamsList.size(); i++) {
-          json& avoidParams = avoidParamsList[i];
-          if(avoidParams.find("moves") == avoidParams.end() ||
-             avoidParams.find("untilDepth") == avoidParams.end() ||
-             avoidParams.find("player") == avoidParams.end()) {
+        for(json& avoidParams: avoidParamsList) {
+          if(!avoidParams.contains("moves") ||
+             !avoidParams.contains("untilDepth") ||
+             !avoidParams.contains("player")) {
             reportErrorForId(rbase.id, field, string("Must be a list of dicts with subfields 'player', 'moves', 'untilDepth'"));
             failed = true;
             break;
@@ -1331,13 +1119,12 @@ int MainCmds::analysis(const vector<string>& args) {
           Player avoidPla;
           vector<Loc> parsedLocs;
           int64_t untilDepth;
-          bool suc;
-          suc = parsePlayer(avoidParams, "player", avoidPla);
-          if(!suc) { failed = true; break; }
-          suc = parseBoardLocs(avoidParams, "moves", parsedLocs, true);
-          if(!suc) { failed = true; break; }
-          suc = parseInteger(avoidParams, "untilDepth", untilDepth, 1, 1000000000, "Must be a positive integer");
-          if(!suc) { failed = true; break; }
+          if(!parsePlayer(avoidParams,"player",avoidPla) ||
+             !parseVertices(avoidParams,"moves",parsedLocs,true) ||
+             !parseInteger(avoidParams,"untilDepth",untilDepth,1,1000000000,"Must be a positive integer")) {
+            failed = true;
+            break;
+          }
 
           //For allowMoves, at most one entry per player is permitted. Two entries for the same player would be
           //ambiguous/incorrect since the std::fill below for the second entry would wipe out the first entry's allowed locs.
@@ -1352,37 +1139,23 @@ int MainCmds::analysis(const vector<string>& args) {
           }
 
           vector<int>& avoidMoveUntilByLoc = avoidPla == P_BLACK ? rbase.avoidMoveUntilByLocBlack : rbase.avoidMoveUntilByLocWhite;
-          avoidMoveUntilByLoc.resize(Board::MAX_ARR_SIZE);
-          if(hasAllowMoves) {
-            std::fill(avoidMoveUntilByLoc.begin(),avoidMoveUntilByLoc.end(),(int)untilDepth);
-            for(Loc loc: parsedLocs) {
-              avoidMoveUntilByLoc[loc] = 0;
-            }
-          }
-          else {
-            for(Loc loc: parsedLocs) {
-              avoidMoveUntilByLoc[loc] = (int)untilDepth;
-            }
-          }
+          AnalysisIO::applyLimits(avoidMoveUntilByLoc,hasAllowMoves,parsedLocs,(int)untilDepth);
         }
         if(failed)
           continue;
       }
 
-      if(input.find("focusMoves") != input.end()) {
-        bool suc = parseBoardLocs(input, "focusMoves", rbase.focusMoves, true);
-        if(!suc)
+      if(input.contains("focusMoves")) {
+        if(!parseVertices(input, "focusMoves", rbase.focusMoves, true))
           continue;
       }
       rbase.focusWeights.assign(rbase.focusMoves.size(), 1.0);
-      if(input.find("focusWeights") != input.end()) {
-        bool suc = parseFocusWeights(rbase.id, input, rbase.focusMoves.size(), rbase.focusWeights);
-        if(!suc)
+      if(input.contains("focusWeights")) {
+        if(!parseFocusWeights(rbase.id, input, rbase.focusMoves.size(), rbase.focusWeights))
           continue;
       }
-      if(input.find("focusProb") != input.end()) {
-        bool suc = parseDouble(input, "focusProb", rbase.focusProb, 0.0, 1.0, "Must be a number from 0.0 to 1.0");
-        if(!suc)
+      if(input.contains("focusProb")) {
+        if(!parseDouble(input, "focusProb", rbase.focusProb, 0.0, 1.0, "Must be a number from 0.0 to 1.0"))
           continue;
       }
 
@@ -1470,8 +1243,7 @@ int MainCmds::analysis(const vector<string>& args) {
         if(movePla != nextPla)
           hist.restartWithPlayerToMove(board,movePla);
 
-        bool suc = hist.makeBoardMoveTolerant(board,moveLoc,movePla,preventEncore);
-        if(!suc) {
+        if(!hist.makeBoardMoveTolerant(board,moveLoc,movePla,preventEncore)) {
           reportErrorForId(rbase.id, "moves", "Illegal move " + Global::intToString(turnNumber) + ": " + Location::toString(moveLoc,board));
           foundIllegalMove = true;
           break;

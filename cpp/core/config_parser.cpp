@@ -6,6 +6,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <type_traits>
 
 using namespace std;
 
@@ -37,10 +38,9 @@ static bool readDoubleQuotedValue(const string& s, size_t& i, string& out) {
 }
 
 ConfigParser::ConfigParser(bool keysOverride, bool keysOverrideFromIncludes_)
-  :initialized(false),fileName(),overridesApplied(false),contents(),keyValues(),
-   keysOverrideEnabled(keysOverride),keysOverrideFromIncludes(keysOverrideFromIncludes_),allowIncludes(true),
-   curLineNum(0),curFilename(),openFilePaths(),baseDirs(),logMessages(),
-   usedKeysMutex(),usedKeys()
+  :keysOverrideEnabled(keysOverride),
+   keysOverrideFromIncludes(keysOverrideFromIncludes_),
+   curLineNum(0)
 {}
 
 ConfigParser::ConfigParser(const string& fname, bool keysOverride, bool keysOverrideFromIncludes_)
@@ -67,8 +67,7 @@ ConfigParser::ConfigParser(const map<string, string>& kvs)
 }
 
 ConfigParser::ConfigParser(const ConfigParser& source) {
-  if(!source.initialized)
-    throw StringError("Can only copy a ConfigParser which has been initialized.");
+  StringError::raiseIf(!source.initialized, "Can only copy a ConfigParser which has been initialized.");
   std::lock_guard<std::mutex> lock(source.usedKeysMutex);
   initialized = source.initialized;
   fileName = source.fileName;
@@ -235,7 +234,6 @@ bool ConfigParser::parseKeyValue(const std::string& trimmedLine, std::string& ke
   return foundAnyKey;
 }
 
-
 void ConfigParser::readStreamContent(istream& in) {
   curLineNum = 0;
   string line;
@@ -283,8 +281,7 @@ void ConfigParser::readStreamContent(istream& in) {
 
     string key;
     string value;
-    bool foundKeyValue = parseKeyValue(line, key, value);
-    if(!foundKeyValue)
+    if(!parseKeyValue(line, key, value))
       continue;
 
     if(curFileKeys.find(key) != curFileKeys.end()) {
@@ -313,14 +310,10 @@ string ConfigParser::lineAndFileInfo() const {
 
 string ConfigParser::extractBaseDir(const std::string &fname) {
   size_t slash = fname.find_last_of("/\\");
-  if(slash != string::npos)
-    return fname.substr(0, slash + 1);
-  else
-    return std::string();
+  return slash != string::npos ? fname.substr(0, slash + 1) : std::string();
 }
 
-ConfigParser::~ConfigParser()
-{}
+ConfigParser::~ConfigParser() = default;
 
 string ConfigParser::getFileName() const {
   return fileName + (overridesApplied ? OVERRIDES_DESC : string());
@@ -330,10 +323,6 @@ string ConfigParser::sourceDescription() const {
   if(fileName.empty())
     return overridesApplied ? " in command-line and query overrides" : "";
   return " in config file " + getFileName();
-}
-
-string ConfigParser::getContents() const {
-  return contents;
 }
 
 string ConfigParser::getAllKeyVals() const {
@@ -392,7 +381,6 @@ void ConfigParser::overrideKeys(const map<string, string>& newkvs) {
   overridesApplied = true;
 }
 
-
 void ConfigParser::overrideKeys(const map<string, string>& newkvs, const vector<pair<set<string>,set<string>>>& mutexKeySets) {
   eraseMutexKeyConflicts(newkvs, mutexKeySets);
   overrideKeys(newkvs);
@@ -409,8 +397,7 @@ void ConfigParser::eraseMutexKeyConflicts(const map<string, string>& newkvs, con
   //Only a key being set to a value counts. An empty value deletes the key, which conflicts with nothing.
   auto setsAnyOf = [&newkvs](const set<string>& keys) {
     for(const string& key: keys) {
-      auto iter = newkvs.find(key);
-      if(iter != newkvs.end() && iter->second.size() > 0)
+      if(auto iter = newkvs.find(key); iter != newkvs.end() && iter->second.size() > 0)
         return true;
     }
     return false;
@@ -524,10 +511,6 @@ vector<string> ConfigParser::unusedKeys() const {
   return unused;
 }
 
-bool ConfigParser::contains(const string& key) const {
-  return keyValues.find(key) != keyValues.end();
-}
-
 bool ConfigParser::containsAny(const std::vector<std::string>& possibleKeys) const {
   for(const string& key : possibleKeys) {
     if(contains(key))
@@ -564,7 +547,6 @@ std::string ConfigParser::firstFoundOrEmpty(const std::vector<std::string>& poss
   return string();
 }
 
-
 string ConfigParser::getString(const string& key) {
   auto iter = keyValues.find(key);
   if(iter == keyValues.end())
@@ -583,10 +565,6 @@ string ConfigParser::getString(const string& key, const set<string>& possibles) 
   if(possibles.find(value) == possibles.end())
     throw IOError("Key '" + key + "' must be one of (" + Global::concat(possibles,"|") + ")" + sourceDescription());
   return value;
-}
-
-vector<string> ConfigParser::getStrings(const string& key) {
-  return Global::split(getString(key),',');
 }
 
 vector<string> ConfigParser::getStringsNonEmptyTrim(const string& key) {
@@ -612,7 +590,6 @@ vector<string> ConfigParser::getStrings(const string& key, const set<string>& po
   return values;
 }
 
-
 bool ConfigParser::getBool(const string& key) {
   string value = getString(key);
   bool x;
@@ -623,8 +600,7 @@ bool ConfigParser::getBool(const string& key) {
 vector<bool> ConfigParser::getBools(const string& key) {
   vector<string> values = getStrings(key);
   vector<bool> ret;
-  for(size_t i = 0; i<values.size(); i++) {
-    const string& value = values[i];
+  for(const string& value: values) {
     bool x;
     if(!Global::tryStringToBool(value,x))
       throw IOError("Could not parse '" + value + "' as bool for key '" + key + "'" + sourceDescription());
@@ -641,168 +617,102 @@ enabled_t ConfigParser::getEnabled(const string& key) {
   return x;
 }
 
-int ConfigParser::getInt(const string& key, const int min, const int max) {
-  testAssert(min <= max);
-  string value = getString(key);
-  int x;
-  if(!Global::tryStringToInt(value,x))
-    throw IOError("Could not parse '" + value + "' as int for key '" + key + "'" + sourceDescription());
-  if(x < min || x > max)
-    throw IOError("Key '" + key + "' must be in the range " + Global::intToString(min) + " to " + Global::intToString(max) + sourceDescription());
-  return x;
+// Keep scalar and list conversion, diagnostics, and inclusive bounds in sync.
+// A list uses getStrings (including its original trimming and empty-item rules).
+struct ConfigParser::Numbers {
+  template<class T>
+  struct Reader {
+    const char* type;
+    bool (*parse)(const string&, T&);
+    string (*format)(T);
+
+    T checked(const ConfigParser& cfg, const string& key, const string& value, T min, T max) const {
+      T x;
+      if(!parse(value,x))
+        throw IOError("Could not parse '" + value + "' as " + type + " for key '" + key + "'" + cfg.sourceDescription());
+      if constexpr(std::is_floating_point_v<T>) {
+        if(isnan(x))
+          throw IOError("Key '" + key + "' is nan" + cfg.sourceDescription());
+      }
+      if(x < min || x > max)
+        throw IOError("Key '" + key + "' must be in the range " + format(min) + " to " + format(max) + cfg.sourceDescription());
+      return x;
+    }
+
+    T one(ConfigParser& cfg, const string& key, T min, T max) const {
+      testAssert(min <= max);
+      return checked(cfg,key,cfg.getString(key),min,max);
+    }
+
+    vector<T> many(ConfigParser& cfg, const string& key, T min, T max) const {
+      const vector<string> values = cfg.getStrings(key);
+      vector<T> result;
+      result.reserve(values.size());
+      for(const string& value : values)
+        result.push_back(checked(cfg,key,value,min,max));
+      return result;
+    }
+  };
+
+  static constexpr Reader<int> asInt{"int",Global::tryStringToInt,Global::intToString};
+  static constexpr Reader<int64_t> asInt64{"int64_t",Global::tryStringToInt64,Global::int64ToString};
+  static constexpr Reader<uint64_t> asUInt64{"uint64_t",Global::tryStringToUInt64,Global::uint64ToString};
+  static constexpr Reader<float> asFloat{"float",Global::tryStringToFloat,Global::floatToString};
+  static constexpr Reader<double> asDouble{"double",Global::tryStringToDouble,Global::doubleToString};
+};
+
+int ConfigParser::getInt(const string& key, int min, int max) {
+  return Numbers::asInt.one(*this,key,min,max);
+}
+vector<int> ConfigParser::getInts(const string& key, int min, int max) {
+  return Numbers::asInt.many(*this,key,min,max);
 }
 
-vector<int> ConfigParser::getInts(const string& key, const int min, const int max) {
-  vector<string> values = getStrings(key);
-  vector<int> ret;
-  for(size_t i = 0; i<values.size(); i++) {
-    const string& value = values[i];
-    int x;
-    if(!Global::tryStringToInt(value,x))
-      throw IOError("Could not parse '" + value + "' as int for key '" + key + "'" + sourceDescription());
-    if(x < min || x > max)
-      throw IOError("Key '" + key + "' must be in the range " + Global::intToString(min) + " to " + Global::intToString(max) + sourceDescription());
-    ret.push_back(x);
-  }
-  return ret;
+int64_t ConfigParser::getInt64(const string& key, int64_t min, int64_t max) {
+  return Numbers::asInt64.one(*this,key,min,max);
 }
+vector<int64_t> ConfigParser::getInt64s(const string& key, int64_t min, int64_t max) {
+  return Numbers::asInt64.many(*this,key,min,max);
+}
+
+uint64_t ConfigParser::getUInt64(const string& key, uint64_t min, uint64_t max) {
+  return Numbers::asUInt64.one(*this,key,min,max);
+}
+vector<uint64_t> ConfigParser::getUInt64s(const string& key, uint64_t min, uint64_t max) {
+  return Numbers::asUInt64.many(*this,key,min,max);
+}
+
+float ConfigParser::getFloat(const string& key, float min, float max) {
+  return Numbers::asFloat.one(*this,key,min,max);
+}
+vector<float> ConfigParser::getFloats(const string& key, float min, float max) {
+  return Numbers::asFloat.many(*this,key,min,max);
+}
+
+double ConfigParser::getDouble(const string& key, double min, double max) {
+  return Numbers::asDouble.one(*this,key,min,max);
+}
+vector<double> ConfigParser::getDoubles(const string& key, double min, double max) {
+  return Numbers::asDouble.many(*this,key,min,max);
+}
+
 vector<std::pair<int,int>> ConfigParser::getNonNegativeIntDashedPairs(const string& key, int min, int max) {
   std::vector<string> pairStrs = getStrings(key);
   std::vector<std::pair<int,int>> ret;
+  ret.reserve(pairStrs.size());
   for(const string& pairStr: pairStrs) {
-    if(Global::trim(pairStr).size() <= 0)
+    const string trimmed = Global::trim(pairStr);
+    if(trimmed.empty())
       continue;
-    std::vector<string> pieces = Global::split(Global::trim(pairStr),'-');
-    if(pieces.size() != 2) {
-      throw IOError("Could not parse '" + pairStr + "' as a pair of integers separated by a dash for key '" + key + "'" + sourceDescription());
-    }
-
-    bool suc;
-    int p0;
-    int p1;
-    suc = Global::tryStringToInt(pieces[0],p0);
-    if(!suc)
-      throw IOError("Could not parse '" + pairStr + "' as a pair of integers separated by a dash for key '" + key + "'" + sourceDescription());
-    suc = Global::tryStringToInt(pieces[1],p1);
-    if(!suc)
+    std::vector<string> pieces = Global::split(trimmed,'-');
+    int p0, p1;
+    if(pieces.size() != 2 || !Global::tryStringToInt(pieces[0],p0) || !Global::tryStringToInt(pieces[1],p1))
       throw IOError("Could not parse '" + pairStr + "' as a pair of integers separated by a dash for key '" + key + "'" + sourceDescription());
 
     if(p0 < min || p0 > max || p1 < min || p1 > max)
       throw IOError("Expected key '" + key + "' to have all values range " + Global::intToString(min) + " to " + Global::intToString(max) + sourceDescription());
 
     ret.emplace_back(p0,p1);
-  }
-  return ret;
-}
-
-int64_t ConfigParser::getInt64(const string& key, const int64_t min, const int64_t max) {
-  testAssert(min <= max);
-  string value = getString(key);
-  int64_t x;
-  if(!Global::tryStringToInt64(value,x))
-    throw IOError("Could not parse '" + value + "' as int64_t for key '" + key + "'" + sourceDescription());
-  if(x < min || x > max)
-    throw IOError("Key '" + key + "' must be in the range " + Global::int64ToString(min) + " to " + Global::int64ToString(max) + sourceDescription());
-  return x;
-}
-
-vector<int64_t> ConfigParser::getInt64s(const string& key, const int64_t min, const int64_t max) {
-  vector<string> values = getStrings(key);
-  vector<int64_t> ret;
-  for(size_t i = 0; i<values.size(); i++) {
-    const string& value = values[i];
-    int64_t x;
-    if(!Global::tryStringToInt64(value,x))
-      throw IOError("Could not parse '" + value + "' as int64_t for key '" + key + "'" + sourceDescription());
-    if(x < min || x > max)
-      throw IOError("Key '" + key + "' must be in the range " + Global::int64ToString(min) + " to " + Global::int64ToString(max) + sourceDescription());
-    ret.push_back(x);
-  }
-  return ret;
-}
-
-uint64_t ConfigParser::getUInt64(const string& key, const uint64_t min, const uint64_t max) {
-  testAssert(min <= max);
-  string value = getString(key);
-  uint64_t x;
-  if(!Global::tryStringToUInt64(value,x))
-    throw IOError("Could not parse '" + value + "' as uint64_t for key '" + key + "'" + sourceDescription());
-  if(x < min || x > max)
-    throw IOError("Key '" + key + "' must be in the range " + Global::uint64ToString(min) + " to " + Global::uint64ToString(max) + sourceDescription());
-  return x;
-}
-
-vector<uint64_t> ConfigParser::getUInt64s(const string& key, const uint64_t min, const uint64_t max) {
-  vector<string> values = getStrings(key);
-  vector<uint64_t> ret;
-  for(size_t i = 0; i<values.size(); i++) {
-    const string& value = values[i];
-    uint64_t x;
-    if(!Global::tryStringToUInt64(value,x))
-      throw IOError("Could not parse '" + value + "' as uint64_t for key '" + key + "'" + sourceDescription());
-    if(x < min || x > max)
-      throw IOError("Key '" + key + "' must be in the range " + Global::uint64ToString(min) + " to " + Global::uint64ToString(max) + sourceDescription());
-    ret.push_back(x);
-  }
-  return ret;
-}
-
-float ConfigParser::getFloat(const string& key, const float min, const float max) {
-  testAssert(min <= max);
-  string value = getString(key);
-  float x;
-  if(!Global::tryStringToFloat(value,x))
-    throw IOError("Could not parse '" + value + "' as float for key '" + key + "'" + sourceDescription());
-  if(isnan(x))
-    throw IOError("Key '" + key + "' is nan" + sourceDescription());
-  if(x < min || x > max)
-    throw IOError("Key '" + key + "' must be in the range " + Global::floatToString(min) + " to " + Global::floatToString(max) + sourceDescription());
-  return x;
-}
-
-vector<float> ConfigParser::getFloats(const string& key, const float min, const float max) {
-  vector<string> values = getStrings(key);
-  vector<float> ret;
-  for(size_t i = 0; i<values.size(); i++) {
-    const string& value = values[i];
-    float x;
-    if(!Global::tryStringToFloat(value,x))
-      throw IOError("Could not parse '" + value + "' as float for key '" + key + "'" + sourceDescription());
-    if(isnan(x))
-      throw IOError("Key '" + key + "' is nan" + sourceDescription());
-    if(x < min || x > max)
-      throw IOError("Key '" + key + "' must be in the range " + Global::floatToString(min) + " to " + Global::floatToString(max) + sourceDescription());
-    ret.push_back(x);
-  }
-  return ret;
-}
-
-double ConfigParser::getDouble(const string& key, const double min, const double max) {
-  testAssert(min <= max);
-  string value = getString(key);
-  double x;
-  if(!Global::tryStringToDouble(value,x))
-    throw IOError("Could not parse '" + value + "' as double for key '" + key + "'" + sourceDescription());
-  if(isnan(x))
-    throw IOError("Key '" + key + "' is nan" + sourceDescription());
-  if(x < min || x > max)
-    throw IOError("Key '" + key + "' must be in the range " + Global::doubleToString(min) + " to " + Global::doubleToString(max) + sourceDescription());
-  return x;
-}
-
-vector<double> ConfigParser::getDoubles(const string& key, const double min, const double max) {
-  vector<string> values = getStrings(key);
-  vector<double> ret;
-  for(size_t i = 0; i<values.size(); i++) {
-    const string& value = values[i];
-    double x;
-    if(!Global::tryStringToDouble(value,x))
-      throw IOError("Could not parse '" + value + "' as double for key '" + key + "'" + sourceDescription());
-    if(isnan(x))
-      throw IOError("Key '" + key + "' is nan" + sourceDescription());
-    if(x < min || x > max)
-      throw IOError("Key '" + key + "' must be in the range " + Global::doubleToString(min) + " to " + Global::doubleToString(max) + sourceDescription());
-    ret.push_back(x);
   }
   return ret;
 }

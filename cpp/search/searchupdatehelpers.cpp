@@ -381,8 +381,7 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
   node.statsLock.clear(std::memory_order_release);
 
   //Stats updates of a node are serialized, so the compare-exchange should never fail, but avoid leaking if it does.
-  if(newVisitCapSnapshot != NULL)
-    delete newVisitCapSnapshot;
+  delete newVisitCapSnapshot;
 }
 
 void Search::adjustEvalsFromCacheHelper(
@@ -540,8 +539,7 @@ double Search::pruneNoiseWeight(vector<MoreNodeStats>& statsBuf, int numChildren
     double newWeight = oldWeight;
     if(weightSumSoFar > 0 && rawPolicySumSoFar > 0) {
       double avgUtilitySoFar = utilitySumSoFar / weightSumSoFar;
-      double utilityGap = avgUtilitySoFar - utility;
-      if(utilityGap > 0) {
+      if(double utilityGap = avgUtilitySoFar - utility; utilityGap > 0) {
         double weightShareFromRawPolicy = weightSumSoFar * rawPolicy / rawPolicySumSoFar;
         //If the child is more than double its proper share of the weight
         double lenientWeightShareFromRawPolicy = 2.0 * weightShareFromRawPolicy;

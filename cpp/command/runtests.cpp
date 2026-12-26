@@ -24,11 +24,51 @@
 
 using namespace std;
 
+namespace {
+// All early returns, including invalid command lines, release the score table.
+struct TestTables {
+  TestTables() {
+    Board::initHash();
+    ScoreValue::initTables();
+  }
+  ~TestTables() { ScoreValue::freeTables(); }
+};
+
+static int runModelTest(const vector<string>& args, void (*test)(const string&)) {
+  if(args.size() != 2) {
+    cerr << "Must supply exactly one argument: MODEL_FILE" << endl;
+    return 1;
+  }
+  TestTables tables;
+  test(args[1]);
+  return 0;
+}
+
+static int runModelTest(const vector<string>& args, void (*test)(const string&,bool,bool,bool)) {
+  if(args.size() != 5) {
+    cerr << "Must supply exactly four arguments: MODEL_FILE INPUTSNHWC CUDANHWC FP16" << endl;
+    return 1;
+  }
+  TestTables tables;
+  test(args[1],Global::stringToBool(args[2]),Global::stringToBool(args[3]),Global::stringToBool(args[4]));
+  return 0;
+}
+
+static int runModelTest(const vector<string>& args, void (*test)(const string&,bool,bool,int,bool)) {
+  if(args.size() != 6) {
+    cerr << "Must supply exactly five arguments: MODEL_FILE INPUTSNHWC CUDANHWC SYMMETRY FP16" << endl;
+    return 1;
+  }
+  TestTables tables;
+  test(args[1],Global::stringToBool(args[2]),Global::stringToBool(args[3]),Global::stringToInt(args[4]),Global::stringToBool(args[5]));
+  return 0;
+}
+}
+
 int MainCmds::runtests(const vector<string>& args) {
   (void)args;
   testAssert(sizeof(size_t) == 8);
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
   BSearch::runTests();
   Rand::runTests();
@@ -58,9 +98,11 @@ int MainCmds::runtests(const vector<string>& args) {
   Tests::runSymmetryDifferenceTests();
   Tests::runBoardReplayTest();
   Tests::runNNCacheTableTests();
+#ifdef USE_OPENCL_BACKEND
+  Tests::runOpenCLTuneParamsTests();
+#endif
   Tests::runTrainingDataVersionTests();
 
-  ScoreValue::freeTables();
 
   Tests::runInlineConfigTests();
 
@@ -75,10 +117,8 @@ int MainCmds::runtests(const vector<string>& args) {
   return 0;
 }
 
-int MainCmds::runoutputtests(const vector<string>& args) {
-  (void)args;
-  Board::initHash();
-  ScoreValue::initTables();
+int MainCmds::runoutputtests(const vector<string>& /*args*/) {
+  TestTables tables;
 
   Tests::runNNInputsV3V4Tests();
   Tests::runExcludeTerritoryAtariNNInputsTests();
@@ -95,175 +135,48 @@ int MainCmds::runoutputtests(const vector<string>& args) {
   Tests::runTaskParsingTests();
   Tests::runBookTests();
 
-  ScoreValue::freeTables();
 
   return 0;
 }
 
 int MainCmds::runsearchtests(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
-
-  if(args.size() != 6) {
-    cerr << "Must supply exactly five arguments: MODEL_FILE INPUTSNHWC CUDANHWC SYMMETRY FP16" << endl;
-    return 1;
-  }
-  Tests::runSearchTests(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToInt(args[4]),
-    Global::stringToBool(args[5])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runSearchTests);
 }
 
 int MainCmds::runsearchtestsv3(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
-
-  if(args.size() != 6) {
-    cerr << "Must supply exactly five arguments: MODEL_FILE INPUTSNHWC CUDANHWC SYMMETRY FP16" << endl;
-    return 1;
-  }
-  Tests::runSearchTestsV3(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToInt(args[4]),
-    Global::stringToBool(args[5])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runSearchTestsV3);
 }
 
 int MainCmds::runsearchtestsv8(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
-
-  if(args.size() != 5) {
-    cerr << "Must supply exactly four arguments: MODEL_FILE INPUTSNHWC CUDANHWC FP16" << endl;
-    return 1;
-  }
-  Tests::runSearchTestsV8(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToBool(args[4])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runSearchTestsV8);
 }
 
 int MainCmds::runsearchtestsv9(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
-
-  if(args.size() != 5) {
-    cerr << "Must supply exactly four arguments: MODEL_FILE INPUTSNHWC CUDANHWC FP16" << endl;
-    return 1;
-  }
-  Tests::runSearchTestsV9(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToBool(args[4])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runSearchTestsV9);
 }
 
 int MainCmds::runselfplayinittests(const vector<string>& args) {
-  if(args.size() != 2) {
-    cerr << "Must supply exactly one argument: MODEL_FILE" << endl;
-    return 1;
-  }
-
-  Board::initHash();
-  ScoreValue::initTables();
-
-  Tests::runSelfplayInitTestsWithNN(
-    args[1]
-  );
-  Tests::runMoreSelfplayTestsWithNN(
-    args[1]
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,[](const string& path) {
+    Tests::runSelfplayInitTestsWithNN(path);
+    Tests::runMoreSelfplayTestsWithNN(path);
+  });
 }
 
 int MainCmds::runselfplayinitstattests(const vector<string>& args) {
-  if(args.size() != 2) {
-    cerr << "Must supply exactly one argument: MODEL_FILE" << endl;
-    return 1;
-  }
-
-  Board::initHash();
-  ScoreValue::initTables();
-
-  Tests::runSelfplayStatTestsWithNN(
-    args[1]
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runSelfplayStatTestsWithNN);
 }
 
 int MainCmds::runsekitrainwritetests(const vector<string>& args) {
-  if(args.size() != 2) {
-    cerr << "Must supply exactly one argument: MODEL_FILE" << endl;
-    return 1;
-  }
-
-  Board::initHash();
-  ScoreValue::initTables();
-
-  Tests::runSekiTrainWriteTests(
-    args[1]
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runSekiTrainWriteTests);
 }
 
-int MainCmds::runnnlayertests(const vector<string>& args) {
-  (void)args;
+int MainCmds::runnnlayertests(const vector<string>& /*args*/) {
   Tests::runNNLayerTests();
   return 0;
 }
 
 int MainCmds::runnnontinyboardtest(const vector<string>& args) {
-  if(args.size() != 6) {
-    cerr << "Must supply exactly five arguments: MODEL_FILE INPUTSNHWC CUDANHWC SYMMETRY FP16" << endl;
-    return 1;
-  }
-  Board::initHash();
-  ScoreValue::initTables();
-
-  Tests::runNNOnTinyBoard(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToInt(args[4]),
-    Global::stringToBool(args[5])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runNNOnTinyBoard);
 }
 
 int MainCmds::runonnxmodelfiletests(const vector<string>& args) {
@@ -281,23 +194,7 @@ int MainCmds::runonnxmodelfiletests(const vector<string>& args) {
 }
 
 int MainCmds::runnnsymmetriestest(const vector<string>& args) {
-  if(args.size() != 5) {
-    cerr << "Must supply exactly four arguments: MODEL_FILE INPUTSNHWC CUDANHWC FP16" << endl;
-    return 1;
-  }
-  Board::initHash();
-  ScoreValue::initTables();
-
-  Tests::runNNSymmetries(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToBool(args[4])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runNNSymmetries);
 }
 
 int MainCmds::runnnonmanyposestest(const vector<string>& args) {
@@ -305,81 +202,42 @@ int MainCmds::runnnonmanyposestest(const vector<string>& args) {
     cerr << "Must supply five or six arguments: MODEL_FILE INPUTSNHWC CUDANHWC SYMMETRY FP16 [COMPARISONFILE]" << endl;
     return 1;
   }
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
-  if(args.size() == 6) {
-    Tests::runNNOnManyPoses(
-      args[1],
-      Global::stringToBool(args[2]),
-      Global::stringToBool(args[3]),
-      Global::stringToInt(args[4]),
-      Global::stringToBool(args[5]),
-      ""
-    );
-  }
-  else if(args.size() == 7) {
-    Tests::runNNOnManyPoses(
-      args[1],
-      Global::stringToBool(args[2]),
-      Global::stringToBool(args[3]),
-      Global::stringToInt(args[4]),
-      Global::stringToBool(args[5]),
-      args[6]
-    );
-  }
+  Tests::runNNOnManyPoses(
+    args[1],Global::stringToBool(args[2]),Global::stringToBool(args[3]),
+    Global::stringToInt(args[4]),Global::stringToBool(args[5]),args.size() == 7 ? args[6] : ""
+  );
 
-  ScoreValue::freeTables();
 
   return 0;
 }
 
 int MainCmds::runnnbatchingtest(const vector<string>& args) {
-  if(args.size() != 5) {
-    cerr << "Must supply exactly four arguments: MODEL_FILE INPUTSNHWC CUDANHWC FP16" << endl;
-    return 1;
-  }
-  Board::initHash();
-  ScoreValue::initTables();
-
-  Tests::runNNBatchingTest(
-    args[1],
-    Global::stringToBool(args[2]),
-    Global::stringToBool(args[3]),
-    Global::stringToBool(args[4])
-  );
-
-  ScoreValue::freeTables();
-
-  return 0;
+  return runModelTest(args,Tests::runNNBatchingTest);
 }
-
 
 int MainCmds::runownershiptests(const vector<string>& args) {
   if(args.size() != 3) {
     cerr << "Must supply exactly two arguments: GTP_CONFIG MODEL_FILE" << endl;
     return 1;
   }
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
   Tests::runOwnershipTests(
     args[1],
     args[2]
   );
 
-  ScoreValue::freeTables();
   return 0;
 }
-
 
 int MainCmds::runtinynntests(const vector<string>& args) {
   if(args.size() != 3) {
     cerr << "Must supply exactly two arguments: TMPDIR ERRORTOLFACTOR" << endl;
     return 1;
   }
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
   double errorTolFactor = Global::stringToDouble(args[2]);
   ConfigParser cfg;
@@ -412,49 +270,37 @@ int MainCmds::runtinynntests(const vector<string>& args) {
   }
 
   const bool logToStdoutDefault = true;
-  const bool logToStderrDefault = false;
-  const bool logTime = false;
-  Logger logger(&cfg, logToStdoutDefault, logToStderrDefault, logTime);
+  Logger logger(&cfg, logToStdoutDefault, /*logToStderrDefault=*/false, /*logTime=*/false);
 
-  const bool randFileName = false;
   TinyModelTest::runTinyModelTest(
     args[1],
     logger,
     cfg,
-    randFileName,
+    /*randFileName=*/false,
     errorTolFactor
   );
 
-  ScoreValue::freeTables();
   return 0;
 }
 
 int MainCmds::runnnevalcanarytests(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
   ConfigParser cfg;
   string modelFile;
   int symmetry;
-  try {
+  {
     KataGoCommandLine cmd("Run neural net eval canary sanity-check tests on a model.");
     cmd.addConfigFileArg("","gtp_example.cfg");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<int> symmetryArg(
-      "","symmetry","Symmetry 0-7 to test, or -1 to test all 8 symmetries (default -1).",false,-1,"SYM");
-    cmd.add(symmetryArg);
+    cmd.bindValue(symmetry, "symmetry","Symmetry 0-7 to test, or -1 to test all 8 symmetries (default -1).",false,-1,"SYM");
 
     cmd.parseArgs(args);
 
     cmd.getConfig(cfg);
     modelFile = cmd.getModelFile();
-    symmetry = symmetryArg.getValue();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
   if(symmetry < -1 || symmetry > 7) {
     cerr << "symmetry must be -1 (all) or in [0,7]" << endl;
@@ -462,24 +308,14 @@ int MainCmds::runnnevalcanarytests(const vector<string>& args) {
   }
 
   const bool logToStdoutDefault = true;
-  const bool logToStderrDefault = false;
-  const bool logTime = false;
-  Logger logger(&cfg, logToStdoutDefault, logToStderrDefault, logTime);
+  Logger logger(&cfg, logToStdoutDefault, /*logToStderrDefault=*/false, /*logTime=*/false);
 
   Rand seedRand;
 
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = 1;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_GTP
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,seedRand,1,Setup::SETUP_FOR_GTP}.load(modelFile);
   }
 
   bool print = true;
@@ -492,17 +328,15 @@ int MainCmds::runnnevalcanarytests(const vector<string>& args) {
   }
   delete nnEval;
 
-  ScoreValue::freeTables();
   return 0;
 }
 
 int MainCmds::runbeginsearchspeedtest(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
   ConfigParser cfg;
   string modelFile;
-  try {
+  {
     KataGoCommandLine cmd("Begin search speed test");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
@@ -513,31 +347,17 @@ int MainCmds::runbeginsearchspeedtest(const vector<string>& args) {
     cmd.getConfig(cfg);
     modelFile = cmd.getModelFile();
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   Rand rand;
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
   NNEvaluator* nnEval = NULL;
-  const bool loadKomiFromCfg = false;
-  Rules rules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
+  Rules rules = Setup::loadSingleRules(cfg,/*loadKomiFromCfg=*/false);
   SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = params.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-      Board::MAX_LEN,Board::MAX_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_GTP
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,rand,params.numThreads,Setup::SETUP_FOR_GTP}.load(modelFile);
   }
   logger.write("Loaded neural net");
   string searchRandSeed = Global::uint64ToString(rand.nextUInt64());
@@ -615,17 +435,15 @@ int MainCmds::runbeginsearchspeedtest(const vector<string>& args) {
   delete bot;
   delete nnEval;
 
-  ScoreValue::freeTables();
   return 0;
 }
 
 int MainCmds::runownershipspeedtest(const vector<string>& args) {
-  Board::initHash();
-  ScoreValue::initTables();
+  TestTables tables;
 
   ConfigParser cfg;
   string modelFile;
-  try {
+  {
     KataGoCommandLine cmd("Begin search speed test");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
@@ -636,31 +454,17 @@ int MainCmds::runownershipspeedtest(const vector<string>& args) {
     cmd.getConfig(cfg);
     modelFile = cmd.getModelFile();
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   Rand rand;
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
   NNEvaluator* nnEval = NULL;
-  const bool loadKomiFromCfg = false;
-  Rules rules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
+  Rules rules = Setup::loadSingleRules(cfg,/*loadKomiFromCfg=*/false);
   SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = params.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-      Board::MAX_LEN,Board::MAX_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_GTP
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,rand,params.numThreads,Setup::SETUP_FOR_GTP}.load(modelFile);
   }
   logger.write("Loaded neural net");
   string searchRandSeed = Global::uint64ToString(rand.nextUInt64());
@@ -745,12 +549,10 @@ int MainCmds::runownershipspeedtest(const vector<string>& args) {
   delete bot;
   delete nnEval;
 
-  ScoreValue::freeTables();
   return 0;
 }
 
-int MainCmds::runsleeptest(const vector<string>& args) {
-  (void)args;
+int MainCmds::runsleeptest(const vector<string>& /*args*/) {
   ClockTimer timer;
   {
     cout << "Attempting to sleep for 5 seconds" << endl;

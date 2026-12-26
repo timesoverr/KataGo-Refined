@@ -39,54 +39,29 @@ int MainCmds::tuner(const vector<string>& args) {
   bool full;
   bool verboseErrors;
   bool verboseTuner;
-  try {
+  {
     KataGoCommandLine cmd("Perform GPU tuning for OpenCL.");
     cmd.addConfigFileArg(KataGoCommandLine::defaultGtpConfigFileName(),"gtp_example.cfg");
     cmd.addModelFileArg();
 
-    TCLAP::ValueArg<string> outputFileArg("","output","Filename to output tuning configration to",false,string(),"FILE");
-    TCLAP::ValueArg<string> gpuIdxsArg("","gpus","Specific GPU/device number(s) to tune, comma-separated (default all)",false,string(),"GPUS");
-    TCLAP::ValueArg<int> nnXLenArg("","xsize","Width of board to tune for",false,OpenCLTuner::DEFAULT_X_SIZE,"INT");
-    TCLAP::ValueArg<int> nnYLenArg("","ysize","Height of board to tune for",false,OpenCLTuner::DEFAULT_Y_SIZE,"INT");
-    TCLAP::ValueArg<string> testFP16Arg("","testFP16","Test FP16? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
-    TCLAP::ValueArg<string> testFP16StorageArg("","testFP16Storage","Test FP16 storage? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
-    TCLAP::ValueArg<string> testFP16ComputeArg("","testFP16Compute","Test FP16 compute? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
-    TCLAP::ValueArg<string> testFP16TensorCoresArg("","testFP16TensorCores","Test FP16 tensor cores? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
-    TCLAP::ValueArg<int> batchSizeArg("","batchsize","Batch size to tune for",false,OpenCLTuner::DEFAULT_BATCH_SIZE,"INT");
-    TCLAP::SwitchArg fullArg("","full","Test more possible configurations");
-    TCLAP::SwitchArg verboseErrorsArg("","verboseErrors","Verbosely print out errors for configurations that fail");
-    TCLAP::SwitchArg verboseTunerArg("","verboseTuner","Verbosely print out tuner results even if they don't improve the best");
-
     cmd.setShortUsageArgLimit();
     cmd.addOverrideConfigArg();
 
-    cmd.add(outputFileArg);
-    cmd.add(gpuIdxsArg);
-    cmd.add(nnXLenArg);
-    cmd.add(nnYLenArg);
-    cmd.add(testFP16Arg);
-    cmd.add(testFP16StorageArg);
-    cmd.add(testFP16ComputeArg);
-    cmd.add(testFP16TensorCoresArg);
-    cmd.add(batchSizeArg);
-    cmd.add(fullArg);
-    cmd.add(verboseErrorsArg);
-    cmd.add(verboseTunerArg);
+    cmd.bindValue(outputFileFromArg, "output","Filename to output tuning configration to",false,string(),"FILE");
+    cmd.bindValue(gpuIdxsStr, "gpus","Specific GPU/device number(s) to tune, comma-separated (default all)",false,string(),"GPUS");
+    cmd.bindValue(nnXLen, "xsize","Width of board to tune for",false,OpenCLTuner::DEFAULT_X_SIZE,"INT");
+    cmd.bindValue(nnYLen, "ysize","Height of board to tune for",false,OpenCLTuner::DEFAULT_Y_SIZE,"INT");
+    cmd.bindValue(testFP16Str, "testFP16","Test FP16? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
+    cmd.bindValue(testFP16StorageStr, "testFP16Storage","Test FP16 storage? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
+    cmd.bindValue(testFP16ComputeStr, "testFP16Compute","Test FP16 compute? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
+    cmd.bindValue(testFP16TensorCoresStr, "testFP16TensorCores","Test FP16 tensor cores? true|false|auto (default auto)",false,"auto","BOOL_OR_AUTO");
+    cmd.bindValue(batchSize, "batchsize","Batch size to tune for",false,OpenCLTuner::DEFAULT_BATCH_SIZE,"INT");
+    cmd.bindSwitch(full, "full","Test more possible configurations");
+    cmd.bindSwitch(verboseErrors, "verboseErrors","Verbosely print out errors for configurations that fail");
+    cmd.bindSwitch(verboseTuner, "verboseTuner","Verbosely print out tuner results even if they don't improve the best");
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
-    outputFileFromArg = outputFileArg.getValue();
-    gpuIdxsStr = gpuIdxsArg.getValue();
-    nnXLen = nnXLenArg.getValue();
-    nnYLen = nnYLenArg.getValue();
-    testFP16Str = testFP16Arg.getValue();
-    testFP16StorageStr = testFP16StorageArg.getValue();
-    testFP16ComputeStr = testFP16ComputeArg.getValue();
-    testFP16TensorCoresStr = testFP16TensorCoresArg.getValue();
-    batchSize = batchSizeArg.getValue();
-    full = fullArg.getValue();
-    verboseErrors = verboseErrorsArg.getValue();
-    verboseTuner = verboseTunerArg.getValue();
 
     if(!enabled_t::tryParse(testFP16Str,testFP16Mode)) {
       cerr << "Error: Could not parse -testFP16 as bool or auto: " << testFP16Str << endl;
@@ -109,8 +84,7 @@ int MainCmds::tuner(const vector<string>& args) {
       vector<string> pieces = Global::split(gpuIdxsStr,',');
       int parsed;
       for(int i = 0; i<pieces.size(); i++) {
-        bool suc = Global::tryStringToInt(Global::trim(pieces[i]),parsed);
-        if(!suc) {
+        if(!Global::tryStringToInt(Global::trim(pieces[i]),parsed)) {
           cerr << "Error: Could not parse -gpus as a comma-separated integer list: " << gpuIdxsStr << endl;
           return 1;
         }
@@ -128,15 +102,10 @@ int MainCmds::tuner(const vector<string>& args) {
 
     cmd.getConfigAllowEmpty(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   string homeDataDirOverride = Setup::loadHomeDataDirOverride(cfg);
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
   logger.write("Loading model...");
   ModelDesc modelDesc;
@@ -177,8 +146,7 @@ int MainCmds::tuner(const vector<string>& args) {
   //Avoid tuning a gpu with the same name more than once
   set<string> alreadyTunedNames;
 
-  for(int i = 0; i < gpuIdxs.size(); i++) {
-    int gpuIdx = gpuIdxs[i];
+  for(int gpuIdx: gpuIdxs) {
 
     bool enableProfiling = true;
     DevicesContext devicesContext(allDeviceInfos, {gpuIdx}, &logger, enableProfiling);
@@ -207,8 +175,7 @@ int MainCmds::tuner(const vector<string>& args) {
       initialParams = loadedParams;
       cout << "Starting from existing parameters in: " + outputFile << endl;
     }
-    catch(const StringError& e) {
-      (void)e;
+    catch(const StringError& /*e*/) {
       cout << "File does not already exist or unable to parse parameters in: " + outputFile << endl;
       cout << "Starting fresh tuning, saving results to " << outputFile << endl;
     }

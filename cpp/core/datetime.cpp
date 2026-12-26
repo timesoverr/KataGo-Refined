@@ -114,9 +114,7 @@ static int numDaysInMonth(int year, int month) {
 }
 
 static bool isValid(int year, int month, int day) {
-  if(month < 1 || month > 12 || day < 1 || day > numDaysInMonth(year,month))
-    return false;
-  return true;
+  return !(month < 1 || month > 12 || day < 1 || day > numDaysInMonth(year,month));
 }
 
 SimpleDate::SimpleDate()

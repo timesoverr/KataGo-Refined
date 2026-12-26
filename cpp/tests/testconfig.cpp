@@ -16,6 +16,25 @@ using json = nlohmann::json;
 
 void Tests::runInlineConfigTests() {
   {
+    int n = -1;
+    double weight = -1.0;
+    bool verbose = false;
+    bool useCache = false;
+    string tag;
+    vector<string> files;
+    KataGoCommandLine cmd("Typed option test");
+    cmd.bindValue(n,"count","Test count",false,4,"INT");
+    cmd.bindValue(weight,"weight","Test weight",false,0.25,"FLOAT");
+    cmd.bindValue(tag,"tag","Test string",false,string(),"TEXT");
+    cmd.bindSwitch(verbose,"verbose","Test switch");
+    cmd.bindSwitch(useCache,"cache","Test inverted switch",true);
+    cmd.bindStrings(files,"file","Test repeated argument",true,"FILE");
+    cmd.parseArgs({"test","-file","one","-count","19","-verbose","-file","two","-tag","two words"});
+    testAssert(n == 19 && weight == 0.25 && verbose && useCache);
+    testAssert(tag == "two words" && files.size() == 2 && files[0] == "one" && files[1] == "two");
+  }
+
+  {
     string s = R"%%(
 )%%";
     istringstream in(s);

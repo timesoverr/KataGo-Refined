@@ -2,6 +2,7 @@
 #define DATAIO_TRAINING_WRITE_H_
 
 #include <atomic>
+#include <memory>
 
 #include "../dataio/numpywrite.h"
 #include "../neuralnet/nninputs.h"
@@ -22,12 +23,12 @@ struct QValueTargets {
 //Summary of value-head-related training targets for outputted data.
 struct ValueTargets {
   //As usual, these are from the perspective of white.
-  float win;
-  float loss;
-  float noResult;
-  float score;
-  bool hasLead;
-  float lead;
+  float win = 0;
+  float loss = 0;
+  float noResult = 0;
+  float score = 0;
+  bool hasLead = false;
+  float lead = 0;
 
   ValueTargets();
   ~ValueTargets();
@@ -61,22 +62,22 @@ struct ReanalysisData {
 
 //A side position that was searched off the main line of the game, to give some data about an alternative move.
 struct SidePosition {
-  Board board;
-  BoardHistory hist;
-  Player pla;
-  int64_t unreducedNumVisits;
-  std::vector<PolicyTargetMove> policyTarget;
-  double policySurprise;
-  double policyEntropy;
-  double searchEntropy;
-  ValueTargets whiteValueTargets;
-  QValueTargets whiteQValueTargets;
+  Board board{};
+  BoardHistory hist{};
+  Player pla = P_BLACK;
+  int64_t unreducedNumVisits{};
+  std::vector<PolicyTargetMove> policyTarget{};
+  double policySurprise{};
+  double policyEntropy{};
+  double searchEntropy{};
+  ValueTargets whiteValueTargets{};
+  QValueTargets whiteQValueTargets{};
   NNRawStats nnRawStats;
   float targetWeight;
   float targetWeightUnrounded;
-  int numNeuralNetChangesSoFar; //Number of neural net changes this game before the creation of this side position
-  Player playoutDoublingAdvantagePla;
-  double playoutDoublingAdvantage;
+  int numNeuralNetChangesSoFar{}; //Number of neural net changes this game before the creation of this side position
+  Player playoutDoublingAdvantagePla = C_EMPTY;
+  double playoutDoublingAdvantage = 0.0;
 
   SidePosition();
   SidePosition(const Board& board, const BoardHistory& hist, Player pla, int numNeuralNetChangesSoFar);
@@ -86,29 +87,29 @@ struct SidePosition {
 STRUCT_NAMED_PAIR(std::string,name,int,turnIdx,ChangedNeuralNet);
 
 struct FinishedGameData {
-  std::string bName;
-  std::string wName;
-  int bIdx;
-  int wIdx;
+  std::string bName{};
+  std::string wName{};
+  int bIdx = 0;
+  int wIdx = 0;
 
-  Board startBoard; //Board as of the end of startHist, beginning of training period
-  BoardHistory startHist; //Board history as of start of training period
-  BoardHistory endHist; //Board history as of end of training period
-  Player startPla; //Player to move as of end of startHist.
-  Hash128 gameHash;
+  Board startBoard{}; //Board as of the end of startHist, beginning of training period
+  BoardHistory startHist{}; //Board history as of start of training period
+  BoardHistory endHist{}; //Board history as of end of training period
+  Player startPla = P_BLACK; //Player to move as of end of startHist.
+  Hash128 gameHash{};
 
-  double drawEquivalentWinsForWhite;
-  Player playoutDoublingAdvantagePla;
-  double playoutDoublingAdvantage;
-  bool hitTurnLimit;
+  double drawEquivalentWinsForWhite = 0.0;
+  Player playoutDoublingAdvantagePla = P_BLACK;
+  double playoutDoublingAdvantage = 0.0;
+  bool hitTurnLimit = false;
 
   //Metadata about how the game was initialized
-  int numExtraBlack;
-  int mode;
-  int beganInEncorePhase;
+  int numExtraBlack = 0;
+  int mode = 0;
+  int beganInEncorePhase = 0;
   //1 if the game was started from a fork (an InitialPosition from ForkData), including a fork that then became a
   //cleanup-training game.
-  int usedInitialPosition;
+  int usedInitialPosition = 0;
   //This differs from numExtraBlack in that numExtraBlack is the number of extra black stones this game was
   //set up with, which is 0 for forks and start positions, whereas handicapForSgf counts from startBoard.
   //So on things like forked handicap games this one will be larger. Also this one does the
@@ -116,19 +117,19 @@ struct FinishedGameData {
   int handicapForSgf;
 
   //If false, then we don't have these below vectors and ownership information
-  bool hasFullData;
-  std::vector<float> targetWeightByTurn;
-  std::vector<float> targetWeightByTurnUnrounded;
-  std::vector<PolicyTarget> policyTargetsByTurn;
+  bool hasFullData = false;
+  std::vector<float> targetWeightByTurn{};
+  std::vector<float> targetWeightByTurnUnrounded{};
+  std::vector<PolicyTarget> policyTargetsByTurn{};
   std::vector<double> policySurpriseByTurn;
   std::vector<double> policyEntropyByTurn;
   std::vector<double> searchEntropyByTurn;
-  std::vector<ValueTargets> whiteValueTargetsByTurn; //Except this one, we may have some of
-  std::vector<QValueTargets> whiteQValueTargetsByTurn;
-  std::vector<NNRawStats> nnRawStatsByTurn;
+  std::vector<ValueTargets> whiteValueTargetsByTurn{}; //Except this one, we may have some of
+  std::vector<QValueTargets> whiteQValueTargetsByTurn{};
+  std::vector<NNRawStats> nnRawStatsByTurn{};
   //One entry per turn saying whether that turn was reanalyzed. Self-play fills it for every game with full data,
   //even if reanalysis is not configured. Empty means that no turn was reanalyzed.
-  std::vector<ReanalysisData> reanalysisByTurn;
+  std::vector<ReanalysisData> reanalysisByTurn{};
   //Statistical info, not used for training targets. The value surprise of each turn as used for surprise-based
   //data weighting (if reanalysis happened, recomputed afterward, so reanalyzed turns reflect the reanalysis
   //search rather than the value surprise that drove their selection), and whether each turn's search during
@@ -136,20 +137,20 @@ struct FinishedGameData {
   std::vector<double> valueSurpriseByTurn;
   std::vector<bool> wasCheapSearchByTurn;
 
-  Color* finalFullArea;
-  Color* finalOwnership;
-  bool* finalSekiAreas;
-  float* finalWhiteScoring;
+  Color* finalFullArea = nullptr;
+  Color* finalOwnership = nullptr;
+  bool* finalSekiAreas = nullptr;
+  float* finalWhiteScoring = nullptr;
 
-  double trainingWeight;
+  double trainingWeight = 1.0;
 
-  std::vector<SidePosition*> sidePositions;
-  std::vector<ChangedNeuralNet*> changedNeuralNets;
+  std::vector<SidePosition*> sidePositions{};
+  std::vector<ChangedNeuralNet*> changedNeuralNets{};
 
-  double bTimeUsed;
-  double wTimeUsed;
-  int bMoveCount;
-  int wMoveCount;
+  double bTimeUsed = 0.0;
+  double wTimeUsed = 0.0;
+  int bMoveCount = 0;
+  int wMoveCount = 0;
 
   static constexpr int NUM_MODES = 8;
   static constexpr int MODE_NORMAL = 0;
@@ -370,23 +371,23 @@ class TrainingDataWriter {
   //to TrainingWriteBuffers::writeToTextOstream.
   TrainingDataWriter(std::ostream* debugOut, bool debugMaskBackendCode, int inputsVersion, int maxRowsPerFile, double firstFileMinRandProp, int dataXLen, int dataYLen, int onlyWriteEvery, const std::string& randSeed);
   TrainingDataWriter(const std::string& outputDir, std::ostream* debugOut, bool debugMaskBackendCode, int inputsVersion, int maxRowsPerFile, double firstFileMinRandProp, int dataXLen, int dataYLen, int onlyWriteEvery, const std::string& randSeed);
-  ~TrainingDataWriter();
+  ~TrainingDataWriter() = default;
 
   void writeGame(const FinishedGameData& data);
   void flushIfNonempty();
   bool flushIfNonempty(std::string& resultingFilename);
 
-  bool isEmpty() const;
-  int64_t numRowsInBuffer() const;
+  bool isEmpty() const { return writeBuffers->curRows <= 0; }
+  int64_t numRowsInBuffer() const { return writeBuffers->curRows; }
   // Cumulative training rows added by this writer, including rows still in the buffer not yet flushed to file.
   // Safe to call concurrently from other threads (e.g. for stats logging).
-  int64_t numRowsWritten() const;
+  int64_t numRowsWritten() const { return rowCount.load(std::memory_order_relaxed); }
 
  private:
   std::string outputDir;
   int inputsVersion;
   Rand rand;
-  TrainingWriteBuffers* writeBuffers;
+  std::unique_ptr<TrainingWriteBuffers> writeBuffers;
 
   std::ostream* debugOut;
   bool debugMaskBackendCode;

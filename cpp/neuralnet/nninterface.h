@@ -11,6 +11,13 @@
 
 #include <limits>
 
+// Backend resource holders own native handles. Never duplicate ownership by
+// copying a layer or a context. These declarations also suppress the implicit
+// default constructor; classes that support moves declare them separately.
+#define KATAGO_DISABLE_COPY(Type) \
+  Type(const Type&) = delete; \
+  Type& operator=(const Type&) = delete
+
 // Defined in nneval.h
 struct NNResultBuf;
 

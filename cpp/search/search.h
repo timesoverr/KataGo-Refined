@@ -50,28 +50,28 @@ struct SearchThread {
   BoardHistory history;
   Hash128 graphHash;
   //The path we trace down the graph as we do a playout
-  std::unordered_set<SearchNode*> graphPath;
+  std::unordered_set<SearchNode*> graphPath{};
 
   //Tracks whether this thread did something that "should" be counted as a playout
   //for the purpose of playout limits
-  bool shouldCountPlayout;
+  bool shouldCountPlayout = false;
 
   Rand rand;
 
-  NNResultBuf nnResultBuf;
-  std::vector<MoreNodeStats> statsBuf;
+  NNResultBuf nnResultBuf{};
+  std::vector<MoreNodeStats> statsBuf{};
   //Scratch space for choosing a root focus move by weight.
   std::vector<double> rootFocusCumWeightsBuf;
 
-  double upperBoundVisitsLeft;
+  double upperBoundVisitsLeft = 1e30;
 
   //Occasionally we may need to swap out an NNOutput from a node mid-search.
   //However, to prevent access-after-delete races, the thread that swaps one out stores
   //it here instead of deleting it, so that pointers and accesses to it remain valid.
-  std::vector<std::shared_ptr<NNOutput>*> oldNNOutputsToCleanUp;
+  std::vector<std::shared_ptr<NNOutput>*> oldNNOutputsToCleanUp{};
 
   //Just controls some debug output
-  std::set<Hash128> illegalMoveHashes;
+  std::set<Hash128> illegalMoveHashes{};
 
   SearchThread(int threadIdx, const Search& search);
   ~SearchThread();
@@ -85,22 +85,22 @@ struct Search {
   // Constant/immutable during search
   //================================================================================================================
 
-  Player rootPla;
-  Board rootBoard;
-  BoardHistory rootHistory;
-  Hash128 rootGraphHash;
+  Player rootPla = P_BLACK;
+  Board rootBoard{};
+  BoardHistory rootHistory{};
+  Hash128 rootGraphHash{};
   //Hash of the search params, folded into the eval cache key so that cached search results are not shared
   //across different params (the eval cache persists across param changes and, in the analysis engine, is
   //shared across threads that may be running with different params). Recomputed at the start of each search.
   Hash128 evalCacheParamsHash;
-  Loc rootHintLoc;
+  Loc rootHintLoc = Board::NULL_LOC;
 
   //External user-specified moves that are illegal or that should be nontrivially searched, and the number of turns for which they should
   //be excluded. Empty if not active, else of length MAX_ARR_SIZE and nonzero anywhere a move should be banned, for the number of ply
   //of depth that it should be banned.
-  std::vector<int> avoidMoveUntilByLocBlack;
-  std::vector<int> avoidMoveUntilByLocWhite;
-  bool avoidMoveUntilRescaleRoot; // When avoiding moves at the root, rescale the root policy to sum to 1.
+  std::vector<int> avoidMoveUntilByLocBlack{};
+  std::vector<int> avoidMoveUntilByLocWhite{};
+  bool avoidMoveUntilRescaleRoot = false; // When avoiding moves at the root, rescale the root policy to sum to 1.
 
   //External user-specified moves at the root that should receive extra search. With probability prob, each playout
   //from the root is redirected into one of these moves as a weightless visit, which does not count as a visit of the
@@ -117,9 +117,9 @@ struct Search {
   //Null if no focus is active. May be replaced at any time, including while a search is running. Search threads
   //load it once per playout at the root. A replaced struct is kept in rootFocusToCleanUp and only freed at the end
   //of a search or on destruction, so that a thread that loaded the old pointer can keep using it.
-  std::atomic<FocusMoves*> rootFocus;
-  std::mutex rootFocusCleanupMutex;
-  std::vector<FocusMoves*> rootFocusToCleanUp;
+  std::atomic<FocusMoves*> rootFocus{nullptr};
+  std::mutex rootFocusCleanupMutex{};
+  std::vector<FocusMoves*> rootFocusToCleanUp{};
 
   //If rootSymmetryPruning==true and the board is symmetric, mask all the equivalent copies of each move except one.
   bool rootSymDupLoc[Board::MAX_ARR_SIZE];
@@ -128,40 +128,40 @@ struct Search {
   //if there is none. Recomputed at the start of each search.
   Loc rootSymRepresentativeLoc[Board::MAX_ARR_SIZE];
   //If rootSymmetryPruning==true, symmetries under which the root board and history are invariant, including some heuristics for ko and encore-related state.
-  std::vector<int> rootSymmetries;
-  std::vector<int> rootPruneOnlySymmetries;
+  std::vector<int> rootSymmetries{};
+  std::vector<int> rootPruneOnlySymmetries{};
 
   //Strictly pass-alive areas in the root board position
-  Color* rootSafeArea;
+  Color* rootSafeArea = nullptr;
   //Used to center for dynamic scorevalue
-  double recentScoreCenter;
+  double recentScoreCenter = 0.0;
 
   //If the opponent is mirroring, then the color of that opponent, for countering mirroring
-  Player mirroringPla;
-  double mirrorAdvantage; //Number of points the opponent wins by if mirror holds indefinitely.
-  double mirrorCenterSymmetryError;
+  Player mirroringPla = C_EMPTY;
+  double mirrorAdvantage = 0.0; //Number of points the opponent wins by if mirror holds indefinitely.
+  double mirrorCenterSymmetryError = 1e10;
 
-  bool alwaysIncludeOwnerMap;
+  bool alwaysIncludeOwnerMap = false;
 
   SearchParams searchParams;
-  int64_t numSearchesBegun;
-  uint32_t searchNodeAge;
-  Player plaThatSearchIsFor;
-  Player plaThatSearchIsForLastSearch;
+  int64_t numSearchesBegun = 0;
+  uint32_t searchNodeAge = 0;
+  Player plaThatSearchIsFor = C_EMPTY;
+  Player plaThatSearchIsForLastSearch = C_EMPTY;
   //Visit cap per player that the current tree was searched with, 0 if none. Resolved at the start of each search,
   //and the tree is cleared if they change.
-  int64_t visitCapForBlack;
-  int64_t visitCapForWhite;
-  int64_t lastSearchNumPlayouts;
-  double effectiveSearchTimeCarriedOver; //Effective search time carried over from previous moves due to ponder/tree reuse
+  int64_t visitCapForBlack = 0;
+  int64_t visitCapForWhite = 0;
+  int64_t lastSearchNumPlayouts = 0;
+  double effectiveSearchTimeCarriedOver = 0.0; //Effective search time carried over from previous moves due to ponder/tree reuse
 
   std::string randSeed;
 
   //Contains all koHashes of positions/situations up to and including the root
-  KoHashTable* rootKoHashTable;
+  KoHashTable* rootKoHashTable = nullptr;
 
   //Precomputed distribution for downweighting child values based on their values
-  DistributionTable* valueWeightDistribution;
+  DistributionTable* valueWeightDistribution = nullptr;
 
   //Precomputed Fancymath::normToTApprox values, for a fixed Z
   double normToTApproxZ;
@@ -169,10 +169,10 @@ struct Search {
 
   //Pattern bonuses are currently only looked up for shapes completed by the player who the search is for.
   //Implicitly these utility adjustments "assume" the opponent likes the negative of our adjustments.
-  PatternBonusTable* patternBonusTable;
-  std::unique_ptr<PatternBonusTable> externalPatternBonusTable;
+  PatternBonusTable* patternBonusTable = nullptr;
+  std::unique_ptr<PatternBonusTable> externalPatternBonusTable = nullptr;
 
-  std::shared_ptr<EvalCacheTable> evalCache;
+  std::shared_ptr<EvalCacheTable> evalCache = nullptr;
 
   Rand nonSearchRand; //only for use not in search, since rand isn't threadsafe
 
@@ -183,30 +183,30 @@ struct Search {
   Logger* logger;
   NNEvaluator* nnEvaluator;
   NNEvaluator* humanEvaluator;
-  int nnXLen;
-  int nnYLen;
-  int policySize;
+  int nnXLen{};
+  int nnYLen{};
+  int policySize{};
 
   //================================================================================================================
   // Mutated during search
   //================================================================================================================
 
-  SearchNode* rootNode;
-  SearchNodeTable* nodeTable;
-  MutexPool* mutexPool;
-  SubtreeValueBiasTable* subtreeValueBiasTable;
+  SearchNode* rootNode = nullptr;
+  SearchNodeTable* nodeTable = nullptr;
+  MutexPool* mutexPool = nullptr;
+  SubtreeValueBiasTable* subtreeValueBiasTable = nullptr;
 
   //Thread pool
-  int numThreadsSpawned;
-  std::thread* threads;
-  ThreadSafeQueue<std::function<void(int)>*>* threadTasks;
-  ThreadSafeCounter* threadTasksRemaining;
+  int numThreadsSpawned = 0;
+  std::thread* threads = nullptr;
+  ThreadSafeQueue<std::function<void(int)>*>* threadTasks = nullptr;
+  ThreadSafeCounter* threadTasksRemaining = nullptr;
 
   //Occasionally we may need to swap out an NNOutput from a node mid-search.
   //However, to prevent access-after-delete races, this vector collects them after a thread exits, and is cleaned up
   //very lazily only when a new search begins or the search is cleared.
-  std::mutex oldNNOutputsToCleanUpMutex;
-  std::vector<std::shared_ptr<NNOutput>*> oldNNOutputsToCleanUp;
+  std::mutex oldNNOutputsToCleanUpMutex{};
+  std::vector<std::shared_ptr<NNOutput>*> oldNNOutputsToCleanUp{};
 
   //================================================================================================================
   // Constructors and Destructors
@@ -243,9 +243,9 @@ struct Search {
   // None of these top-level functions are thread-safe. They should only ever be called sequentially.
   //================================================================================================================
 
-  const Board& getRootBoard() const;
-  const BoardHistory& getRootHist() const;
-  Player getRootPla() const;
+  const Board& getRootBoard() const { return rootBoard; }
+  const BoardHistory& getRootHist() const { return rootHistory; }
+  Player getRootPla() const { return rootPla; }
   Player getPlayoutDoublingAdvantagePla() const;
   //The player capped by visitCapContempt, empty if there is no cap.
   Player getVisitCappedPla() const;
@@ -299,16 +299,18 @@ struct Search {
   //Updates position and preserves the relevant subtree of search
   //If the move is not legal for the specified player, returns false and does nothing, else returns true
   //In the case where the player was not the expected one moving next, also clears history.
-  bool makeMove(Loc moveLoc, Player movePla);
+  bool makeMove(Loc moveLoc, Player movePla) { return makeMove(moveLoc,movePla,false); }
   bool makeMove(Loc moveLoc, Player movePla, bool preventEncore);
 
   //isLegalTolerant also specially handles players moving multiple times in a row: such a move must be legal ignoring
   //ko on the current board, since the history is restarted before it is made.
   bool isLegalTolerant(Loc moveLoc, Player movePla) const;
-  bool isLegalStrict(Loc moveLoc, Player movePla) const;
+  bool isLegalStrict(Loc moveLoc, Player movePla) const {
+    return movePla == rootPla && rootHistory.isLegal(rootBoard,moveLoc,movePla);
+  }
 
   //Run an entire search from start to finish
-  Loc runWholeSearchAndGetMove(Player movePla);
+  Loc runWholeSearchAndGetMove(Player movePla) { return runWholeSearchAndGetMove(movePla,false); }
   void runWholeSearch(Player movePla);
   void runWholeSearch(Player movePla, std::function<bool()>* shouldStopEarly);
 
@@ -553,14 +555,10 @@ private:
   void killThreads();
   void performTaskWithThreads(std::function<void(int)>* task, int capThreads);
 
+  template<bool postOrder>
+  void walkNodes(const std::vector<SearchNode*>& nodes, std::function<void(SearchNode*,int)>* f);
   void applyRecursivelyPostOrderMulithreaded(const std::vector<SearchNode*>& nodes, std::function<void(SearchNode*,int)>* f);
-  void applyRecursivelyPostOrderMulithreadedHelper(
-    SearchNode* node, int threadIdx, PCG32* rand, std::unordered_set<SearchNode*>& nodeBuf, std::vector<int>& randBuf, std::function<void(SearchNode*,int)>* f
-  );
   void applyRecursivelyAnyOrderMulithreaded(const std::vector<SearchNode*>& nodes, std::function<void(SearchNode*,int)>* f);
-  void applyRecursivelyAnyOrderMulithreadedHelper(
-    SearchNode* node, int threadIdx, PCG32* rand, std::unordered_set<SearchNode*>& nodeBuf, std::vector<int>& randBuf, std::function<void(SearchNode*,int)>* f
-  );
 
 public:
   std::vector<SearchNode*> enumerateTreePostOrder();
@@ -777,6 +775,11 @@ private:
     std::ostream& out, const SearchNode* node, const PrintTreeOptions& options,
     std::string& prefix, int64_t origVisits, int depth, const AnalysisData& data, Player perspective,
     std::unordered_set<const SearchNode*>& graphPath
+  ) const;
+
+  std::vector<MoreNodeStats> reportChildWeights(
+    const SearchNode* node, ConstSearchNodeChildrenReference children,
+    const NNOutput* nnOutput, double* policyProbsBuf
   ) const;
 
   bool getSharpScoreHelper(

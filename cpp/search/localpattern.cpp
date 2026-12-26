@@ -5,13 +5,7 @@
 
 using namespace std;
 
-LocalPatternHasher::LocalPatternHasher()
-  : xSize(),
-    ySize(),
-    zobristLocalPattern(),
-    zobristPla(),
-    zobristAtari()
-{}
+LocalPatternHasher::LocalPatternHasher() = default;
 
 
 void LocalPatternHasher::init(int x, int y, Rand& rand) {
@@ -46,8 +40,7 @@ void LocalPatternHasher::init(int x, int y, Rand& rand) {
   }
 }
 
-LocalPatternHasher::~LocalPatternHasher() {
-}
+LocalPatternHasher::~LocalPatternHasher() = default;
 
 
 Hash128 LocalPatternHasher::getHash(const Board& board, Loc loc, Player pla) const {

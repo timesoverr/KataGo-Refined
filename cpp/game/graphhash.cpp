@@ -6,8 +6,7 @@ Hash128 GraphHash::getStateHash(const BoardHistory& hist, Player nextPlayer, dou
   Hash128 hash = BoardHistory::getSituationRulesAndKoHash(board, hist, nextPlayer, drawEquivalentWinsForWhite);
 
   // Fold in whether a pass ends this phase
-  bool passEndsPhase = hist.passWouldEndPhase(board,nextPlayer);
-  if(passEndsPhase)
+  if(hist.passWouldEndPhase(board,nextPlayer))
     hash ^= Board::ZOBRIST_PASS_ENDS_PHASE;
   // Fold in whether the game is over or not
   if(hist.isGameFinished)

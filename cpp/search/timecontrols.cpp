@@ -3,24 +3,9 @@
 #include <sstream>
 #include <cmath>
 
-TimeControls::TimeControls()
-  :originalMainTime(TimeControls::UNLIMITED_TIME_DEFAULT),
-   increment(0.0),
-   mainTimeLimit(TimeControls::UNLIMITED_TIME_DEFAULT_LARGE),
-   maxTimePerMove(TimeControls::UNLIMITED_TIME_DEFAULT_LARGE),
-   originalNumPeriods(0),
-   numStonesPerPeriod(0),
-   perPeriodTime(0.0),
+TimeControls::TimeControls() = default;
 
-   mainTimeLeft(TimeControls::UNLIMITED_TIME_DEFAULT),
-   inOvertime(false),
-   numPeriodsLeftIncludingCurrent(0),
-   numStonesLeftInPeriod(0),
-   timeLeftInPeriod(0.0)
-{}
-
-TimeControls::~TimeControls()
-{}
+TimeControls::~TimeControls() = default;
 
 bool TimeControls::isEffectivelyUnlimitedTime() const {
   return
@@ -30,54 +15,21 @@ bool TimeControls::isEffectivelyUnlimitedTime() const {
 
 TimeControls TimeControls::absoluteTime(double mainTime) {
   TimeControls tc;
-  tc.originalMainTime = mainTime;
-  tc.increment = 0.0;
-  tc.mainTimeLimit = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
-  tc.maxTimePerMove = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
-  tc.originalNumPeriods = 0;
-  tc.numStonesPerPeriod = 0;
-  tc.perPeriodTime = 0.0;
-  tc.mainTimeLeft = mainTime;
-  tc.inOvertime = false;
-  tc.numPeriodsLeftIncludingCurrent = 0;
-  tc.numStonesLeftInPeriod = 0;
-  tc.timeLeftInPeriod = 0;
+  tc.originalMainTime = tc.mainTimeLeft = mainTime;
   return tc;
 }
 
 TimeControls TimeControls::fischerTime(double mainTime, double increment) {
-  TimeControls tc;
-  tc.originalMainTime = mainTime;
+  TimeControls tc = absoluteTime(mainTime);
   tc.increment = increment;
-  tc.mainTimeLimit = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
-  tc.maxTimePerMove = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
-  tc.originalNumPeriods = 0;
-  tc.numStonesPerPeriod = 0;
-  tc.perPeriodTime = 0.0;
-  tc.mainTimeLeft = mainTime;
-  tc.inOvertime = false;
-  tc.numPeriodsLeftIncludingCurrent = 0;
-  tc.numStonesLeftInPeriod = 0;
-  tc.timeLeftInPeriod = 0;
   return tc;
 }
 
 TimeControls TimeControls::fischerCappedTime(double mainTime, double increment, double mainTimeLimit, double maxTimePerMove) {
-  if(mainTimeLimit < mainTime)
-    throw StringError("TimeControls: mainTimeLimit is smaller than mainTime");
-  TimeControls tc;
-  tc.originalMainTime = mainTime;
-  tc.increment = increment;
+  StringError::raiseIf(mainTimeLimit < mainTime, "TimeControls: mainTimeLimit is smaller than mainTime");
+  TimeControls tc = fischerTime(mainTime,increment);
   tc.mainTimeLimit = mainTimeLimit;
   tc.maxTimePerMove = maxTimePerMove;
-  tc.originalNumPeriods = 0;
-  tc.numStonesPerPeriod = 0;
-  tc.perPeriodTime = 0.0;
-  tc.mainTimeLeft = mainTime;
-  tc.inOvertime = false;
-  tc.numPeriodsLeftIncludingCurrent = 0;
-  tc.numStonesLeftInPeriod = 0;
-  tc.timeLeftInPeriod = 0;
   return tc;
 }
 
@@ -87,46 +39,44 @@ TimeControls TimeControls::canadianOrByoYomiTime(
   int numPeriods,
   int numStonesPerPeriod
 ) {
-  TimeControls tc;
-  tc.originalMainTime = mainTime;
-  tc.increment = 0.0;
-  tc.mainTimeLimit = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
-  tc.maxTimePerMove = TimeControls::UNLIMITED_TIME_DEFAULT_LARGE;
-  tc.originalNumPeriods = numPeriods;
+  TimeControls tc = absoluteTime(mainTime);
+  tc.originalNumPeriods = tc.numPeriodsLeftIncludingCurrent = numPeriods;
   tc.numStonesPerPeriod = numStonesPerPeriod;
   tc.perPeriodTime = perPeriodTime;
-  tc.mainTimeLeft = mainTime;
-  tc.inOvertime = false;
-  tc.numPeriodsLeftIncludingCurrent = numPeriods;
-  tc.numStonesLeftInPeriod = 0;
-  tc.timeLeftInPeriod = 0;
   return tc;
 }
 
-std::string TimeControls::toDebugString(const Board& board, const BoardHistory& hist, double lagBuffer) const {
+std::string TimeControls::debugState(const char* sep) const {
   std::ostringstream out;
   out << "originalMainTime " << originalMainTime;
   if(increment != 0)
-    out << " increment " << increment;
+    out << sep << "increment " << increment;
   if(mainTimeLimit < TimeControls::UNLIMITED_TIME_THRESHOLD)
     out << " mainTimeLimit " << mainTimeLimit;
   if(maxTimePerMove < TimeControls::UNLIMITED_TIME_THRESHOLD)
     out << " maxTimePerMove " << maxTimePerMove;
 
   if(originalNumPeriods != 0)
-    out << " originalNumPeriods " << originalNumPeriods;
+    out << sep << "originalNumPeriods " << originalNumPeriods;
   if(numStonesPerPeriod != 0)
-    out << " numStonesPerPeriod " << numStonesPerPeriod;
+    out << sep << "numStonesPerPeriod " << numStonesPerPeriod;
   if(perPeriodTime != 0)
-    out << " perPeriodTime " << perPeriodTime;
-  out << " mainTimeLeft " << mainTimeLeft;
-  out << " inOvertime " << inOvertime;
+    out << sep << "perPeriodTime " << perPeriodTime;
+  out << sep << "mainTimeLeft " << mainTimeLeft;
+  out << sep << "inOvertime " << inOvertime;
   if(numPeriodsLeftIncludingCurrent != 0)
-    out << " numPeriodsLeftIncludingCurrent " << numPeriodsLeftIncludingCurrent;
+    out << sep << "numPeriodsLeftIncludingCurrent " << numPeriodsLeftIncludingCurrent;
   if(numStonesLeftInPeriod != 0)
-    out << " numStonesLeftInPeriod " << numStonesLeftInPeriod;
+    out << sep << "numStonesLeftInPeriod " << numStonesLeftInPeriod;
   if(timeLeftInPeriod != 0)
-    out << " timeLeftInPeriod " << timeLeftInPeriod;
+    out << sep << "timeLeftInPeriod " << timeLeftInPeriod;
+
+  return out.str();
+}
+
+std::string TimeControls::toDebugString(const Board& board, const BoardHistory& hist, double lagBuffer) const {
+  std::ostringstream out;
+  out << debugState(" ");
 
   double minTime;
   double recommendedTime;
@@ -146,29 +96,7 @@ std::string TimeControls::toDebugString(const Board& board, const BoardHistory& 
 }
 
 std::string TimeControls::toDebugString() const {
-  std::ostringstream out;
-  out << "originalMainTime " << originalMainTime;
-  if(increment != 0)
-    out << "increment " << increment;
-  if(mainTimeLimit < TimeControls::UNLIMITED_TIME_THRESHOLD)
-    out << " mainTimeLimit " << mainTimeLimit;
-  if(maxTimePerMove < TimeControls::UNLIMITED_TIME_THRESHOLD)
-    out << " maxTimePerMove " << maxTimePerMove;
-  if(originalNumPeriods != 0)
-    out << "originalNumPeriods " << originalNumPeriods;
-  if(numStonesPerPeriod != 0)
-    out << "numStonesPerPeriod " << numStonesPerPeriod;
-  if(perPeriodTime != 0)
-    out << "perPeriodTime " << perPeriodTime;
-  out << "mainTimeLeft " << mainTimeLeft;
-  out << "inOvertime " << inOvertime;
-  if(numPeriodsLeftIncludingCurrent != 0)
-    out << "numPeriodsLeftIncludingCurrent " << numPeriodsLeftIncludingCurrent;
-  if(numStonesLeftInPeriod != 0)
-    out << "numStonesLeftInPeriod " << numStonesLeftInPeriod;
-  if(timeLeftInPeriod != 0)
-    out << "timeLeftInPeriod " << timeLeftInPeriod;
-  return out.str();
+  return debugState(""); // Preserve the compact diagnostic format.
 }
 
 
@@ -181,8 +109,7 @@ static double applyLagBuffer(double time, double lagBuffer) {
     return time - lagBuffer;
 }
 
-void TimeControls::getTime(const Board& board, const BoardHistory& hist, double lagBuffer, double& minTime, double& recommendedTime, double& maxTime) const {
-  (void)hist;
+void TimeControls::getTime(const Board& board, const BoardHistory& /*hist*/, double lagBuffer, double& minTime, double& recommendedTime, double& maxTime) const {
 
   int boardArea = board.x_size * board.y_size;
   int numStonesOnBoard = board.numStonesOnBoard();
@@ -280,8 +207,7 @@ void TimeControls::getTime(const Board& board, const BoardHistory& hist, double 
       throw StringError("TimeControls: inOvertime with Fischer or absolute time, inconsistent time control?");
     if(numPeriodsLeftIncludingCurrent != 0)
       throw StringError("TimeControls: numPeriodsLeftIncludingCurrent != 0 with Fischer or absolute time, inconsistent time control?");
-    if(mainTimeLimit < originalMainTime)
-      throw StringError("TimeControls: mainTimeLimit is smaller than original mainTime");
+    StringError::raiseIf(mainTimeLimit < originalMainTime, "TimeControls: mainTimeLimit is smaller than original mainTime");
 
     //Note that some GTP controllers might give us a negative mainTimeLeft in weird cases. We tolerate this and do the best we can.
     if(mainTimeLeft <= increment) {

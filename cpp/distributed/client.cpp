@@ -61,21 +61,16 @@ static string getServerErrorMessage(const httplib::Result& response) {
   string errorMessage;
   try {
     json body = json::parse(response->body);
-    if(body.contains("detail"))
-      errorMessage = body["detail"].get<string>();
-    else
-      errorMessage = body["error"].get<string>();
+    errorMessage = body.contains("detail") ? body["detail"].get<string>() : body["error"].get<string>();
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     errorMessage = "(details not available)";
   }
   return errorMessage;
 }
 
 static json parseJson(const httplib::Result& response) {
-  if(response == nullptr)
-    throw StringError("No response from server");
+  StringError::raiseIf(response == nullptr, "No response from server");
   if(response->status != 200) {
     ostringstream outSummary, outDetails;
     debugPrintResponse(outDetails,response);
@@ -90,8 +85,7 @@ static json parseJson(const httplib::Result& response) {
   try {
     return json::parse(response->body);
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     ostringstream out;
     debugPrintResponse(out,response);
     throw StringError("Server gave response with body that did not parse as json\n" + out.str());
@@ -126,8 +120,7 @@ Url Url::parse(const string& s, bool checkForUserPass) {
 
   //Check for basic auth
   if(checkForUserPass) {
-    size_t atIdx = hostAndPort.find_last_of("@");
-    if(atIdx != string::npos) {
+    if(size_t atIdx = hostAndPort.find_last_of("@"); atIdx != string::npos) {
       string userPass = hostAndPort.substr(0,atIdx);
       hostAndPort = hostAndPort.substr(atIdx+1);
 
@@ -149,8 +142,7 @@ Url Url::parse(const string& s, bool checkForUserPass) {
     }
     else {
       ret.host = hostAndPort.substr(0,colonIdx);
-      bool suc = Global::tryStringToInt(hostAndPort.substr(colonIdx+1),ret.port);
-      if(!suc)
+      if(!Global::tryStringToInt(hostAndPort.substr(colonIdx+1),ret.port))
         throw StringError("Could not parse port in url as int: " + hostAndPort.substr(colonIdx+1));
       if(ret.port < 0)
         throw StringError("Url port was negative: " + hostAndPort.substr(colonIdx+1));
@@ -365,8 +357,7 @@ Connection::Connection(
 }
 
 void Connection::testConnection() {
-  auto f = [&](int& loopFailMode) {
-    (void)loopFailMode;
+  auto f = [&](int& /*loopFailMode*/) {
     auto response = get("/");
     if(response == nullptr) {
       throw StringError("Could not connect to server at " + serverUrl + ", invalid host or port, or SSL error, or some other httplib error, or no response");
@@ -509,8 +500,7 @@ static T parse(const json& response, const char* field) {
     T x = response[field].get<T>();
     return x;
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     throwInvalidValue(response,field);
   }
   throw StringError("BUG, should not reach here");
@@ -525,8 +515,7 @@ static string parseString(const json& response, const char* field, size_t maxLen
       throw StringError(string("Field ") + field + " had invalid response, length too long: " + Global::uint64ToString(x.size()));
     return x;
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     throwInvalidValue(response,field);
   }
   throw StringError("BUG, should not reach here");
@@ -553,8 +542,7 @@ static string parseStringElt(const json& responseElt, const char* field, size_t 
       throw StringError(string("Field ") + field + " had invalid response, length too long: " + Global::uint64ToString(x.size()));
     return x;
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     throwInvalidValue(responseElt,field);
   }
   throw StringError("BUG, should not reach here");
@@ -572,8 +560,7 @@ static string parseStringOrNull(const json& response, const char* field, size_t 
       throw StringError(string("Field ") + field + " had invalid response, length too long: " + Global::uint64ToString(x.size()));
     return x;
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     throwInvalidValue(response,field);
   }
   throw StringError("BUG, should not reach here");
@@ -597,8 +584,7 @@ static T parseInteger(const json& response, const char* field, T min, T max) {
       throwInvalidValue(response,field);
     return (T)x;
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     throwInvalidValue(response,field);
   }
   throw StringError("BUG, should not reach here");
@@ -616,8 +602,7 @@ static T parseReal(const json& response, const char* field, T min, T max) {
       throwInvalidValue(response,field);
     return x;
   }
-  catch(nlohmann::detail::exception& e) {
-    (void)e;
+  catch(nlohmann::detail::exception& /*e*/) {
     throwInvalidValue(response,field);
   }
   throw StringError("BUG, should not reach here");
@@ -626,8 +611,7 @@ static T parseReal(const json& response, const char* field, T min, T max) {
 RunParameters Connection::getRunParameters() {
   bool gotRunParams = false;
   RunParameters runParams;
-  auto f = [&](int& loopFailMode) {
-    (void)loopFailMode;
+  auto f = [&](int& /*loopFailMode*/) {
     try {
       gotRunParams = false;
       json run = parseJson(get("/api/runs/current_for_client/"));
@@ -842,11 +826,10 @@ void Connection::parseTask(
     }
     SearchParams baseParams = Setup::loadSingleParams(taskCfg,Setup::SETUP_FOR_DISTRIBUTED);
     PlaySettings playSettings;
-    const bool isDistributed = true;
     if(task.isRatingGame)
       playSettings = PlaySettings::loadForGatekeeper(taskCfg);
     else
-      playSettings = PlaySettings::loadForSelfplay(taskCfg, isDistributed);
+      playSettings = PlaySettings::loadForSelfplay(taskCfg, /*isDistributed=*/true);
     //Constructing a GameRunner reads the game-level settings, such as komi, board sizes, and rules. Task configs
     //have no position files, so it has nothing to log.
     Logger silentLogger(nullptr, false, false);
@@ -894,8 +877,7 @@ bool Connection::getNextTask(
   //Set when the server has no task we can accept right now. Then we return without a task instead of retrying here,
   //so that the caller can release its lock, clean up finished rating games, and recompute allowRatingTask.
   bool noAcceptableTask = false;
-  auto f = [&](int& loopFailMode) {
-    (void)loopFailMode;
+  auto f = [&](int& /*loopFailMode*/) {
     httplib::MultipartFormDataItems items = {
       { "git_revision", gitRevisionWithBackendForServer, "", "" },
       { "client_instance_id", clientInstanceId, "", "" },
@@ -966,8 +948,7 @@ void Client::ModelInfo::failIfSha256Mismatch(const string& modelPath) const {
   char hashResultBuf[65];
   SHA2::get256((const uint8_t*)contents.data(), contents.size(), hashResultBuf);
   string hashResult(hashResultBuf);
-  bool matching = Global::toLower(this->sha256) == Global::toLower(hashResult);
-  if(!matching)
+  if(!(Global::toLower(this->sha256) == Global::toLower(hashResult)))
     throw StringError("Downloaded " + string(modelPath) + " sha256 was " + hashResult + " which does not match the expected sha256 " + this->sha256);
 }
 
@@ -1000,9 +981,7 @@ bool Connection::isModelPresent(
 
   const string path = getModelPath(modelInfo,modelDir);
   //Model already exists
-  if(FileUtils::exists(path))
-    return true;
-  return false;
+  return FileUtils::exists(path);
 }
 
 bool Connection::downloadModelIfNotPresent(
@@ -1026,8 +1005,7 @@ bool Connection::downloadModelIfNotPresent(
 
     //Check if some other thread is downloading it
     {
-      auto iter = downloadStateByUrl.find(modelInfo.downloadUrl);
-      if(iter != downloadStateByUrl.end()) {
+      if(auto iter = downloadStateByUrl.find(modelInfo.downloadUrl); iter != downloadStateByUrl.end()) {
         logger->write("Other thread is downloading model already, sleeping");
         std::shared_ptr<DownloadState> downloadState = iter->second;
         //Wait until that thread is done
@@ -1090,8 +1068,7 @@ bool Connection::actuallyDownloadModel(
     throw StringError(string("Could not parse URL to download model: ") + e.what());
   }
 
-  auto fOuter = [&](int& outerLoopFailMode) {
-    (void)outerLoopFailMode;
+  auto fOuter = [&](int& /*outerLoopFailMode*/) {
 
     const string tmpPath = getTmpModelPath(modelInfo,modelDir);
     ofstream out;
@@ -1206,8 +1183,7 @@ bool Connection::actuallyDownloadModel(
         [&out,&totalDataSize,&shouldStop,this,&timer,&lastTime,&urlToActuallyUse,&modelInfo](const char* data, size_t data_length) {
           out.write(data, data_length);
           totalDataSize += data_length;
-          double nowTime = timer.getSeconds();
-          if(nowTime > lastTime + 1.0) {
+          if(double nowTime = timer.getSeconds(); nowTime > lastTime + 1.0) {
             lastTime = nowTime;
             logger->write(
               string("Downloaded ") +
@@ -1256,8 +1232,7 @@ bool Connection::actuallyDownloadModel(
         innerLoopFailMode = serverIgnoresRange ? LOOP_RETRYABLE_FAIL : LOOP_PARTIAL_SUCCESS;
       }
 
-      if(response == nullptr)
-        throw StringError("No response from server");
+      StringError::raiseIf(response == nullptr, "No response from server");
       if(response->status != 200 && response->status != 206) {
         ostringstream outs;
         debugPrintResponse(outs,response);
@@ -1340,8 +1315,7 @@ bool Connection::uploadTrainingGameAndData(
   string npzContents((istreambuf_iterator<char>(npzIn)), istreambuf_iterator<char>());
   npzIn.close();
 
-  auto f = [&](int& loopFailMode) {
-    (void)loopFailMode;
+  auto f = [&](int& /*loopFailMode*/) {
 
     int boardSizeX = gameData->startBoard.x_size;
     int boardSizeY = gameData->startBoard.y_size;
@@ -1392,8 +1366,7 @@ bool Connection::uploadTrainingGameAndData(
 
     httplib::Result response = postMulti("/api/games/training/",items);
 
-    if(response == nullptr)
-      throw StringError("No response from server");
+    StringError::raiseIf(response == nullptr, "No response from server");
 
     if(response->status == 400 && response->body.find("already exist") != string::npos) {
       logger->write("Server returned 400 with 'already exist', data is probably uploaded already or has a key conflict, so skipping, response was: " + response->body);
@@ -1423,8 +1396,7 @@ bool Connection::uploadRatingGame(
   string sgfContents((istreambuf_iterator<char>(sgfIn)), istreambuf_iterator<char>());
   sgfIn.close();
 
-  auto f = [&](int& loopFailMode) {
-    (void)loopFailMode;
+  auto f = [&](int& /*loopFailMode*/) {
 
     int boardSizeX = gameData->startBoard.x_size;
     int boardSizeY = gameData->startBoard.y_size;
@@ -1468,8 +1440,7 @@ bool Connection::uploadRatingGame(
 
     httplib::Result response = postMulti("/api/games/rating/",items);
 
-    if(response == nullptr)
-      throw StringError("No response from server");
+    StringError::raiseIf(response == nullptr, "No response from server");
 
     if(response->status == 400 && response->body.find("already exist") != string::npos) {
       logger->write("Server returned 400 with 'already exist', data is uploaded already or has a key conflict, so skipping, response was: " + response->body);

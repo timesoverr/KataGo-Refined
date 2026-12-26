@@ -134,8 +134,7 @@ double Search::getExploreSelectionValueOfChild(
     childUtility = utilityAvg;
 
     //Tiny adjustment for passing
-    double endingScoreBonus = getEndingWhiteScoreBonus(parent,moveLoc);
-    if(endingScoreBonus != 0)
+    if(double endingScoreBonus = getEndingWhiteScoreBonus(parent,moveLoc); endingScoreBonus != 0)
       childUtility += getScoreUtilityDiff(scoreMeanAvg, scoreMeanSqAvg, endingScoreBonus);
   }
 
@@ -179,8 +178,7 @@ double Search::getExploreSelectionValueOfChild(
         if(c == NULL)
           break;
         int64_t cEdgeVisits = childPointer.getEdgeVisits();
-        double cWeight = c->stats.getChildWeight(cEdgeVisits);
-        if(childWeight + averageWeightPerVisit < cWeight * 0.8)
+        if(double cWeight = c->stats.getChildWeight(cEdgeVisits); childWeight + averageWeightPerVisit < cWeight * 0.8)
           return 1e20;
       }
     }
@@ -257,9 +255,7 @@ double Search::getReducedPlaySelectionWeight(
   double childWeightWeRetrospectivelyWanted = getExploreSelectionValueInverse(
     bestChildExploreSelectionValue, exploreScaling, nnPolicyProb, childUtility, parent.nextPla
   );
-  if(childWeight > childWeightWeRetrospectivelyWanted)
-    return childWeightWeRetrospectivelyWanted;
-  return childWeight;
+  return childWeight > childWeightWeRetrospectivelyWanted ? childWeightWeRetrospectivelyWanted : childWeight;
 }
 
 double Search::getFpuValueForChildrenAssumeVisited(
@@ -394,8 +390,7 @@ void Search::selectChildToMatchVisitCapSnapshot(
   for(int i = 0; i<numChildrenFound; i++) {
     if(childFracBuf[i] <= 0.0)
       continue;
-    double deficit = childFracBuf[i] / totalFrac * newTotalWeight - childWeightBuf[i];
-    if(deficit > maxDeficit) {
+    if(double deficit = childFracBuf[i] / totalFrac * newTotalWeight - childWeightBuf[i]; deficit > maxDeficit) {
       maxDeficit = deficit;
       bestChildIdx = i;
       bestChildMoveLoc = children[i].getMoveLocRelaxed();
@@ -526,8 +521,7 @@ void Search::selectBestChildToDescend(
         weightfulProb = searchParams.humanSLOppExploreProbWeightful;
       }
 
-      double totalHumanProb = weightlessProb + weightfulProb;
-      if(totalHumanProb > 0.0) {
+      if(double totalHumanProb = weightlessProb + weightfulProb; totalHumanProb > 0.0) {
         double r = thread.rand.nextDouble();
         if(r < weightlessProb) {
           useHumanSL = true;
@@ -547,8 +541,7 @@ void Search::selectBestChildToDescend(
       policyProbs = nnOutput->getPolicyProbsMaybeNoised();
       for(int i = 0; i<childrenCapacity; i++) {
         const SearchChildPointer& childPointer = children[i];
-        const SearchNode* child = childPointer.getIfAllocated();
-        if(child == NULL)
+        if(const SearchNode* child = childPointer.getIfAllocated(); child == NULL)
           break;
         Loc moveLoc = childPointer.getMoveLocRelaxed();
         int movePos = getPos(moveLoc);
@@ -575,8 +568,7 @@ void Search::selectBestChildToDescend(
         break;
       Loc moveLoc = childPointer.getMoveLocRelaxed();
       int movePos = getPos(moveLoc);
-      float nnPolicyProb = policyProbs[movePos];
-      if(nnPolicyProb < 0)
+      if(float nnPolicyProb = policyProbs[movePos]; nnPolicyProb < 0)
         continue;
       double childWeight = child->stats.weightSum.load(std::memory_order_acquire);
       totalChildWeight += childWeight;
@@ -615,14 +607,13 @@ void Search::selectBestChildToDescend(
     int64_t childEdgeVisits = childPointer.getEdgeVisits();
 
     Loc moveLoc = childPointer.getMoveLocRelaxed();
-    bool isDuringSearch = true;
     double selectionValue = getExploreSelectionValueOfChild(
       node,policyProbs,child,
       moveLoc,
       exploreScaling,
       totalChildWeight,childEdgeVisits,fpuValue,
       parentUtility,parentWeightPerVisit,
-      isDuringSearch,antiMirror,maxChildWeight,
+      /*isDuringSearch=*/true,antiMirror,maxChildWeight,
       countEdgeVisit,
       &thread
     );
@@ -652,8 +643,7 @@ void Search::selectBestChildToDescend(
     for(const auto& pair: node.evalCacheEntry->firstExploreEvals) {
       Loc moveLoc = pair.first;
       int movePos = getPos(moveLoc);
-      bool alreadyTried = posesWithChildBuf[movePos];
-      if(alreadyTried)
+      if(posesWithChildBuf[movePos])
         continue;
 
       //Quit immediately for illegal moves
@@ -702,8 +692,7 @@ void Search::selectBestChildToDescend(
   float bestNewNNPolicyProb = -1.0f;
   bool focusTargetIsNewMove = false;
   for(int movePos = 0; movePos<policySize; movePos++) {
-    bool alreadyTried = posesWithChildBuf[movePos];
-    if(alreadyTried)
+    if(posesWithChildBuf[movePos])
       continue;
 
     //Quit immediately for illegal moves
@@ -774,8 +763,7 @@ void Search::selectBestChildToDescend(
     bool hasNonPassMove = false;
     for(int i = 0; i<childrenCapacity; i++) {
       const SearchChildPointer& childPointer = children[i];
-      const SearchNode* child = childPointer.getIfAllocated();
-      if(child == NULL)
+      if(const SearchNode* child = childPointer.getIfAllocated(); child == NULL)
         break;
       Loc moveLoc = childPointer.getMoveLocRelaxed();
       if(moveLoc == Board::PASS_LOC)

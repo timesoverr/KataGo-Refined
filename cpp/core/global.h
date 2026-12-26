@@ -149,6 +149,12 @@ namespace Global
 }
 
 struct StringError : public std::exception {
+  // Literal diagnostics do not allocate a string on the successful path.
+  static void raiseIf(bool invalid, const char* message) {
+    if(invalid)
+      throw StringError(message);
+  }
+
   std::string message;
   StringError(const char* m)
     :exception(),message(m)
@@ -246,9 +252,7 @@ template<typename A, typename B>
 B map_get_defaulting(const std::map<A,B>& m, const A& key, const B& def)
 {
   typename std::map<A,B>::const_iterator it = m.find(key);
-  if(it == m.end())
-    return def;
-  return it->second;
+  return it == m.end() ? def : it->second;
 }
 
 using unique_ptr_void = std::unique_ptr<void, void(*)(const void*)>;

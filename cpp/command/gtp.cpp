@@ -14,142 +14,51 @@
 #include "../program/playutils.h"
 #include "../program/play.h"
 #include "../tests/tests.h"
+#include "../command/analysishelpers.h"
 #include "../command/commandline.h"
 #include "../main.h"
 
+#include <tuple>
+#include <utility>
+
 using namespace std;
 
-static const vector<string> knownCommands = {
-  //Basic GTP commands
-  "protocol_version",
-  "name",
-  "version",
-  "known_command",
-  "list_commands",
-  "quit",
+// Public order matters for list_commands. Searches and moves can reuse
+// a bot restarted for the other player, and pure queries never inspect
+// its board. All other commands first synchronize the bot with the record.
+struct GTPCommands {
+  vector<string> names;
+  std::set<string> withoutReplay{"analyze","genmove_analyze"}; // Accepted but not advertised.
 
-  //GTP extension - specify "boardsize X:Y" or "boardsize X Y" for non-square sizes
-  //rectangular_boardsize is an alias for boardsize, intended to make it more evident that we have such support
-  "boardsize",
-  "rectangular_boardsize",
-
-  "clear_board",
-  "set_position",
-  "komi",
-  //GTP extension - get KataGo's current komi setting
-  "get_komi",
-  "play",
-  "undo",
-
-  //GTP extension - specify rules
-  "kata-get-rules",
-  "kata-set-rule",
-  "kata-set-rules",
-
-  //Get or change a few limited params dynamically
-  "kata-get-models",
-  "kata-get-param",
-  "kata-get-params",
-  "kata-set-param",
-  "kata-set-params",
-  "kata-list-params",
-  "kgs-rules",
-
-  "genmove",
-  "kata-search", //Doesn't actually make the move
-  "kata-search_cancellable", //Doesn't actually make the move, also any command or newline cancels the search.
-
-  "genmove_debug", //Prints additional info to stderr
-  "kata-search_debug", //Prints additional info to stderr, doesn't actually make the move
-
-  //Clears neural net cached evaluations and bot search tree, allows fresh randomization
-  "clear_cache",
-
-  "showboard",
-  "fixed_handicap",
-  "place_free_handicap",
-  "set_free_handicap",
-
-  "time_settings",
-  "kgs-time_settings",
-  "time_left",
-  //KataGo extensions for time settings
-  "kata-list_time_settings",
-  "kata-time_settings",
-
-  "final_score",
-  "final_status_list",
-
-  "loadsgf",
-  "printsgf",
-
-  //GTP extensions for board analysis
-  // "genmove_analyze",
-  "lz-genmove_analyze",
-  "kata-genmove_analyze",
-  "kata-search_analyze",  //Doesn't actually make the move
-  "kata-search_analyze_cancellable",  //Doesn't actually make the move, also any command or newline cancels the search.
-  // "analyze",
-  "lz-analyze",
-  "kata-analyze",
-
-  //Display raw neural net evaluations
-  "kata-raw-nn",
-  "kata-raw-human-nn",
-
-  //Misc other stuff
-  "cputime",
-  "gomill-cpu_time",
-  "kata-benchmark",
-
-  //Some debug commands
-  "kata-debug-print-tc",
-  "debug_moves",
-
-  //Stop any ongoing ponder or analyze
-  "stop",
+  GTPCommands() {
+    auto add = [&](bool replay, std::initializer_list<const char*> keys) {
+      for(const char* key: keys) {
+        names.emplace_back(key);
+        if(!replay)
+          withoutReplay.emplace(key);
+      }
+    };
+    add(false,{"protocol_version","name","version","known_command","list_commands","quit"});
+    add(true,{"boardsize","rectangular_boardsize","clear_board","set_position","komi","get_komi"});
+    add(false,{"play"});
+    add(true,{"undo","kata-get-rules","kata-set-rule","kata-set-rules"});
+    add(false,{"kata-get-models","kata-get-param","kata-get-params"});
+    add(true,{"kata-set-param","kata-set-params"});
+    add(false,{"kata-list-params"});
+    add(true,{"kgs-rules"});
+    add(false,{"genmove","kata-search","kata-search_cancellable","genmove_debug","kata-search_debug"});
+    add(true,{"clear_cache","showboard","fixed_handicap","place_free_handicap","set_free_handicap"});
+    add(false,{"time_settings","kgs-time_settings","time_left","kata-list_time_settings","kata-time_settings"});
+    add(true,{"final_score","final_status_list","loadsgf","printsgf"});
+    add(false,{"lz-genmove_analyze","kata-genmove_analyze","kata-search_analyze",
+      "kata-search_analyze_cancellable","lz-analyze","kata-analyze"});
+    add(true,{"kata-raw-nn","kata-raw-human-nn"});
+    add(false,{"cputime","gomill-cpu_time"});
+    add(true,{"kata-benchmark"});
+    add(false,{"kata-debug-print-tc","debug_moves","stop"});
+  }
 };
-
-//Commands that do not need the bot to match a replay of the game record when a search for the player not to move has
-//restarted its history (see GTPEngine::botRestartedForPla). Searches and moves handle that state themselves, so that a
-//repeated search for the same player can reuse its tree. The rest never read the game. Every other command starts by
-//rebuilding the bot from the record if it was restarted this way.
-static const vector<string> commandsNotNeedingBotSync = {
-  "genmove",
-  "genmove_debug",
-  "kata-search",
-  "kata-search_cancellable",
-  "kata-search_debug",
-  "genmove_analyze",
-  "lz-genmove_analyze",
-  "kata-genmove_analyze",
-  "kata-search_analyze",
-  "kata-search_analyze_cancellable",
-  "analyze",
-  "lz-analyze",
-  "kata-analyze",
-  "play",
-  "debug_moves",
-  "protocol_version",
-  "name",
-  "version",
-  "known_command",
-  "list_commands",
-  "quit",
-  "kata-list-params",
-  "kata-get-param",
-  "kata-get-params",
-  "kata-get-models",
-  "time_settings",
-  "kata-list_time_settings",
-  "kgs-time_settings",
-  "kata-time_settings",
-  "time_left",
-  "kata-debug-print-tc",
-  "cputime",
-  "gomill-cpu_time",
-  "stop",
-};
+static const GTPCommands gtpCommands;
 
 static bool tryParseLoc(const string& s, const Board& b, Loc& loc) {
   return Location::tryOfString(s,b,loc);
@@ -166,48 +75,70 @@ static string filterDoubleNewlines(const string& s) {
   return filtered;
 }
 
-static bool timeIsValid(const double& time) {
-  if(isnan(time) || time < 0.0 || time > TimeControls::MAX_USER_INPUT_TIME)
-    return false;
-  return true;
-}
-static bool timeIsValidAllowNegative(const double& time) {
-  if(isnan(time) || time < -TimeControls::MAX_USER_INPUT_TIME || time > TimeControls::MAX_USER_INPUT_TIME)
-    return false;
-  return true;
+static double parseTime(const vector<string>& args, int index, const string& name, bool allowNegative = false) {
+  double value;
+  if(args.size() <= (size_t)index || !Global::tryStringToDouble(args[index],value))
+    throw StringError("Expected float for " + name + " as argument " + Global::intToString(index));
+  const double limit = TimeControls::MAX_USER_INPUT_TIME;
+  if(!isfinite(value) || value < (allowNegative ? -limit : 0.0) || value > limit)
+    throw StringError(name + " is an invalid value: " + args[index]);
+  return value;
 }
 
-static double parseTime(const vector<string>& args, int argIdx, const string& description) {
-  double time = 0.0;
-  if(args.size() <= argIdx || !Global::tryStringToDouble(args[argIdx],time))
-    throw StringError("Expected float for " + description + " as argument " + Global::intToString(argIdx));
-  if(!timeIsValid(time))
-    throw StringError(description + " is an invalid value: " + args[argIdx]);
-  return time;
+static int parseByoYomiCount(const vector<string>& args, int index, const string& unit) {
+  int value;
+  if(args.size() <= (size_t)index || !Global::tryStringToInt(args[index],value))
+    throw StringError("Expected int for byo-yomi overtime " + unit + " as argument " + Global::intToString(index));
+  if(value < 0 || value > 1000000)
+    throw StringError("byo-yomi overtime " + unit + " is an invalid value: " + args[index]);
+  return value;
 }
-static double parseTimeAllowNegative(const vector<string>& args, int argIdx, const string& description) {
-  double time = 0.0;
-  if(args.size() <= argIdx || !Global::tryStringToDouble(args[argIdx],time))
-    throw StringError("Expected float for " + description + " as argument " + Global::intToString(argIdx));
-  if(!timeIsValidAllowNegative(time))
-    throw StringError(description + " is an invalid value: " + args[argIdx]);
-  return time;
-}
-static int parseByoYomiStones(const vector<string>& args, int argIdx) {
-  int byoYomiStones = 0;
-  if(args.size() <= argIdx || !Global::tryStringToInt(args[argIdx],byoYomiStones))
-    throw StringError("Expected int for byo-yomi overtime stones as argument " + Global::intToString(argIdx));
-  if(byoYomiStones < 0 || byoYomiStones > 1000000)
-    throw StringError("byo-yomi overtime stones is an invalid value: " + args[argIdx]);
-  return byoYomiStones;
-}
-static int parseByoYomiPeriods(const vector<string>& args, int argIdx) {
-  int byoYomiPeriods = 0;
-  if(args.size() <= argIdx || !Global::tryStringToInt(args[argIdx],byoYomiPeriods))
-    throw StringError("Expected int for byo-yomi overtime periods as argument " + Global::intToString(argIdx));
-  if(byoYomiPeriods < 0 || byoYomiPeriods > 1000000)
-    throw StringError("byo-yomi overtime periods is an invalid value: " + args[argIdx]);
-  return byoYomiPeriods;
+
+// GTP omits the mode name; KGS and KataGo supply it before the main time.
+// Finish validation before changing either player's clock.
+static bool parseTimeSettings(const string& command, const vector<string>& args, TimeControls& tc) {
+  const bool standard = command == "time_settings";
+  if(!standard && args.empty())
+    return false;
+  const string mode = standard ? "canadian" : Global::toLower(Global::trim(args[0]));
+  if(mode == "none") {
+    tc = TimeControls();
+    return true;
+  }
+  const bool fischer = command == "kata-time_settings" && (mode == "fischer" || mode == "fischer-capped");
+  if(mode != "absolute" && mode != "canadian" && mode != "byoyomi" && !fischer)
+    return false;
+
+  const int start = standard ? 0 : 1;
+  const double mainTime = parseTime(args,start,"main time");
+  if(mode == "absolute")
+    tc = TimeControls::absoluteTime(mainTime);
+  else if(fischer) {
+    const double increment = parseTime(args,2,"increment time");
+    if(mode == "fischer")
+      tc = TimeControls::fischerTime(mainTime,increment);
+    else {
+      auto cap = [&](int index, const char* label) {
+        const double value = parseTime(args,index,label,true);
+        return value < 0 ? TimeControls::MAX_USER_INPUT_TIME : value;
+      };
+      const double mainLimit = cap(3,"main time limit");
+      const double moveLimit = cap(4,"max time per move");
+      tc = TimeControls::fischerCappedTime(mainTime,increment,mainLimit,moveLimit);
+    }
+  }
+  else {
+    const bool canadian = mode == "canadian";
+    const double period = parseTime(args,start+1,
+      canadian && !standard ? "byo-yomi period time" : "byo-yomi per-period time");
+    const int count = parseByoYomiCount(args,start+2,canadian ? "stones" : "periods");
+    // Positive overtime with zero stones means unlimited time in standard GTP.
+    if(count == 0)
+      tc = canadian && period > 0.0 ? TimeControls() : TimeControls::absoluteTime(mainTime);
+    else
+      tc = TimeControls::canadianOrByoYomiTime(mainTime,period,canadian ? 1 : count,canadian ? count : 1);
+  }
+  return true;
 }
 
 //Assumes that stones are worth 15 points area and 14 points territory, and that 7 komi is fair.
@@ -236,8 +167,7 @@ static double getPointsThresholdForHandicapGame(double boardSizeScaling) {
 static bool noWhiteStonesOnBoard(const Board& board) {
   for(int y = 0; y < board.y_size; y++) {
     for(int x = 0; x < board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      if(board.colors[loc] == P_WHITE)
+      if(Loc loc = Location::getLoc(x,y,board.x_size); board.colors[loc] == P_WHITE)
         return false;
     }
   }
@@ -404,10 +334,10 @@ struct GTPEngine {
   //Stores the params we want to be using during genmoves or analysis
   SearchParams genmoveParams;
   SearchParams analysisParams;
-  bool isGenmoveParams;
+  bool isGenmoveParams = true;
 
-  TimeControls bTimeControls;
-  TimeControls wTimeControls;
+  TimeControls bTimeControls{};
+  TimeControls wTimeControls{};
 
   //This move history doesn't get cleared upon consecutive moves by the same side, and is used
   //for undo, whereas the one in search does.
@@ -418,7 +348,7 @@ struct GTPEngine {
   //independent of the current rules and of preventEncore, so that rule changes can be undone exactly. The phase the
   //game actually starts in is given by startingEncorePhase().
   int recordedInitialEncorePhase;
-  vector<Move> moveHistory;
+  vector<Move> moveHistory{};
   //Parallel to moveHistory. For a move made as a pass for ko, moveHistory holds a pass and this holds the location
   //of the pass for ko. Board::NULL_LOC for every other move. Replays make such a move as a pass for ko whenever it is
   //one in the replayed position, and as an ordinary pass otherwise, for example under area scoring. So rule changes
@@ -429,7 +359,7 @@ struct GTPEngine {
   //recapture blocks and consecutive passes, may differ from a replay of the record. This is the player the bot was
   //restarted for, or C_EMPTY if the bot matches a replay of the record. While set, the bot is exactly a replay of the
   //record followed by that restart, since only a rebuild from the record or a recorded move changes it afterwards.
-  Player botRestartedForPla;
+  Player botRestartedForPla = C_EMPTY;
 
   //Results of genmove-style searches, part of the game record. Entry t is for the position after the first t moves.
   //Only searches for the side to move in the record are kept, and searching a position again replaces its entry.
@@ -450,14 +380,14 @@ struct GTPEngine {
 
   Player perspective;
 
-  Rand gtpRand;
+  Rand gtpRand{};
 
-  ClockTimer genmoveTimer;
-  double genmoveTimeSum;
-  std::atomic<int> genmoveExpectedId;
+  ClockTimer genmoveTimer{};
+  double genmoveTimeSum = 0.0;
+  std::atomic<int> genmoveExpectedId{0};
 
   //Positions during this game when genmove was called
-  std::vector<Sgf::PositionSample> genmoveSamples;
+  std::vector<Sgf::PositionSample> genmoveSamples{};
 
   GTPEngine(
     const string& modelFile, const string& hModelFile,
@@ -486,26 +416,16 @@ struct GTPEngine {
      currentRules(initialRules),
      genmoveParams(initialGenmoveParams),
      analysisParams(initialAnalysisParams),
-     isGenmoveParams(true),
-     bTimeControls(),
-     wTimeControls(),
      initialBoard(),
      initialPla(P_BLACK),
      initialTurnNumber(0),
      recordedInitialEncorePhase(0),
-     moveHistory(),
      passForKoLocs(),
-     botRestartedForPla(C_EMPTY),
      searchResultByTurn(),
      patternBonusTable(std::move(pbTable)),
      delayMoveScale(delayScale),
      delayMoveMax(delayMax),
-     perspective(persp),
-     gtpRand(),
-     genmoveTimer(),
-     genmoveTimeSum(0.0),
-     genmoveExpectedId(0),
-     genmoveSamples()
+     perspective(persp)
   {
   }
 
@@ -564,21 +484,13 @@ struct GTPEngine {
         logger.write("Cleaned up old neural net and bot");
       }
 
-      const int expectedConcurrentEvals = std::max(genmoveParams.numThreads, analysisParams.numThreads);
-      const bool disableFP16 = false;
-      const string expectedSha256 = "";
-      nnEval = Setup::initializeNNEvaluator(
-        nnModelFile,nnModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-        nnXLen,nnYLen,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_GTP
-      );
+      const Setup::LocalModelSetup models{
+        cfg,logger,seedRand,std::max(genmoveParams.numThreads, analysisParams.numThreads),Setup::SETUP_FOR_GTP,nnXLen,nnYLen,defaultRequireExactNNLen
+      };
+      nnEval = models.load(nnModelFile);
       logger.write("Loaded neural net with nnXLen " + Global::intToString(nnEval->getNNXLen()) + " nnYLen " + Global::intToString(nnEval->getNNYLen()));
       if(humanModelFile != "") {
-        humanEval = Setup::initializeNNEvaluator(
-          humanModelFile,humanModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-          nnXLen,nnYLen,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-          Setup::SETUP_FOR_GTP
-        );
+        humanEval = models.load(humanModelFile);
         logger.write("Loaded human SL net with nnXLen " + Global::intToString(humanEval->getNNXLen()) + " nnYLen " + Global::intToString(humanEval->getNNYLen()));
         if(!humanEval->requiresSGFMetadata()) {
           string warning;
@@ -646,9 +558,7 @@ struct GTPEngine {
   //Returns the phase that a game whose record starts in recordedPhase starts in under the given rules.
   //Cleanup phases exist only under territory scoring, and are never entered if preventEncore is set.
   int startingEncorePhase(const Rules& rules, int recordedPhase) const {
-    if(preventEncore || rules.scoringRule != Rules::SCORING_TERRITORY)
-      return 0;
-    return recordedPhase;
+    return (preventEncore || rules.scoringRule != Rules::SCORING_TERRITORY) ? 0 : recordedPhase;
   }
   int startingEncorePhase(const Rules& rules) const {
     return startingEncorePhase(rules,recordedInitialEncorePhase);
@@ -675,7 +585,7 @@ struct GTPEngine {
     searchResultByTurn.clear();
   }
 
-  //Call at the start of each command not in commandsNotNeedingBotSync, after stopping any search, so that commands
+  //Call at the start of each command not in gtpCommands.withoutReplay, after stopping any search, so that commands
   //that read the bot's board and history, such as showboard, printsgf and final_score, see the actual game rather
   //than the history restart from a search for the player not to move.
   void syncBotWithRecord() {
@@ -751,10 +661,9 @@ struct GTPEngine {
     //it was recorded. Replaying the sgf treats it as an ordinary pass again.
     const bool writePassesForKo = !preventEncore && currentRules.scoringRule == Rules::SCORING_TERRITORY;
     const vector<Loc> passForKoLocsToWrite = writePassesForKo ? passForKoLocs : vector<Loc>(moveHistory.size(),Board::NULL_LOC);
-    const bool tryNicerRulesString = true;
     WriteSgf::writeSgfForMoves(
       out,"","",bot->getRootHist(),initialBoard,initialPla,startingEncorePhase(currentRules),
-      moveHistory,passForKoLocsToWrite,tryNicerRulesString,overrideFinishedWhiteScore
+      moveHistory,passForKoLocsToWrite,/*tryNicerRulesString=*/true,overrideFinishedWhiteScore
     );
   }
 
@@ -855,8 +764,7 @@ struct GTPEngine {
     int newXSize = bot->getRootBoard().x_size;
     int newYSize = bot->getRootBoard().y_size;
     Board board(newXSize,newYSize);
-    bool suc = board.setStonesFailIfNoLibs(initialStones);
-    if(!suc)
+    if(!board.setStonesFailIfNoLibs(initialStones))
       return false;
 
     //Sanity check
@@ -884,8 +792,7 @@ struct GTPEngine {
 
   bool play(Loc loc, Player pla) {
     testAssert(bot->getRootHist().rules == currentRules);
-    const bool allowNewPassForKo = true;
-    return makeMoveAndRecord(loc,pla,Board::NULL_LOC,allowNewPassForKo,nullptr);
+    return makeMoveAndRecord(loc,pla,Board::NULL_LOC,/*allowNewPassForKo=*/true,nullptr);
   }
 
   bool undo() {
@@ -1025,8 +932,11 @@ struct GTPEngine {
     //These should already be sorted so that 0-visit moves only appear at the end.
     int keptMoves = 0;
     for(int i = 0; i<buf.size(); i++) {
-      if(buf[i].childVisits > 0 || keptMoves < args.minMoves)
-        buf[keptMoves++] = buf[i];
+      if(buf[i].childVisits > 0 || keptMoves < args.minMoves) {
+        if(keptMoves != i)
+          buf[keptMoves] = std::move(buf[i]);
+        keptMoves++;
+      }
     }
     buf.resize(keptMoves);
   }
@@ -1039,8 +949,7 @@ struct GTPEngine {
       //asynchronously and called after we return
       callback = [args,pla,this](const Search* search) {
         vector<AnalysisData> buf;
-        bool duplicateForSymmetries = true;
-        search->getAnalysisData(buf,args.minMoves,false,analysisPVLen,duplicateForSymmetries);
+        search->getAnalysisData(buf,args.minMoves,false,analysisPVLen,/*duplicateForSymmetries=*/true);
         filterZeroVisitMoves(args,buf);
         if(buf.size() > args.maxMoves)
           buf.resize(args.maxMoves);
@@ -1065,25 +974,10 @@ struct GTPEngine {
           cout << " prior " << round(data.policyPrior * 10000.0);
           cout << " lcb " << round(lcb * 10000.0);
           cout << " order " << data.order;
-          cout << " pv ";
-          if(preventEncore && data.pvContainsPass())
-            data.writePVUpToPhaseEnd(cout,board,search->getRootHist(),search->getRootPla());
-          else
-            data.writePV(cout,board);
-          if(args.showPVVisits) {
-            cout << " pvVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVVisitsUpToPhaseEnd(cout,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVVisits(cout);
-          }
-          if(args.showPVEdgeVisits) {
-            cout << " pvEdgeVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVEdgeVisitsUpToPhaseEnd(cout,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVEdgeVisits(cout);
-          }
+          data.writeGTPPV(
+            cout,board,search->getRootHist(),search->getRootPla(),
+            preventEncore,args.showPVVisits,args.showPVEdgeVisits
+          );
         }
         cout << endl;
       };
@@ -1092,11 +986,9 @@ struct GTPEngine {
     else {
       callback = [args,pla,this](const Search* search) {
         vector<AnalysisData> buf;
-        bool duplicateForSymmetries = true;
-        search->getAnalysisData(buf,args.minMoves,false,analysisPVLen,duplicateForSymmetries);
+        search->getAnalysisData(buf,args.minMoves,false,analysisPVLen,/*duplicateForSymmetries=*/true);
         ReportedSearchValues rootVals;
-        bool suc = search->getPrunedRootValues(rootVals);
-        if(!suc)
+        if(!search->getPrunedRootValues(rootVals))
           return;
         filterZeroVisitMoves(args,buf);
         //Wait until the root has some moves before reporting. This must be checked before truncating to
@@ -1109,10 +1001,7 @@ struct GTPEngine {
 
         vector<double> ownership, ownershipStdev;
         if(args.showOwnershipStdev) {
-          tuple<vector<double>,vector<double>> ownershipAverageAndStdev;
-          ownershipAverageAndStdev = search->getAverageAndStandardDeviationTreeOwnership();
-          ownership = std::get<0>(ownershipAverageAndStdev);
-          ownershipStdev = std::get<1>(ownershipAverageAndStdev);
+          std::tie(ownership,ownershipStdev) = search->getAverageAndStandardDeviationTreeOwnership();
         }
         else if(args.showOwnership) {
           ownership = search->getAverageTreeOwnership();
@@ -1167,32 +1056,13 @@ struct GTPEngine {
           if(data.isSymmetryOf != Board::NULL_LOC)
             out << " isSymmetryOf " << Location::toString(data.isSymmetryOf,board);
           out << " order " << data.order;
-          out << " pv ";
-          if(preventEncore && data.pvContainsPass())
-            data.writePVUpToPhaseEnd(out,board,search->getRootHist(),search->getRootPla());
-          else
-            data.writePV(out,board);
-          if(args.showPVVisits) {
-            out << " pvVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVVisitsUpToPhaseEnd(out,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVVisits(out);
-          }
-          if(args.showPVEdgeVisits) {
-            out << " pvEdgeVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVEdgeVisitsUpToPhaseEnd(out,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVEdgeVisits(out);
-          }
+          data.writeGTPPV(
+            out,board,search->getRootHist(),search->getRootPla(),
+            preventEncore,args.showPVVisits,args.showPVEdgeVisits
+          );
           vector<double> movesOwnership, movesOwnershipStdev;
           if(args.showMovesOwnershipStdev) {
-            tuple<vector<double>,vector<double>> movesOwnershipAverageAndStdev;
-            movesOwnershipAverageAndStdev = search->getAverageAndStandardDeviationTreeOwnership(perspective,data.node,data.symmetry);
-            movesOwnership = std::get<0>(movesOwnershipAverageAndStdev);
-            movesOwnershipStdev = std::get<1>(movesOwnershipAverageAndStdev);
-
+            std::tie(movesOwnership,movesOwnershipStdev) = search->getAverageAndStandardDeviationTreeOwnership(perspective,data.node,data.symmetry);
           }
           else if(args.showMovesOwnership) {
             movesOwnership = search->getAverageTreeOwnership(perspective,data.node,data.symmetry);
@@ -1244,8 +1114,7 @@ struct GTPEngine {
           out << " scoreSelfplay " << scoreMean;
           out << " weight " << rootVals.weight;
           if(rootNode != NULL) {
-            const NNOutput* nnOutput = rootNode->getNNOutput();
-            if(nnOutput != NULL) {
+            if(const NNOutput* nnOutput = rootNode->getNNOutput(); nnOutput != NULL) {
               out << " rawStWrError " << nnOutput->shorttermWinlossError;
               out << " rawStScoreError " << nnOutput->shorttermScoreError;
               out << " rawVarTimeLeft " << nnOutput->varTimeLeft;
@@ -1258,15 +1127,13 @@ struct GTPEngine {
             out << " ";
           out << "ownership";
           int nnXLen = search->nnXLen;
-          for(int y = 0; y<board.y_size; y++) {
-            for(int x = 0; x<board.x_size; x++) {
-              int pos = NNPos::xyToPos(x,y,nnXLen);
-              if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && pla == P_BLACK))
-                out << " " << -ownership[pos];
-              else
-                out << " " << ownership[pos];
-            }
-          }
+          Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc) {
+            int pos = NNPos::xyToPos(x,y,nnXLen);
+            if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && pla == P_BLACK))
+              out << " " << -ownership[pos];
+            else
+              out << " " << ownership[pos];
+          });
         }
 
         if(args.showOwnershipStdev) {
@@ -1274,12 +1141,10 @@ struct GTPEngine {
             out << " ";
           out << "ownershipStdev";
           int nnXLen = search->nnXLen;
-          for(int y = 0; y<board.y_size; y++) {
-            for(int x = 0; x<board.x_size; x++) {
-              int pos = NNPos::xyToPos(x,y,nnXLen);
-              out << " " << ownershipStdev[pos];
-            }
-          }
+          Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc) {
+            int pos = NNPos::xyToPos(x,y,nnXLen);
+            out << " " << ownershipStdev[pos];
+          });
         }
 
         //Nothing to report, e.g. maxmoves 0 with no root fields requested.
@@ -1302,9 +1167,7 @@ struct GTPEngine {
   ) {
     bool onMoveWasCalled = false;
     Loc genmoveMoveLoc = Board::NULL_LOC;
-    auto onMove = [&genmoveMoveLoc,&onMoveWasCalled](Loc moveLoc, int searchId, Search* search) noexcept {
-      (void)searchId;
-      (void)search;
+    auto onMove = [&genmoveMoveLoc,&onMoveWasCalled](Loc moveLoc, int /*searchId*/, Search* /*search*/) noexcept {
       onMoveWasCalled = true;
       genmoveMoveLoc = moveLoc;
     };
@@ -1317,9 +1180,7 @@ struct GTPEngine {
     handleGenMoveResult(pla,bot->getSearchStopAndWait(),logger,gargs,args,genmoveMoveLoc,response,responseIsError,moveLocToPlay);
     printGTPResponse(response,responseIsError);
     if(moveLocToPlay != Board::NULL_LOC && playChosenMove) {
-      const bool allowNewPassForKo = true;
-      bool suc = makeMoveAndRecord(moveLocToPlay,pla,Board::NULL_LOC,allowNewPassForKo,nullptr);
-      if(!suc) {
+      if(!makeMoveAndRecord(moveLocToPlay,pla,Board::NULL_LOC,/*allowNewPassForKo=*/true,nullptr)) {
         ostringstream sout;
         sout << "Engine chose move but makeMove failed" << "\n";
         sout << bot->getRootBoard() << "\n";
@@ -1348,10 +1209,7 @@ struct GTPEngine {
 
       // Search invalidated before completion
       if(searchId != genmoveExpectedId.load()) {
-        if(args.analyzing)
-          response = "play cancelled";
-        else
-          response = "cancelled";
+        response = args.analyzing ? "play cancelled" : "cancelled";
         printGTPResponse(response,responseIsError);
         return;
       }
@@ -1410,7 +1268,6 @@ struct GTPEngine {
     if(paramsToUse != bot->getParams())
       bot->setParams(paramsToUse);
 
-
     //Play faster when winning
     vector<double> winLossValues;
     vector<Player> winLossValuePlas;
@@ -1459,8 +1316,7 @@ struct GTPEngine {
 
     const Search* search = searchBot;
 
-    bool isLegal = search->isLegalStrict(moveLoc,pla);
-    if(moveLoc == Board::NULL_LOC || !isLegal) {
+    if(bool isLegal = search->isLegalStrict(moveLoc,pla); moveLoc == Board::NULL_LOC || !isLegal) {
       responseIsError = true;
       response = "genmove returned null location or illegal move";
       ostringstream sout;
@@ -1638,14 +1494,11 @@ struct GTPEngine {
     pla = P_WHITE;
 
     response = "";
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(board.colors[loc] != C_EMPTY) {
-          response += " " + Location::toString(loc,board);
-        }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+      if(board.colors[loc] != C_EMPTY) {
+        response += " " + Location::toString(loc,board);
       }
-    }
+    });
     response = Global::trim(response);
     (void)responseIsError;
 
@@ -1653,7 +1506,7 @@ struct GTPEngine {
     clearStatsForNewGame();
   }
 
-  void placeFreeHandicap(int n, string& response, bool& responseIsError, Rand& rand) {
+  void placeFreeHandicap(int n, string& response, bool& /*responseIsError*/, Rand& rand) {
     stopAndWait();
 
     //If asked to place more, we just go ahead and only place up to 30, or a quarter of the board
@@ -1679,16 +1532,12 @@ struct GTPEngine {
     pla = P_WHITE;
 
     response = "";
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(board.colors[loc] != C_EMPTY) {
-          response += " " + Location::toString(loc,board);
-        }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+      if(board.colors[loc] != C_EMPTY) {
+        response += " " + Location::toString(loc,board);
       }
-    }
+    });
     response = Global::trim(response);
-    (void)responseIsError;
 
     setPositionAndRules(pla,board,hist,0);
     clearStatsForNewGame();
@@ -1714,120 +1563,86 @@ struct GTPEngine {
     bot->analyzeAsync(pla, searchFactor, args.secondsPerReport, args.secondsPerReport, callback);
   }
 
-  void computeAnticipatedWinnerAndScore(Player& winner, double& finalWhiteMinusBlackScore) {
+  template<typename Evaluate>
+  void withScoringPosition(Evaluate evaluate) {
     stopAndWait();
 
     //No playoutDoublingAdvantage or visitCapContempt to avoid bias
     //Also never assume the game will end abruptly due to pass
-    {
-      SearchParams tmpParams = genmoveParams;
-      tmpParams.playoutDoublingAdvantage = 0.0;
-      tmpParams.visitCapContempt = 0;
-      tmpParams.conservativePass = true;
-      tmpParams.humanSLChosenMoveProp = 0.0;
-      tmpParams.humanSLRootExploreProbWeightful = 0.0;
-      tmpParams.humanSLRootExploreProbWeightless = 0.0;
-      tmpParams.humanSLPlaExploreProbWeightful = 0.0;
-      tmpParams.humanSLPlaExploreProbWeightless = 0.0;
-      tmpParams.humanSLOppExploreProbWeightful = 0.0;
-      tmpParams.humanSLOppExploreProbWeightless = 0.0;
-      tmpParams.antiMirror = false;
-      tmpParams.avoidRepeatedPatternUtility = 0;
-      bot->setParams(tmpParams);
-    }
+    SearchParams tmpParams = genmoveParams;
+    tmpParams.playoutDoublingAdvantage = 0.0;
+    tmpParams.visitCapContempt = 0;
+    tmpParams.conservativePass = true;
+    tmpParams.humanSLChosenMoveProp = 0.0;
+    tmpParams.humanSLRootExploreProbWeightful = 0.0;
+    tmpParams.humanSLRootExploreProbWeightless = 0.0;
+    tmpParams.humanSLPlaExploreProbWeightful = 0.0;
+    tmpParams.humanSLPlaExploreProbWeightless = 0.0;
+    tmpParams.humanSLOppExploreProbWeightful = 0.0;
+    tmpParams.humanSLOppExploreProbWeightless = 0.0;
+    tmpParams.antiMirror = false;
+    tmpParams.avoidRepeatedPatternUtility = 0;
+    bot->setParams(tmpParams);
 
     //Make absolutely sure we can restore the bot's old state
     const Player oldPla = bot->getRootPla();
     const Board oldBoard = bot->getRootBoard();
     const BoardHistory oldHist = bot->getRootHist();
 
-    Board board = bot->getRootBoard();
-    BoardHistory hist = bot->getRootHist();
-    Player pla = bot->getRootPla();
-
-    //Tromp-taylorish scoring, or finished territory game scoring (including noresult)
-    if(hist.isGameFinished && (
-         (hist.rules.scoringRule == Rules::SCORING_AREA && !hist.rules.friendlyPassOk) ||
-         (hist.rules.scoringRule == Rules::SCORING_TERRITORY)
-       )
-    ) {
-      //For GTP purposes, we treat noResult as a draw since there is no provision for anything else.
-      winner = hist.winner;
-      finalWhiteMinusBlackScore = hist.finalWhiteMinusBlackScore;
+    auto restore = [&]() {
+      bot->setPosition(oldPla,oldBoard,oldHist);
+      bot->setParams(genmoveParams);
+      isGenmoveParams = true;
+    };
+    const Rules& rules = oldHist.rules;
+    const bool final = oldHist.isGameFinished &&
+      ((rules.scoringRule == Rules::SCORING_AREA && !rules.friendlyPassOk) || rules.scoringRule == Rules::SCORING_TERRITORY);
+    try {
+      evaluate(oldBoard,oldHist,oldPla,final);
     }
-    //Human-friendly score or incomplete game score estimation
-    else {
-      int64_t numVisits = std::max(50, genmoveParams.numThreads * 10);
-      //Try computing the lead for white
-      double lead = PlayUtils::computeLead(bot->getSearchStopAndWait(),NULL,board,hist,pla,numVisits,OtherGameProperties());
-
-      //Round lead to nearest integer or half-integer
-      if(hist.rules.gameResultWillBeInteger())
-        lead = round(lead);
-      else
-        lead = round(lead+0.5)-0.5;
-
-      finalWhiteMinusBlackScore = lead;
-      winner = lead > 0 ? P_WHITE : lead < 0 ? P_BLACK : C_EMPTY;
+    catch(...) {
+      restore();
+      throw;
     }
+    restore();
+  }
 
-    //Restore
-    bot->setPosition(oldPla,oldBoard,oldHist);
-    bot->setParams(genmoveParams);
-    isGenmoveParams = true;
+  void computeAnticipatedWinnerAndScore(Player& winner, double& finalWhiteMinusBlackScore) {
+    withScoringPosition([&](Board board, BoardHistory hist, Player pla, bool final) {
+      //Tromp-taylorish scoring, or finished territory game scoring (including noresult)
+      if(final) {
+        //For GTP purposes, we treat noResult as a draw since there is no provision for anything else.
+        winner = hist.winner;
+        finalWhiteMinusBlackScore = hist.finalWhiteMinusBlackScore;
+      }
+      //Human-friendly score or incomplete game score estimation
+      else {
+        int64_t numVisits = std::max(50, genmoveParams.numThreads * 10);
+        //Try computing the lead for white
+        double lead = PlayUtils::computeLead(bot->getSearchStopAndWait(),NULL,board,hist,pla,numVisits,OtherGameProperties());
+
+        //Round lead to nearest integer or half-integer
+        lead = hist.rules.gameResultWillBeInteger() ? round(lead) : round(lead+0.5)-0.5;
+
+        finalWhiteMinusBlackScore = lead;
+        winner = lead > 0 ? P_WHITE : lead < 0 ? P_BLACK : C_EMPTY;
+      }
+    });
   }
 
   vector<bool> computeAnticipatedStatuses() {
-    stopAndWait();
-
-    //No playoutDoublingAdvantage or visitCapContempt to avoid bias
-    //Also never assume the game will end abruptly due to pass
-    {
-      SearchParams tmpParams = genmoveParams;
-      tmpParams.playoutDoublingAdvantage = 0.0;
-      tmpParams.visitCapContempt = 0;
-      tmpParams.conservativePass = true;
-      tmpParams.humanSLChosenMoveProp = 0.0;
-      tmpParams.humanSLRootExploreProbWeightful = 0.0;
-      tmpParams.humanSLRootExploreProbWeightless = 0.0;
-      tmpParams.humanSLPlaExploreProbWeightful = 0.0;
-      tmpParams.humanSLPlaExploreProbWeightless = 0.0;
-      tmpParams.humanSLOppExploreProbWeightful = 0.0;
-      tmpParams.humanSLOppExploreProbWeightless = 0.0;
-      tmpParams.antiMirror = false;
-      tmpParams.avoidRepeatedPatternUtility = 0;
-      bot->setParams(tmpParams);
-    }
-
-    //Make absolutely sure we can restore the bot's old state
-    const Player oldPla = bot->getRootPla();
-    const Board oldBoard = bot->getRootBoard();
-    const BoardHistory oldHist = bot->getRootHist();
-
-    Board board = bot->getRootBoard();
-    BoardHistory hist = bot->getRootHist();
-    Player pla = bot->getRootPla();
-
-    int64_t numVisits = std::max(100, genmoveParams.numThreads * 20);
     vector<bool> isAlive;
-    //Tromp-taylorish statuses, or finished territory game statuses (including noresult)
-    if(hist.isGameFinished && (
-         (hist.rules.scoringRule == Rules::SCORING_AREA && !hist.rules.friendlyPassOk) ||
-         (hist.rules.scoringRule == Rules::SCORING_TERRITORY)
-       )
-    )
-      isAlive = PlayUtils::computeAnticipatedStatusesSimple(board,hist);
-    //Human-friendly statuses or incomplete game status estimation
-    else {
-      vector<double> ownershipsBuf;
-      isAlive = PlayUtils::computeAnticipatedStatusesWithOwnership(bot->getSearchStopAndWait(),board,hist,pla,numVisits,ownershipsBuf);
-    }
-
-    //Restore
-    bot->setPosition(oldPla,oldBoard,oldHist);
-    bot->setParams(genmoveParams);
-    isGenmoveParams = true;
-
+    withScoringPosition([&](Board board, BoardHistory hist, Player pla, bool final) {
+      int64_t numVisits = std::max(100, genmoveParams.numThreads * 20);
+      //Tromp-taylorish statuses, or finished territory game statuses (including noresult)
+      if(final)
+        isAlive = PlayUtils::computeAnticipatedStatusesSimple(board,hist);
+      //Human-friendly statuses or incomplete game status estimation
+      else {
+        vector<double> ownershipsBuf;
+        isAlive = PlayUtils::computeAnticipatedStatusesWithOwnership(bot->getSearchStopAndWait(),board,hist,pla,numVisits,ownershipsBuf);
+      }
+    });
     return isAlive;
   }
 
@@ -1850,8 +1665,7 @@ struct GTPEngine {
       prevBoard = board;
       prevHist = hist;
       prevLoc = loc;
-      bool suc = hist.makeBoardMoveTolerant(board, loc, pla, false);
-      if(!suc)
+      if(!hist.makeBoardMoveTolerant(board, loc, pla, false))
         return "illegal move sequence";
       pla = getOpp(pla);
     }
@@ -1870,9 +1684,7 @@ struct GTPEngine {
           nnInputParams.symmetry = symmetry;
 
           NNResultBuf buf;
-          bool skipCache = true;
-          bool includeOwnerMap = false;
-          nnEval->evaluate(board,hist,pla,&analysisParams.humanSLProfile,nnInputParams,buf,skipCache,includeOwnerMap);
+          nnEval->evaluate(board,hist,pla,&analysisParams.humanSLProfile,nnInputParams,buf,/*skipCache=*/true,/*includeOwnerMap=*/false);
 
           NNOutput* nnOutput = buf.result.get();
           wlStr += Global::strprintf("%.2fc ", 100.0 * (nnOutput->whiteWinProb - nnOutput->whiteLossProb));
@@ -1886,9 +1698,7 @@ struct GTPEngine {
           nnInputParams.symmetry = symmetry;
 
           NNResultBuf buf;
-          bool skipCache = true;
-          bool includeOwnerMap = false;
-          nnEval->evaluate(prevBoard,prevHist,prevPla,&analysisParams.humanSLProfile,nnInputParams,buf,skipCache,includeOwnerMap);
+          nnEval->evaluate(prevBoard,prevHist,prevPla,&analysisParams.humanSLProfile,nnInputParams,buf,/*skipCache=*/true,/*includeOwnerMap=*/false);
 
           NNOutput* nnOutput = buf.result.get();
           int pos = NNPos::locToPos(prevLoc,board.x_size,nnOutput->nnXLen,nnOutput->nnYLen);
@@ -1930,9 +1740,7 @@ struct GTPEngine {
             Search::resolveExcludeTerritoryAdjacentToAtari(analysisParams, humanEval) ? 1 : 0;
         }
         NNResultBuf buf;
-        bool skipCache = true;
-        bool includeOwnerMap = true;
-        nnEvalToUse->evaluate(board,hist,nextPla,&analysisParams.humanSLProfile,nnInputParams,buf,skipCache,includeOwnerMap);
+        nnEvalToUse->evaluate(board,hist,nextPla,&analysisParams.humanSLProfile,nnInputParams,buf,/*skipCache=*/true,/*includeOwnerMap=*/true);
 
         NNOutput* nnOutput = buf.result.get();
         out << "symmetry " << symmetry << endl;
@@ -2016,7 +1824,6 @@ struct GTPEngine {
   }
 };
 
-
 //User should pre-fill pla with a default value, as it will not get filled in if the parsed command doesn't specify
 static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
   const string& command,
@@ -2025,237 +1832,118 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
   bool& parseFailed,
   GTPEngine* engine
 ) {
-  int numArgsParsed = 0;
+  GTPEngine::AnalyzeArgs args;
+  args.analyzing = true;
+  args.lz = command == "lz-analyze" || command == "lz-genmove_analyze";
+  args.kata = command == "kata-analyze" || command == "kata-genmove_analyze" ||
+    command == "kata-search_analyze" || command == "kata-search_analyze_cancellable";
 
-  bool isLZ = (command == "lz-analyze" || command == "lz-genmove_analyze");
-  bool isKata = (command == "kata-analyze" || command == "kata-genmove_analyze" || command == "kata-search_analyze" || command == "kata-search_analyze_cancellable");
-  double lzAnalyzeInterval = TimeControls::UNLIMITED_TIME_DEFAULT;
-  int minMoves = 0;
-  int maxMoves = 10000000;
-  bool showRootInfo = false;
-  bool showOwnership = false;
-  bool showOwnershipStdev = false;
-  bool showMovesOwnership = false;
-  bool showMovesOwnershipStdev = false;
-  bool showPVVisits = false;
-  bool showPVEdgeVisits = false;
-  bool showNoResultValue = false;
-  vector<int> avoidMoveUntilByLocBlack;
-  vector<int> avoidMoveUntilByLocWhite;
-  bool gotAvoidMovesBlack = false;
-  bool gotAllowMovesBlack = false;
-  bool gotAvoidMovesWhite = false;
-  bool gotAllowMovesWhite = false;
-  vector<Loc> focusMoves;
-  vector<double> focusWeights;
-  double focusProb = 0.0;
-  bool gotFocus = false;
+  // Parse directly into the result. Only the interval is kept in its wire
+  // units (centiseconds) until the entire command is valid.
+  parseFailed = true;
+  size_t next = 0;
+  double interval = TimeControls::UNLIMITED_TIME_DEFAULT;
+  auto readInterval = [&](const string& value) {
+    return Global::tryStringToDouble(value,interval) &&
+      interval >= 0 && interval < TimeControls::MAX_USER_INPUT_TIME;
+  };
+  if(next < pieces.size() && PlayerIO::tryParsePlayer(pieces[next],pla))
+    next++;
+  if(next < pieces.size() && readInterval(pieces[next]))
+    next++;
 
-  parseFailed = false;
-
-  //Format:
-  //lz-analyze [optional player] [optional interval float] <keys and values>
-  //Keys and values consists of zero or more of:
-
-  //interval <float interval in centiseconds>
-  //avoid <player> <comma-separated moves> <until movenum>
-  //focus <comma-separated moves, each optionally suffixed with :weight> <probability>
-  //minmoves <int min number of moves to show>
-  //maxmoves <int max number of moves to show>
-  //ownership <bool whether to show ownership or not>
-  //ownershipStdev <bool whether to show ownershipStdev or not>
-  //pvVisits <bool whether to show pvVisits or not>
-  //pvEdgeVisits <bool whether to show pvEdgeVisits or not>
-
-  //Parse optional player
-  if(pieces.size() > numArgsParsed && PlayerIO::tryParsePlayer(pieces[numArgsParsed],pla))
-    numArgsParsed += 1;
-
-  //Parse optional interval float
-  if(pieces.size() > numArgsParsed &&
-     Global::tryStringToDouble(pieces[numArgsParsed],lzAnalyzeInterval) &&
-     !isnan(lzAnalyzeInterval) && lzAnalyzeInterval >= 0 && lzAnalyzeInterval < TimeControls::MAX_USER_INPUT_TIME)
-    numArgsParsed += 1;
-
-  //Now loop and handle all key value pairs
-  while(pieces.size() > numArgsParsed) {
-    const string& key = pieces[numArgsParsed];
-    numArgsParsed += 1;
-    //Make sure we have a value. If not, then we fail.
-    if(pieces.size() <= numArgsParsed) {
-      parseFailed = true;
-      break;
+  auto readMoves = [&](const string& text, vector<Loc>& moves, vector<double>* weights) {
+    for(const string& item: Global::split(text,',')) {
+      string token = Global::trim(item);
+      if(token.empty())
+        continue;
+      double weight = 1.0;
+      if(weights != nullptr) {
+        if(const size_t colon = token.find(':'); colon != string::npos) {
+          if(!Global::tryStringToDouble(token.substr(colon+1),weight) || !isfinite(weight) || weight <= 0.0)
+            return false;
+          token.resize(colon);
+        }
+      }
+      Loc loc;
+      if(!tryParseLoc(token,engine->bot->getRootBoard(),loc))
+        return false;
+      moves.push_back(loc);
+      if(weights != nullptr)
+        weights->push_back(weight);
     }
+    return true;
+  };
 
-    const string& value = pieces[numArgsParsed];
-    numArgsParsed += 1;
+  struct Flag {
+    const char* key;
+    bool& target;
+  };
+  const Flag flags[] = {
+    {"rootInfo",args.showRootInfo},
+    {"ownership",args.showOwnership},
+    {"ownershipStdev",args.showOwnershipStdev},
+    {"movesOwnership",args.showMovesOwnership},
+    {"movesOwnershipStdev",args.showMovesOwnershipStdev},
+    {"pvVisits",args.showPVVisits},
+    {"pvEdgeVisits",args.showPVEdgeVisits},
+    {"noResultValue",args.showNoResultValue},
+  };
 
-    if(key == "interval" && Global::tryStringToDouble(value,lzAnalyzeInterval) &&
-       !isnan(lzAnalyzeInterval) && lzAnalyzeInterval >= 0 && lzAnalyzeInterval < TimeControls::MAX_USER_INPUT_TIME) {
-      continue;
+  bool allowedBlack = false;
+  bool allowedWhite = false;
+  bool gotFocus = false;
+  while(next < pieces.size()) {
+    if(pieces.size()-next < 2)
+      return args;
+    const string& key = pieces[next++];
+    const string& value = pieces[next++];
+    if(key == "interval") {
+      if(!readInterval(value))
+        return args;
+    }
+    else if(key == "minmoves" || key == "maxmoves") {
+      int& count = key == "minmoves" ? args.minMoves : args.maxMoves;
+      if(!Global::tryStringToInt(value,count) || count < 0 || count >= 1000000000)
+        return args;
     }
     else if(key == "avoid" || key == "allow") {
-      //Parse two more arguments
-      if(pieces.size() < numArgsParsed+2) {
-        parseFailed = true;
-        break;
-      }
-      const string& movesStr = pieces[numArgsParsed];
-      numArgsParsed += 1;
-      const string& untilDepthStr = pieces[numArgsParsed];
-      numArgsParsed += 1;
+      // avoid/allow <player> <comma-separated moves> <until depth>.
+      if(pieces.size()-next < 2)
+        return args;
+      Player player;
+      int depth;
+      vector<Loc> moves;
+      if(!Global::tryStringToInt(pieces[next+1],depth) || depth < 1 ||
+         !PlayerIO::tryParsePlayer(value,player) || !readMoves(pieces[next],moves,nullptr))
+        return args;
+      next += 2;
 
-      int untilDepth = -1;
-      if(!Global::tryStringToInt(untilDepthStr,untilDepth) || untilDepth < 1) {
-        parseFailed = true;
-        break;
-      }
-      Player avoidPla = C_EMPTY;
-      if(!PlayerIO::tryParsePlayer(value,avoidPla)) {
-        parseFailed = true;
-        break;
-      }
-      vector<Loc> parsedLocs;
-      vector<string> locPieces = Global::split(movesStr,',');
-      for(size_t i = 0; i<locPieces.size(); i++) {
-        string s = Global::trim(locPieces[i]);
-        if(s.size() <= 0)
-          continue;
-        Loc loc;
-        if(!tryParseLoc(s,engine->bot->getRootBoard(),loc)) {
-          parseFailed = true;
-          break;
-        }
-        parsedLocs.push_back(loc);
-      }
-      if(parseFailed)
-        break;
-
-      //Make sure the same analyze command can't specify both avoid and allow, and allow at most one allow.
-      vector<int>& avoidMoveUntilByLoc = avoidPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
-      bool& gotAvoidMoves = avoidPla == P_BLACK ? gotAvoidMovesBlack : gotAvoidMovesWhite;
-      bool& gotAllowMoves = avoidPla == P_BLACK ? gotAllowMovesBlack : gotAllowMovesWhite;
-      if((key == "allow" && gotAvoidMoves) || (key == "allow" && gotAllowMoves) || (key == "avoid" && gotAllowMoves)) {
-        parseFailed = true;
-        break;
-      }
-      avoidMoveUntilByLoc.resize(Board::MAX_ARR_SIZE);
-      if(key == "allow") {
-        std::fill(avoidMoveUntilByLoc.begin(),avoidMoveUntilByLoc.end(),untilDepth);
-        for(Loc loc: parsedLocs) {
-          avoidMoveUntilByLoc[loc] = 0;
-        }
-      }
-      else {
-        for(Loc loc: parsedLocs) {
-          avoidMoveUntilByLoc[loc] = untilDepth;
-        }
-      }
-      gotAvoidMoves |= (key == "avoid");
-      gotAllowMoves |= (key == "allow");
-
-      continue;
+      // Multiple avoids are cumulative. A single allow is exclusive per color.
+      auto& limits = player == P_BLACK ? args.avoidMoveUntilByLocBlack : args.avoidMoveUntilByLocWhite;
+      bool& allowed = player == P_BLACK ? allowedBlack : allowedWhite;
+      if(allowed || (key == "allow" && !limits.empty()))
+        return args;
+      allowed = key == "allow";
+      AnalysisIO::applyLimits(limits,allowed,moves,depth);
     }
     else if(key == "focus") {
-      //Can only be specified once. Parse one more argument.
-      if(gotFocus || pieces.size() < numArgsParsed+1) {
-        parseFailed = true;
-        break;
-      }
+      // focus <move[:weight],...> <probability>
+      if(gotFocus || next == pieces.size() || !Global::tryStringToDouble(pieces[next++],args.focusProb) ||
+         !(args.focusProb >= 0.0 && args.focusProb <= 1.0) || !readMoves(value,args.focusMoves,&args.focusWeights))
+        return args;
       gotFocus = true;
-      const string& probStr = pieces[numArgsParsed];
-      numArgsParsed += 1;
-
-      if(!Global::tryStringToDouble(probStr,focusProb) || isnan(focusProb) || focusProb < 0.0 || focusProb > 1.0) {
-        parseFailed = true;
-        break;
-      }
-      vector<string> locPieces = Global::split(value,',');
-      for(size_t i = 0; i<locPieces.size(); i++) {
-        string s = Global::trim(locPieces[i]);
-        if(s.size() <= 0)
-          continue;
-        //Each move may carry a weight after a colon, such as C3:2. Missing weights default to 1.
-        double weight = 1.0;
-        size_t colonPos = s.find(':');
-        if(colonPos != string::npos) {
-          string weightStr = s.substr(colonPos+1);
-          s = s.substr(0,colonPos);
-          if(!Global::tryStringToDouble(weightStr,weight) || !isfinite(weight) || weight <= 0.0) {
-            parseFailed = true;
-            break;
-          }
-        }
-        Loc loc;
-        if(!tryParseLoc(s,engine->bot->getRootBoard(),loc)) {
-          parseFailed = true;
-          break;
-        }
-        focusMoves.push_back(loc);
-        focusWeights.push_back(weight);
-      }
-      if(parseFailed)
-        break;
-      continue;
     }
-    else if(key == "minmoves" && Global::tryStringToInt(value,minMoves) &&
-            minMoves >= 0 && minMoves < 1000000000) {
-      continue;
+    else {
+      if(!args.kata)
+        return args;
+      const auto* flag = std::find_if(std::begin(flags),std::end(flags),[&](const Flag& opt) { return key == opt.key; });
+      if(flag == std::end(flags) || !Global::tryStringToBool(value,flag->target))
+        return args;
     }
-    else if(key == "maxmoves" && Global::tryStringToInt(value,maxMoves) &&
-            maxMoves >= 0 && maxMoves < 1000000000) {
-      continue;
-    }
-    else if(isKata && key == "rootInfo" && Global::tryStringToBool(value,showRootInfo)) {
-      continue;
-    }
-    else if(isKata && key == "ownership" && Global::tryStringToBool(value,showOwnership)) {
-      continue;
-    }
-    else if(isKata && key == "ownershipStdev" && Global::tryStringToBool(value,showOwnershipStdev)) {
-      continue;
-    }
-    else if(isKata && key == "movesOwnership" && Global::tryStringToBool(value,showMovesOwnership)) {
-      continue;
-    }
-    else if(isKata && key == "movesOwnershipStdev" && Global::tryStringToBool(value,showMovesOwnershipStdev)) {
-      continue;
-    }
-    else if(isKata && key == "pvVisits" && Global::tryStringToBool(value,showPVVisits)) {
-      continue;
-    }
-    else if(isKata && key == "pvEdgeVisits" && Global::tryStringToBool(value,showPVEdgeVisits)) {
-      continue;
-    }
-    else if(isKata && key == "noResultValue" && Global::tryStringToBool(value,showNoResultValue)) {
-      continue;
-    }
-
-    parseFailed = true;
-    break;
   }
-
-  GTPEngine::AnalyzeArgs args = GTPEngine::AnalyzeArgs();
-  args.analyzing = true;
-  args.lz = isLZ;
-  args.kata = isKata;
-  //Convert from centiseconds to seconds
-  args.secondsPerReport = lzAnalyzeInterval * 0.01;
-  args.minMoves = minMoves;
-  args.maxMoves = maxMoves;
-  args.showRootInfo = showRootInfo;
-  args.showOwnership = showOwnership;
-  args.showOwnershipStdev = showOwnershipStdev;
-  args.showMovesOwnership = showMovesOwnership;
-  args.showMovesOwnershipStdev = showMovesOwnershipStdev;
-  args.showPVVisits = showPVVisits;
-  args.showPVEdgeVisits = showPVEdgeVisits;
-  args.showNoResultValue = showNoResultValue;
-  args.avoidMoveUntilByLocBlack = avoidMoveUntilByLocBlack;
-  args.avoidMoveUntilByLocWhite = avoidMoveUntilByLocWhite;
-  args.focusMoves = focusMoves;
-  args.focusWeights = focusWeights;
-  args.focusProb = focusProb;
+  args.secondsPerReport = interval * 0.01;
+  parseFailed = false;
   return args;
 }
 
@@ -2324,7 +2012,6 @@ static bool parseRawNNArgs(
   return true;
 }
 
-
 int MainCmds::gtp(const vector<string>& args) {
   Board::initHash();
   ScoreValue::initTables();
@@ -2335,33 +2022,28 @@ int MainCmds::gtp(const vector<string>& args) {
   string humanModelFile;
   string overrideVersion;
   KataGoCommandLine cmd("Run KataGo main GTP engine for playing games or casual analysis.");
-  try {
+  {
     cmd.addConfigFileArg(KataGoCommandLine::defaultGtpConfigFileName(),"gtp_example.cfg");
     cmd.addModelFileArg();
     cmd.addHumanModelFileArg();
     cmd.setShortUsageArgLimit();
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> overrideVersionArg("","override-version","Force KataGo to say a certain value in response to gtp version command",false,string(),"VERSION");
-    cmd.add(overrideVersionArg);
+    cmd.bindValue(overrideVersion, "override-version","Force KataGo to say a certain value in response to gtp version command",false,string(),"VERSION");
     cmd.parseArgs(args);
     nnModelFile = cmd.getModelFile();
     humanModelFile = cmd.getHumanModelFile();
-    overrideVersion = overrideVersionArg.getValue();
 
     cmd.getConfig(cfg);
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   Logger logger(&cfg);
 
   const bool logAllGTPCommunication = cfg.getBool("logAllGTPCommunication");
-  const bool logSearchInfo = cfg.getBool("logSearchInfo");
-  const bool logSearchInfoForChosenMove = cfg.contains("logSearchInfoForChosenMove") ? cfg.getBool("logSearchInfoForChosenMove") : false;
-  const PrintTreeOptions logSearchTreeOptions = Setup::loadLogSearchTreeOptions(cfg);
+  GTPEngine::GenmoveArgs moveSettings{};
+  moveSettings.logSearchInfo = cfg.getBool("logSearchInfo");
+  moveSettings.logSearchInfoForChosenMove = cfg.getBoolOr("logSearchInfoForChosenMove",false);
+  moveSettings.logSearchTreeOptions = Setup::loadLogSearchTreeOptions(cfg);
 
   bool startupPrintMessageToStderr = true;
   if(cfg.contains("startupPrintMessageToStderr"))
@@ -2375,8 +2057,7 @@ int MainCmds::gtp(const vector<string>& args) {
   }
 
   //Defaults to 7.5 komi, gtp will generally override this
-  const bool loadKomiFromCfg = false;
-  Rules initialRules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
+  Rules initialRules = Setup::loadSingleRules(cfg,/*loadKomiFromCfg=*/false);
   logger.write("Using " + initialRules.toStringNoKomiMaybeNice() + " rules initially, unless GTP/GUI overrides this");
   if(startupPrintMessageToStderr && !logger.isLoggingToStderr()) {
     cerr << "Using " + initialRules.toStringNoKomiMaybeNice() + " rules initially, unless GTP/GUI overrides this" << endl;
@@ -2400,9 +2081,9 @@ int MainCmds::gtp(const vector<string>& args) {
       params.fillDameBeforePass = true;
 
     const double analysisWideRootNoise =
-      config.contains("analysisWideRootNoise") ? config.getDouble("analysisWideRootNoise",0.0,5.0) : Setup::DEFAULT_ANALYSIS_WIDE_ROOT_NOISE;
+      config.getDoubleOr("analysisWideRootNoise",0.0,5.0,Setup::DEFAULT_ANALYSIS_WIDE_ROOT_NOISE);
     const bool analysisIgnorePreRootHistory =
-      config.contains("analysisIgnorePreRootHistory") ? config.getBool("analysisIgnorePreRootHistory") : Setup::DEFAULT_ANALYSIS_IGNORE_PRE_ROOT_HISTORY;
+      config.getBoolOr("analysisIgnorePreRootHistory",Setup::DEFAULT_ANALYSIS_IGNORE_PRE_ROOT_HISTORY);
     const bool genmoveAntiMirror =
       config.contains("genmoveAntiMirror") ? config.getBool("genmoveAntiMirror") : config.contains("antiMirror") ? config.getBool("antiMirror") : true;
 
@@ -2419,44 +2100,44 @@ int MainCmds::gtp(const vector<string>& args) {
   loadParams(cfg,initialGenmoveParams,initialAnalysisParams);
   logger.write("Using " + Global::intToString(initialGenmoveParams.numThreads) + " CPU thread(s) for search");
 
-  bool ponderingEnabled = cfg.contains("ponderingEnabled") ? cfg.getBool("ponderingEnabled") : false;
+  bool ponderingEnabled = cfg.getBoolOr("ponderingEnabled",false);
 
-  const enabled_t cleanupBeforePass = cfg.contains("cleanupBeforePass") ? cfg.getEnabled("cleanupBeforePass") : enabled_t::Auto;
-  const enabled_t friendlyPass = cfg.contains("friendlyPass") ? cfg.getEnabled("friendlyPass") : enabled_t::Auto;
-  if(cleanupBeforePass == enabled_t::True && friendlyPass == enabled_t::True)
+  moveSettings.cleanupBeforePass = cfg.getEnabledOr("cleanupBeforePass",enabled_t::Auto);
+  moveSettings.friendlyPass = cfg.getEnabledOr("friendlyPass",enabled_t::Auto);
+  if(moveSettings.cleanupBeforePass == enabled_t::True && moveSettings.friendlyPass == enabled_t::True)
     throw StringError("Cannot specify both cleanupBeforePass = true and friendlyPass = true at the same time");
 
-  bool allowResignation = cfg.contains("allowResignation") ? cfg.getBool("allowResignation") : false;
+  moveSettings.allowResignation = cfg.getBoolOr("allowResignation",false);
   //Read regardless of allowResignation, since allowResignation can be turned on later via kata-set-param.
-  const double resignThreshold = cfg.contains("resignThreshold") ? cfg.getDouble("resignThreshold",-1.0,0.0) : -0.90; //Threshold on [-1,1], regardless of winLossUtilityFactor
-  const int resignConsecTurns = cfg.contains("resignConsecTurns") ? cfg.getInt("resignConsecTurns",1,100) : 3;
-  const double resignMinScoreDifference = cfg.contains("resignMinScoreDifference") ? cfg.getDouble("resignMinScoreDifference",0.0,1000.0) : -1e10;
-  const double resignMinMovesPerBoardArea = cfg.contains("resignMinMovesPerBoardArea") ? cfg.getDouble("resignMinMovesPerBoardArea",0.0,1.0) : 0.0;
+  moveSettings.resignThreshold = cfg.getDoubleOr("resignThreshold",-1.0,0.0,-0.90); //Threshold on [-1,1], regardless of winLossUtilityFactor
+  moveSettings.resignConsecTurns = cfg.getIntOr("resignConsecTurns",1,100,3);
+  moveSettings.resignMinScoreDifference = cfg.getDoubleOr("resignMinScoreDifference",0.0,1000.0,-1e10);
+  moveSettings.resignMinMovesPerBoardArea = cfg.getDoubleOr("resignMinMovesPerBoardArea",0.0,1.0,0.0);
 
   Setup::initializeSession(cfg);
 
-  const double searchFactorWhenWinning = cfg.contains("searchFactorWhenWinning") ? cfg.getDouble("searchFactorWhenWinning",0.01,1.0) : 1.0;
-  const double searchFactorWhenWinningThreshold = cfg.contains("searchFactorWhenWinningThreshold") ? cfg.getDouble("searchFactorWhenWinningThreshold",0.0,1.0) : 1.0;
-  const bool ogsChatToStderr = cfg.contains("ogsChatToStderr") ? cfg.getBool("ogsChatToStderr") : false;
-  const int analysisPVLen = cfg.contains("analysisPVLen") ? cfg.getInt("analysisPVLen",1,1000) : 13;
+  moveSettings.searchFactorWhenWinning = cfg.getDoubleOr("searchFactorWhenWinning",0.01,1.0,1.0);
+  moveSettings.searchFactorWhenWinningThreshold = cfg.getDoubleOr("searchFactorWhenWinningThreshold",0.0,1.0,1.0);
+  moveSettings.ogsChatToStderr = cfg.getBoolOr("ogsChatToStderr",false);
+  const int analysisPVLen = cfg.getIntOr("analysisPVLen",1,1000,13);
   const bool assumeMultipleStartingBlackMovesAreHandicap =
-    cfg.contains("assumeMultipleStartingBlackMovesAreHandicap") ? cfg.getBool("assumeMultipleStartingBlackMovesAreHandicap") : true;
-  const bool preventEncore = cfg.contains("preventCleanupPhase") ? cfg.getBool("preventCleanupPhase") : true;
+    cfg.getBoolOr("assumeMultipleStartingBlackMovesAreHandicap",true);
+  const bool preventEncore = cfg.getBoolOr("preventCleanupPhase",true);
   const double dynamicPlayoutDoublingAdvantageCapPerOppLead =
-    cfg.contains("dynamicPlayoutDoublingAdvantageCapPerOppLead") ? cfg.getDouble("dynamicPlayoutDoublingAdvantageCapPerOppLead",0.0,0.5) : 0.045;
+    cfg.getDoubleOr("dynamicPlayoutDoublingAdvantageCapPerOppLead",0.0,0.5,0.045);
   bool staticPDATakesPrecedence = cfg.contains("playoutDoublingAdvantage") && !cfg.contains("dynamicPlayoutDoublingAdvantageCapPerOppLead");
   const double normalAvoidRepeatedPatternUtility = initialGenmoveParams.avoidRepeatedPatternUtility;
   const double handicapAvoidRepeatedPatternUtility = cfg.contains("avoidRepeatedPatternUtility") ?
     initialGenmoveParams.avoidRepeatedPatternUtility : 0.005;
-  const double initialDelayMoveScale = cfg.contains("delayMoveScale") ? cfg.getDouble("delayMoveScale",0.0,10000.0) : 0.0;
-  const double initialDelayMoveMax = cfg.contains("delayMoveMax") ? cfg.getDouble("delayMoveMax",0.0,1000000.0) : 1000000.0;
+  const double initialDelayMoveScale = cfg.getDoubleOr("delayMoveScale",0.0,10000.0,0.0);
+  const double initialDelayMoveMax = cfg.getDoubleOr("delayMoveMax",0.0,1000000.0,1000000.0);
 
   int defaultBoardXSize = -1;
   int defaultBoardYSize = -1;
   Setup::loadDefaultBoardXYSize(cfg,logger,defaultBoardXSize,defaultBoardYSize);
 
   const bool forDeterministicTesting =
-    cfg.contains("forDeterministicTesting") ? cfg.getBool("forDeterministicTesting") : false;
+    cfg.getBoolOr("forDeterministicTesting",false);
 
   if(forDeterministicTesting)
     seedRand.init("forDeterministicTesting");
@@ -2504,8 +2185,7 @@ int MainCmds::gtp(const vector<string>& args) {
         samplesPerSave = cfg.getInt("autoAvoidRepeatSaveChunkSize",1,10000);
 
       if(forceSave || engine->genmoveSamples.size() >= samplesPerSave) {
-        bool suc = Setup::saveAutoPatternBonusData(engine->genmoveSamples, cfg, logger, seedRand);
-        if(suc) {
+        if(Setup::saveAutoPatternBonusData(engine->genmoveSamples, cfg, logger, seedRand)) {
           engine->genmoveSamples.clear();
           shouldReloadAutoAvoidPatterns = true;
         }
@@ -2644,15 +2324,12 @@ int MainCmds::gtp(const vector<string>& args) {
       pieces.erase(pieces.begin());
     }
 
-    if(!contains(commandsNotNeedingBotSync,command))
+    if(!gtpCommands.withoutReplay.count(command))
       engine->syncBotWithRecord();
 
     auto printGTPResponse = [hasId,id,&logger,logAllGTPCommunication](const string& response, bool responseIsError) {
       string postProcessed = response;
-      if(hasId)
-        postProcessed = Global::intToString(id) + " " + postProcessed;
-      else
-        postProcessed = " " + postProcessed;
+      postProcessed = hasId ? Global::intToString(id) + " " + postProcessed : " " + postProcessed;
 
       if(responseIsError)
         postProcessed = "?" + postProcessed;
@@ -2700,6 +2377,45 @@ int MainCmds::gtp(const vector<string>& args) {
     bool maybeStartPondering = false;
     string response;
 
+    auto reject = [&](string message) {
+      responseIsError = true;
+      response = std::move(message);
+    };
+    auto badArguments = [&](const string& expected) {
+      reject("Expected " + expected + " but got '" + Global::concat(pieces," ") + "'");
+    };
+    auto badTimeSettings = [&]() {
+      reject(command == "kata-time_settings" ?
+        "Expected 'none', 'absolute', 'byoyomi', 'canadian', 'fischer', or 'fischer-capped' as first argument for kata-time_settings" :
+        "Expected 'none', 'absolute', 'byoyomi', or 'canadian' as first argument for kgs-time_settings");
+    };
+    auto applyRules = [&](const Rules& rules) {
+      Rules old = engine->getCurrentRules();
+      old.komi = rules.komi;
+      string error;
+      if(!engine->setRulesNotIncludingKomi(rules,error)) {
+        reject(error);
+        return;
+      }
+      const string msg = string(old == rules ? "Kept rules as " : "Changed rules to ") + rules.toStringNoKomiMaybeNice();
+      logger.write(msg);
+      if(!logger.isLoggingToStderr())
+        cerr << msg << endl;
+    };
+
+    auto runGenMove = [&](Player pla, const GTPEngine::AnalyzeArgs& analysis,
+                          bool debug, bool playChosenMove, const auto& printResponse) {
+      auto options = moveSettings;
+      options.debug = debug;
+      if(command == "kata-search_cancellable" || command == "kata-search_analyze_cancellable") {
+        engine->genMoveCancellable(pla,logger,options,analysis,printResponse);
+        currentlyGenmoving = true; // A subsequent command may interrupt the search.
+      }
+      else
+        engine->genMove(pla,logger,options,analysis,playChosenMove,printResponse,maybeStartPondering);
+      suppressResponse = true; // The move callback owns the response.
+    };
+
     if(command == "protocol_version") {
       response = "2";
     }
@@ -2723,25 +2439,14 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(command == "known_command") {
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected single argument for known_command but got '" + Global::concat(pieces," ") + "'";
-      }
-      else {
-        if(std::find(knownCommands.begin(), knownCommands.end(), pieces[0]) != knownCommands.end())
-          response = "true";
-        else
-          response = "false";
-      }
+      if(pieces.size() != 1)
+        badArguments("single argument for known_command");
+      else
+        response = Global::boolToString(contains(gtpCommands.names,pieces[0]));
     }
 
-    else if(command == "list_commands") {
-      for(size_t i = 0; i<knownCommands.size(); i++) {
-        response += knownCommands[i];
-        if(i < knownCommands.size()-1)
-          response += "\n";
-      }
-    }
+    else if(command == "list_commands")
+      response = Global::concat(gtpCommands.names,"\n");
 
     else if(command == "quit") {
       maybeSaveAvoidPatterns(true);
@@ -2773,18 +2478,12 @@ int MainCmds::gtp(const vector<string>& args) {
           suc = true;
       }
 
-      if(!suc) {
-        responseIsError = true;
-        response = "Expected int argument for boardsize or pair of ints but got '" + Global::concat(pieces," ") + "'";
-      }
-      else if(newXSize < 2 || newYSize < 2) {
-        responseIsError = true;
-        response = "unacceptable size";
-      }
-      else if(newXSize > Board::MAX_LEN || newYSize > Board::MAX_LEN) {
-        responseIsError = true;
-        response = Global::strprintf("unacceptable size (Board::MAX_LEN is %d, consider increasing and recompiling)",(int)Board::MAX_LEN);
-      }
+      if(!suc)
+        badArguments("int argument for boardsize or pair of ints");
+      else if(newXSize < 2 || newYSize < 2)
+        reject("unacceptable size");
+      else if(newXSize > Board::MAX_LEN || newYSize > Board::MAX_LEN)
+        reject(Global::strprintf("unacceptable size (Board::MAX_LEN is %d, consider increasing and recompiling)",(int)Board::MAX_LEN));
       else {
         engine->setOrResetBoardSize(cfg,logger,seedRand,newXSize,newYSize,logger.isLoggingToStderr());
       }
@@ -2802,19 +2501,13 @@ int MainCmds::gtp(const vector<string>& args) {
 
     else if(command == "komi") {
       float newKomi = 0;
-      if(pieces.size() != 1 || !Global::tryStringToFloat(pieces[0],newKomi)) {
-        responseIsError = true;
-        response = "Expected single float argument for komi but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 1 || !Global::tryStringToFloat(pieces[0],newKomi))
+        badArguments("single float argument for komi");
       //GTP spec says that we should accept any komi, but we're going to ignore that.
-      else if(isnan(newKomi) || newKomi < Rules::MIN_USER_KOMI || newKomi > Rules::MAX_USER_KOMI) {
-        responseIsError = true;
-        response = "unacceptable komi";
-      }
-      else if(!Rules::komiIsIntOrHalfInt(newKomi)) {
-        responseIsError = true;
-        response = "komi must be an integer or half-integer";
-      }
+      else if(isnan(newKomi) || newKomi < Rules::MIN_USER_KOMI || newKomi > Rules::MAX_USER_KOMI)
+        reject("unacceptable komi");
+      else if(!Rules::komiIsIntOrHalfInt(newKomi))
+        reject("komi must be an integer or half-integer");
       else {
         if(isForcingKomi)
           newKomi = forcedKomi;
@@ -2831,10 +2524,8 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(command == "kata-get-rules") {
-      if(pieces.size() != 0) {
-        responseIsError = true;
-        response = "Expected no arguments for kata-get-rules but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 0)
+        badArguments("no arguments for kata-get-rules");
       else {
         response = engine->getCurrentRules().toJsonStringNoKomi();
       }
@@ -2849,32 +2540,15 @@ int MainCmds::gtp(const vector<string>& args) {
         parseSuccess = true;
       }
       catch(const StringError& err) {
-        responseIsError = true;
-        response = "Unknown rules '" + rest + "', " + err.what();
+        reject("Unknown rules '" + rest + "', " + err.what());
       }
-      if(parseSuccess) {
-        string error;
-        Rules oldRules = engine->getCurrentRules();
-        oldRules.komi = newRules.komi;
-        bool suc = engine->setRulesNotIncludingKomi(newRules,error);
-        if(!suc) {
-          responseIsError = true;
-          response = error;
-        }
-        else {
-          const string msg = string(oldRules == newRules ? "Kept rules as " : "Changed rules to ") + newRules.toStringNoKomiMaybeNice();
-          logger.write(msg);
-          if(!logger.isLoggingToStderr())
-            cerr << msg << endl;
-        }
-      }
+      if(parseSuccess)
+        applyRules(newRules);
     }
 
     else if(command == "kata-set-rule") {
-      if(pieces.size() != 2) {
-        responseIsError = true;
-        response = "Expected two arguments for kata-set-rule but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 2)
+        badArguments("two arguments for kata-set-rule");
       else {
         bool parseSuccess = false;
         Rules currentRules = engine->getCurrentRules();
@@ -2884,35 +2558,18 @@ int MainCmds::gtp(const vector<string>& args) {
           parseSuccess = true;
         }
         catch(const StringError& err) {
-          responseIsError = true;
-          response = err.what();
+          reject(err.what());
         }
-        if(parseSuccess) {
-          string error;
-          Rules oldRules = engine->getCurrentRules();
-          oldRules.komi = newRules.komi;
-          bool suc = engine->setRulesNotIncludingKomi(newRules,error);
-          if(!suc) {
-            responseIsError = true;
-            response = error;
-          }
-          else {
-            const string msg = string(oldRules == newRules ? "Kept rules as " : "Changed rules to ") + newRules.toStringNoKomiMaybeNice();
-            logger.write(msg);
-            if(!logger.isLoggingToStderr())
-              cerr << msg << endl;
-          }
-        }
+        if(parseSuccess)
+          applyRules(newRules);
       }
     }
 
     else if(command == "kgs-rules") {
       bool parseSuccess = false;
       Rules newRules;
-      if(pieces.size() <= 0) {
-        responseIsError = true;
-        response = "Expected one argument kgs-rules";
-      }
+      if(pieces.size() <= 0)
+        reject("Expected one argument kgs-rules");
       else {
         string s = Global::toLower(Global::trim(pieces[0]));
         if(s == "chinese") {
@@ -2932,130 +2589,73 @@ int MainCmds::gtp(const vector<string>& args) {
           parseSuccess = true;
         }
         else {
-          responseIsError = true;
-          response = "Unknown rules '" + s + "'";
+          reject("Unknown rules '" + s + "'");
         }
       }
-      if(parseSuccess) {
-        string error;
-        Rules oldRules = engine->getCurrentRules();
-        oldRules.komi = newRules.komi;
-        bool suc = engine->setRulesNotIncludingKomi(newRules,error);
-        if(!suc) {
-          responseIsError = true;
-          response = error;
-        }
-        else {
-          const string msg = string(oldRules == newRules ? "Kept rules as " : "Changed rules to ") + newRules.toStringNoKomiMaybeNice();
-          logger.write(msg);
-          if(!logger.isLoggingToStderr())
-            cerr << msg << endl;
-        }
-      }
+      if(parseSuccess)
+        applyRules(newRules);
     }
 
-    else if(command == "kata-list-params") {
-      std::vector<string> paramsList;
-      paramsList.emplace_back("analysisWideRootNoise");
-      paramsList.emplace_back("analysisIgnorePreRootHistory");
-      paramsList.emplace_back("genmoveAntiMirror");
-      paramsList.emplace_back("antiMirror");
-      paramsList.emplace_back("humanSLProfile");
-      paramsList.emplace_back("allowResignation");
-      paramsList.emplace_back("ponderingEnabled");
-      paramsList.emplace_back("delayMoveScale");
-      paramsList.emplace_back("delayMoveMax");
-      nlohmann::json params = engine->getGenmoveParams().changeableParametersToJson();
-      for(auto& elt : params.items()) {
-        paramsList.push_back(elt.key());
-      }
-      response = Global::concat(paramsList, " ");
-    }
-
-    else if(command == "kata-get-param") {
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected one arguments for kata-get-param but got '" + Global::concat(pieces," ") + "'";
-      }
+    else if(command == "kata-list-params" || command == "kata-get-param" || command == "kata-get-params") {
+      const bool list = command == "kata-list-params";
+      const bool single = command == "kata-get-param";
+      if(single && pieces.size() != 1)
+        badArguments("one arguments for kata-get-param");
       else {
-        const SearchParams& genmoveParams = engine->getGenmoveParams();
-        const SearchParams& analysisParams = engine->getAnalysisParams();
-        if(pieces[0] == "analysisWideRootNoise")
-          response = Global::doubleToString(analysisParams.wideRootNoise);
-        else if(pieces[0] == "analysisIgnorePreRootHistory")
-          response = Global::boolToString(analysisParams.ignorePreRootHistory);
-        else if(pieces[0] == "genmoveAntiMirror")
-          response = Global::boolToString(genmoveParams.antiMirror);
-        else if(pieces[0] == "antiMirror")
-          response = Global::boolToString(analysisParams.antiMirror);
-        else if(pieces[0] == "humanSLProfile")
-          response = cfg.contains("humanSLProfile") ? cfg.getString("humanSLProfile") : "";
-        else if(pieces[0] == "allowResignation")
-          response = Global::boolToString(allowResignation);
-        else if(pieces[0] == "ponderingEnabled")
-          response = Global::boolToString(ponderingEnabled);
-        else if(pieces[0] == "delayMoveScale")
-          response = Global::doubleToString(engine->delayMoveScale);
-        else if(pieces[0] == "delayMoveMax")
-          response = Global::doubleToString(engine->delayMoveMax);
-        else {
-          nlohmann::json params = engine->getGenmoveParams().changeableParametersToJson();
-          if(params.find(pieces[0]) == params.end()) {
-            responseIsError = true;
-            response = "Invalid parameter: " + pieces[0];
+        const auto& genmoveParams = engine->getGenmoveParams();
+        const auto& analysisParams = engine->getAnalysisParams();
+        // GTP-specific fields are strings even in the JSON response. Preserve
+        // key order in the list, and avoid evaluating unrelated config values.
+        vector<string> names;
+        nlohmann::json params;
+        if(!single)
+          params = genmoveParams.changeableParametersToJson();
+        bool found = false;
+        auto field = [&](const char* key, auto read) {
+          if(list)
+            names.emplace_back(key);
+          else if(!single)
+            params[key] = read();
+          else if(pieces[0] == key) {
+            response = read();
+            found = true;
           }
-          else {
+        };
+        field("analysisWideRootNoise",[&]() { return Global::doubleToString(analysisParams.wideRootNoise); });
+        field("analysisIgnorePreRootHistory",[&]() { return Global::boolToString(analysisParams.ignorePreRootHistory); });
+        field("genmoveAntiMirror",[&]() { return Global::boolToString(genmoveParams.antiMirror); });
+        field("antiMirror",[&]() { return Global::boolToString(analysisParams.antiMirror); });
+        field("humanSLProfile",[&]() { return cfg.getStringOr("humanSLProfile",""); });
+        field("allowResignation",[&]() { return Global::boolToString(moveSettings.allowResignation); });
+        field("ponderingEnabled",[&]() { return Global::boolToString(ponderingEnabled); });
+        field("delayMoveScale",[&]() { return Global::doubleToString(engine->delayMoveScale); });
+        field("delayMoveMax",[&]() { return Global::doubleToString(engine->delayMoveMax); });
+        if(list) {
+          for(auto& entry: params.items())
+            names.push_back(entry.key());
+          response = Global::concat(names," ");
+        }
+        else if(!single)
+          response = params.dump();
+        else if(!found) {
+          params = genmoveParams.changeableParametersToJson();
+          if(params.contains(pieces[0]))
             response = params[pieces[0]].dump();
+          else {
+            reject("Invalid parameter: " + pieces[0]);
           }
         }
       }
     }
     else if(command == "kata-get-models") {
-      nlohmann::json modelsList = nlohmann::json::array();
-      if(engine->nnEval != NULL) {
-        nlohmann::json modelInfo;
-        modelInfo["name"] = engine->nnEval->getModelName();
-        modelInfo["internalName"] = engine->nnEval->getInternalModelName();
-        modelInfo["maxBatchSize"] = engine->nnEval->getMaxBatchSize();
-        modelInfo["usesHumanSLProfile"] = engine->nnEval->requiresSGFMetadata();
-        modelInfo["version"] = engine->nnEval->getModelVersion();
-        modelInfo["usingFP16"] = engine->nnEval->getUsingFP16Mode().toString();
-        modelsList.push_back(modelInfo);
-      }
-      if(engine->humanEval != NULL) {
-        nlohmann::json modelInfo;
-        modelInfo["name"] = engine->humanEval->getModelName();
-        modelInfo["internalName"] = engine->humanEval->getInternalModelName();
-        modelInfo["maxBatchSize"] = engine->humanEval->getMaxBatchSize();
-        modelInfo["usesHumanSLProfile"] = engine->humanEval->requiresSGFMetadata();
-        modelInfo["version"] = engine->humanEval->getModelVersion();
-        modelInfo["usingFP16"] = engine->humanEval->getUsingFP16Mode().toString();
-        modelsList.push_back(modelInfo);
-      }
-      response = modelsList.dump();
+      response = AnalysisIO::models(engine->nnEval,engine->humanEval).dump();
     }
-    else if(command == "kata-get-params") {
-      const SearchParams& genmoveParams = engine->getGenmoveParams();
-      const SearchParams& analysisParams = engine->getAnalysisParams();
-      nlohmann::json params = engine->getGenmoveParams().changeableParametersToJson();
-      params["analysisWideRootNoise"] = Global::doubleToString(analysisParams.wideRootNoise);
-      params["analysisIgnorePreRootHistory"] = Global::boolToString(analysisParams.ignorePreRootHistory);
-      params["genmoveAntiMirror"] = Global::boolToString(genmoveParams.antiMirror);
-      params["antiMirror"] = Global::boolToString(analysisParams.antiMirror);
-      params["humanSLProfile"] = cfg.contains("humanSLProfile") ? cfg.getString("humanSLProfile") : "";
-      params["allowResignation"] = Global::boolToString(allowResignation);
-      params["ponderingEnabled"] = Global::boolToString(ponderingEnabled);
-      params["delayMoveScale"] = Global::doubleToString(engine->delayMoveScale);
-      params["delayMoveMax"] = Global::doubleToString(engine->delayMoveMax);
-      response = params.dump();
-    }
+
     else if(command == "kata-set-param" || command == "kata-set-params") {
       std::map<string,string> overrideSettings;
       if(command == "kata-set-param") {
-        if(pieces.size() != 1 && pieces.size() != 2) {
-          responseIsError = true;
-          response = "Expected one or two arguments for kata-set-param but got '" + Global::concat(pieces," ") + "'";
-        }
+        if(pieces.size() != 1 && pieces.size() != 2)
+          badArguments("one or two arguments for kata-set-param");
         else if(pieces.size() == 1) {
           overrideSettings[pieces[0]] = "";
         }
@@ -3064,28 +2664,23 @@ int MainCmds::gtp(const vector<string>& args) {
         }
       }
       else {
-        if(pieces.size() < 1) {
-          responseIsError = true;
-          response = "Expected argument for kata-set-param but got '" + Global::concat(pieces," ") + "'";
-        }
+        if(pieces.size() < 1)
+          badArguments("argument for kata-set-param");
         else {
           try {
             string rejoined = Global::concat(pieces, " ", 0, pieces.size());
             nlohmann::json settings = nlohmann::json::parse(rejoined);
-            if(!settings.is_object())
-              throw StringError("Argument to kata-set-params must be a json object");
+            StringError::raiseIf(!settings.is_object(), "Argument to kata-set-params must be a json object");
 
             for(auto it = settings.begin(); it != settings.end(); ++it) {
               overrideSettings[it.key()] = it.value().is_string() ? it.value().get<string>(): it.value().dump(); // always convert to string
             }
           }
           catch(const nlohmann::json::exception& exception) {
-            responseIsError = true;
-            response = string("Could not set params: ") + exception.what();
+            reject(string("Could not set params: ") + exception.what());
           }
           catch(const StringError& exception) {
-            responseIsError = true;
-            response = string("Could not set params: ") + exception.what();
+            reject(string("Could not set params: ") + exception.what());
           }
         }
       }
@@ -3147,10 +2742,10 @@ int MainCmds::gtp(const vector<string>& args) {
           loadParams(nextCfg,genmoveParams,analysisParams);
 
           // These are only ever set from the config, so a key absent from it means the default, the same as at startup.
-          bool desiredAllowResignation = nextCfg.contains("allowResignation") ? nextCfg.getBool("allowResignation") : false;
-          bool desiredPonderingEnabled = nextCfg.contains("ponderingEnabled") ? nextCfg.getBool("ponderingEnabled") : false;
-          double desiredDelayMoveScale = nextCfg.contains("delayMoveScale") ? nextCfg.getDouble("delayMoveScale",0.0,10000.0) : 0.0;
-          double desiredDelayMoveMax = nextCfg.contains("delayMoveMax") ? nextCfg.getDouble("delayMoveMax",0.0,1000000.0) : 1000000.0;
+          bool desiredAllowResignation = nextCfg.getBoolOr("allowResignation",false);
+          bool desiredPonderingEnabled = nextCfg.getBoolOr("ponderingEnabled",false);
+          double desiredDelayMoveScale = nextCfg.getDoubleOr("delayMoveScale",0.0,10000.0,0.0);
+          double desiredDelayMoveMax = nextCfg.getDoubleOr("delayMoveMax",0.0,1000000.0,1000000.0);
           bool desiredStaticPDATakesPrecedence = nextCfg.contains("playoutDoublingAdvantage") && !nextCfg.contains("dynamicPlayoutDoublingAdvantageCapPerOppLead");
 
           SearchParams::failIfParamsDifferOnUnchangeableParameter(initialGenmoveParams,genmoveParams);
@@ -3170,196 +2765,31 @@ int MainCmds::gtp(const vector<string>& args) {
             engine->rereplayGameForHistoryModesChange();
           staticPDATakesPrecedence = desiredStaticPDATakesPrecedence;
           engine->staticPDATakesPrecedence = staticPDATakesPrecedence;
-          allowResignation = desiredAllowResignation;
+          moveSettings.allowResignation = desiredAllowResignation;
           ponderingEnabled = desiredPonderingEnabled;
           engine->delayMoveScale = desiredDelayMoveScale;
           engine->delayMoveMax = desiredDelayMoveMax;
           updateFallbackTimeControls();
         }
         catch(const StringError& exception) {
-          responseIsError = true;
-          response = string("Could not set params: ") + exception.what();
+          reject(string("Could not set params: ") + exception.what());
         }
       }
     }
 
-    else if(command == "time_settings") {
-      double mainTime;
-      double byoYomiTime;
-      int byoYomiStones;
-      bool success = false;
+    else if(command == "kata-list_time_settings")
+      response = "none absolute byoyomi canadian fischer fischer-capped";
+
+    else if(command == "time_settings" || command == "kgs-time_settings" || command == "kata-time_settings") {
+      TimeControls tc;
       try {
-        mainTime = parseTime(pieces,0,"main time");
-        byoYomiTime = parseTime(pieces,1,"byo-yomi per-period time");
-        byoYomiStones = parseByoYomiStones(pieces,2);
-        success = true;
+        if(parseTimeSettings(command,pieces,tc))
+          setControllerTimeControls(tc);
+        else
+          badTimeSettings();
       }
       catch(const StringError& e) {
-        responseIsError = true;
-        response = e.what();
-      }
-      if(success) {
-        TimeControls tc;
-        //This means no time limits, according to gtp spec
-        if(byoYomiStones == 0 && byoYomiTime > 0.0)
-          tc = TimeControls();
-        else if(byoYomiStones == 0)
-          tc = TimeControls::absoluteTime(mainTime);
-        else
-          tc = TimeControls::canadianOrByoYomiTime(mainTime,byoYomiTime,1,byoYomiStones);
-        setControllerTimeControls(tc);
-      }
-    }
-
-    else if(command == "kata-list_time_settings") {
-      response = "none";
-      response += " ";
-      response += "absolute";
-      response += " ";
-      response += "byoyomi";
-      response += " ";
-      response += "canadian";
-      response += " ";
-      response += "fischer";
-      response += " ";
-      response += "fischer-capped";
-    }
-
-    else if(command == "kgs-time_settings" || command == "kata-time_settings") {
-      if(pieces.size() < 1) {
-        responseIsError = true;
-        if(command == "kata-time_settings")
-          response = "Expected 'none', 'absolute', 'byoyomi', 'canadian', 'fischer', or 'fischer-capped' as first argument for kata-time_settings";
-        else
-          response = "Expected 'none', 'absolute', 'byoyomi', or 'canadian' as first argument for kgs-time_settings";
-      }
-      else {
-        string what = Global::toLower(Global::trim(pieces[0]));
-        if(what == "none") {
-          TimeControls tc = TimeControls();
-          setControllerTimeControls(tc);
-        }
-        else if(what == "absolute") {
-          double mainTime;
-          TimeControls tc;
-          bool success = false;
-          try {
-            mainTime = parseTime(pieces,1,"main time");
-            tc = TimeControls::absoluteTime(mainTime);
-            success = true;
-          }
-          catch(const StringError& e) {
-            responseIsError = true;
-            response = e.what();
-          }
-          if(success) {
-            setControllerTimeControls(tc);
-          }
-        }
-        else if(what == "canadian") {
-          double mainTime;
-          double byoYomiTime;
-          int byoYomiStones;
-          TimeControls tc;
-          bool success = false;
-          try {
-            mainTime = parseTime(pieces,1,"main time");
-            byoYomiTime = parseTime(pieces,2,"byo-yomi period time");
-            byoYomiStones = parseByoYomiStones(pieces,3);
-            //Use the same hack in time-settings - if somehow someone specifies positive overtime but 0 stones for it, intepret as no time control
-            if(byoYomiStones == 0 && byoYomiTime > 0.0)
-              tc = TimeControls();
-            else if(byoYomiStones == 0)
-              tc = TimeControls::absoluteTime(mainTime);
-            else
-              tc = TimeControls::canadianOrByoYomiTime(mainTime,byoYomiTime,1,byoYomiStones);
-            success = true;
-          }
-          catch(const StringError& e) {
-            responseIsError = true;
-            response = e.what();
-          }
-          if(success) {
-            setControllerTimeControls(tc);
-          }
-        }
-        else if(what == "byoyomi") {
-          double mainTime;
-          double byoYomiTime;
-          int byoYomiPeriods;
-          TimeControls tc;
-          bool success = false;
-          try {
-            mainTime = parseTime(pieces,1,"main time");
-            byoYomiTime = parseTime(pieces,2,"byo-yomi per-period time");
-            byoYomiPeriods = parseByoYomiPeriods(pieces,3);
-            if(byoYomiPeriods == 0)
-              tc = TimeControls::absoluteTime(mainTime);
-            else
-              tc = TimeControls::canadianOrByoYomiTime(mainTime,byoYomiTime,byoYomiPeriods,1);
-            success = true;
-          }
-          catch(const StringError& e) {
-            responseIsError = true;
-            response = e.what();
-          }
-          if(success) {
-            setControllerTimeControls(tc);
-          }
-        }
-        else if(what == "fischer" && command == "kata-time_settings") {
-          double mainTime;
-          double increment;
-          TimeControls tc;
-          bool success = false;
-          try {
-            mainTime = parseTime(pieces,1,"main time");
-            increment = parseTime(pieces,2,"increment time");
-            tc = TimeControls::fischerTime(mainTime,increment);
-            success = true;
-          }
-          catch(const StringError& e) {
-            responseIsError = true;
-            response = e.what();
-          }
-          if(success) {
-            setControllerTimeControls(tc);
-          }
-        }
-        else if(what == "fischer-capped" && command == "kata-time_settings") {
-          double mainTime;
-          double increment;
-          double mainTimeLimit;
-          double maxTimePerMove;
-          TimeControls tc;
-          bool success = false;
-          try {
-            mainTime = parseTime(pieces,1,"main time");
-            increment = parseTime(pieces,2,"increment time");
-            mainTimeLimit = parseTimeAllowNegative(pieces,3,"main time limit");
-            maxTimePerMove = parseTimeAllowNegative(pieces,4,"max time per move");
-            if(mainTimeLimit < 0)
-              mainTimeLimit = TimeControls::MAX_USER_INPUT_TIME;
-            if(maxTimePerMove < 0)
-              maxTimePerMove = TimeControls::MAX_USER_INPUT_TIME;
-            tc = TimeControls::fischerCappedTime(mainTime,increment,mainTimeLimit,maxTimePerMove);
-            success = true;
-          }
-          catch(const StringError& e) {
-            responseIsError = true;
-            response = e.what();
-          }
-          if(success) {
-            setControllerTimeControls(tc);
-          }
-        }
-        else {
-          responseIsError = true;
-          if(command == "kata-time_settings")
-            response = "Expected 'none', 'absolute', 'byoyomi', 'canadian', 'fischer', or 'fischer-capped' as first argument for kata-time_settings";
-          else
-            response = "Expected 'none', 'absolute', 'byoyomi', or 'canadian' as first argument for kgs-time_settings";
-        }
+        reject(e.what());
       }
     }
 
@@ -3372,24 +2802,17 @@ int MainCmds::gtp(const vector<string>& args) {
          || !Global::tryStringToDouble(pieces[1],time)
          || !Global::tryStringToInt(pieces[2],stones)
          ) {
-        responseIsError = true;
-        response = "Expected player and float time and int stones for time_left but got '" + Global::concat(pieces," ") + "'";
+        badArguments("player and float time and int stones for time_left");
       }
       //Be slightly tolerant of negative time left
-      else if(isnan(time) || time < -10.0 || time > TimeControls::MAX_USER_INPUT_TIME) {
-        responseIsError = true;
-        response = "invalid time";
-      }
-      else if(stones < 0 || stones > 100000) {
-        responseIsError = true;
-        response = "invalid stones";
-      }
+      else if(isnan(time) || time < -10.0 || time > TimeControls::MAX_USER_INPUT_TIME)
+        reject("invalid time");
+      else if(stones < 0 || stones > 100000)
+        reject("invalid stones");
       else {
         TimeControls tc = pla == P_BLACK ? engine->bTimeControls : engine->wTimeControls;
-        if(stones > 0 && tc.originalNumPeriods <= 0) {
-          responseIsError = true;
-          response = "stones left in period is > 0 but the time control used does not have any overtime periods";
-        }
+        if(stones > 0 && tc.originalNumPeriods <= 0)
+          reject("stones left in period is > 0 but the time control used does not have any overtime periods");
         else {
           //Main time
           if(stones == 0) {
@@ -3439,53 +2862,39 @@ int MainCmds::gtp(const vector<string>& args) {
     else if(command == "play") {
       Player pla;
       Loc loc;
-      if(pieces.size() != 2) {
-        responseIsError = true;
-        response = "Expected two arguments for play but got '" + Global::concat(pieces," ") + "'";
-      }
-      else if(!PlayerIO::tryParsePlayer(pieces[0],pla)) {
-        responseIsError = true;
-        response = "Could not parse color: '" + pieces[0] + "'";
-      }
-      else if(!tryParseLoc(pieces[1],engine->bot->getRootBoard(),loc)) {
-        responseIsError = true;
-        response = "Could not parse vertex: '" + pieces[1] + "'";
-      }
+      if(pieces.size() != 2)
+        badArguments("two arguments for play");
+      else if(!PlayerIO::tryParsePlayer(pieces[0],pla))
+        reject("Could not parse color: '" + pieces[0] + "'");
+      else if(!tryParseLoc(pieces[1],engine->bot->getRootBoard(),loc))
+        reject("Could not parse vertex: '" + pieces[1] + "'");
       else {
-        bool suc = engine->play(loc,pla);
-        if(!suc) {
-          responseIsError = true;
-          response = "illegal move";
-        }
+        if(!engine->play(loc,pla))
+          reject("illegal move");
         maybeStartPondering = true;
       }
     }
 
     else if(command == "set_position") {
-      if(pieces.size() % 2 != 0) {
-        responseIsError = true;
-        response = "Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() % 2 != 0)
+        badArguments("a space-separated sequence of <COLOR> <VERTEX> pairs");
       else {
         vector<Move> initialStones;
         for(int i = 0; i<pieces.size(); i += 2) {
           Player pla;
           Loc loc;
           if(!PlayerIO::tryParsePlayer(pieces[i],pla)) {
-            responseIsError = true;
-            response = "Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "': ";
+            reject("Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "': ");
             response += "could not parse color: '" + pieces[i] + "'";
             break;
           }
           else if(!tryParseLoc(pieces[i+1],engine->bot->getRootBoard(),loc)) {
-            responseIsError = true;
-            response = "Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "': ";
+            reject("Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "': ");
             response += "could not parse vertex: '" + pieces[i+1] + "'";
             break;
           }
           else if(loc == Board::PASS_LOC) {
-            responseIsError = true;
-            response = "Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "': ";
+            reject("Expected a space-separated sequence of <COLOR> <VERTEX> pairs but got '" + Global::concat(pieces," ") + "': ");
             response += "could not parse vertex: '" + pieces[i+1] + "'";
             break;
           }
@@ -3493,22 +2902,16 @@ int MainCmds::gtp(const vector<string>& args) {
         }
         if(!responseIsError) {
           maybeSaveAvoidPatterns(false);
-          bool suc = engine->setPosition(initialStones);
-          if(!suc) {
-            responseIsError = true;
-            response = "Illegal stone placements - overlapping stones or stones with no liberties?";
-          }
+          if(!engine->setPosition(initialStones))
+            reject("Illegal stone placements - overlapping stones or stones with no liberties?");
           maybeStartPondering = false;
         }
       }
     }
 
     else if(command == "undo") {
-      bool suc = engine->undo();
-      if(!suc) {
-        responseIsError = true;
-        response = "cannot undo";
-      }
+      if(!engine->undo())
+        reject("cannot undo");
     }
 
     else if(
@@ -3518,57 +2921,15 @@ int MainCmds::gtp(const vector<string>& args) {
       command == "kata-search_cancellable" ||
       command == "kata-search_debug") {
       Player pla;
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected one argument for " + command + " but got '" + Global::concat(pieces," ") + "'";
-      }
-      else if(!PlayerIO::tryParsePlayer(pieces[0],pla)) {
-        responseIsError = true;
-        response = "Could not parse color: '" + pieces[0] + "'";
-      }
+      if(pieces.size() != 1)
+        badArguments("one argument for " + command);
+      else if(!PlayerIO::tryParsePlayer(pieces[0],pla))
+        reject("Could not parse color: '" + pieces[0] + "'");
       else {
         bool debug = command == "genmove_debug" || command == "kata-search_debug";
         bool playChosenMove = command == "genmove" || command == "genmove_debug";
 
-        GTPEngine::GenmoveArgs gargs;
-        gargs.searchFactorWhenWinningThreshold = searchFactorWhenWinningThreshold;
-        gargs.searchFactorWhenWinning = searchFactorWhenWinning;
-        gargs.cleanupBeforePass = cleanupBeforePass;
-        gargs.friendlyPass = friendlyPass;
-        gargs.ogsChatToStderr = ogsChatToStderr;
-        gargs.allowResignation = allowResignation;
-        gargs.resignThreshold = resignThreshold;
-        gargs.resignConsecTurns = resignConsecTurns;
-        gargs.resignMinScoreDifference = resignMinScoreDifference;
-        gargs.resignMinMovesPerBoardArea = resignMinMovesPerBoardArea;
-        gargs.logSearchInfo = logSearchInfo;
-        gargs.logSearchInfoForChosenMove = logSearchInfoForChosenMove;
-        gargs.logSearchTreeOptions = logSearchTreeOptions;
-        gargs.debug = debug;
-
-        if(command == "kata-search_cancellable") {
-          engine->genMoveCancellable(
-            pla,
-            logger,
-            gargs,
-            GTPEngine::AnalyzeArgs(),
-            printGTPResponse
-          );
-          suppressResponse = true; // genmove handles it manually by calling printGTPResponse
-          currentlyGenmoving = true; // so that any newline will interrupt us
-        }
-        else {
-          engine->genMove(
-            pla,
-            logger,
-            gargs,
-            GTPEngine::AnalyzeArgs(),
-            playChosenMove,
-            printGTPResponse,
-            maybeStartPondering
-          );
-          suppressResponse = true; // genmove handles it manually by calling printGTPResponse
-        }
+        runGenMove(pla,GTPEngine::AnalyzeArgs(),debug,playChosenMove,printGTPResponse);
       }
     }
 
@@ -3582,56 +2943,14 @@ int MainCmds::gtp(const vector<string>& args) {
       Player pla = engine->sideToMove();
       bool parseFailed = false;
       GTPEngine::AnalyzeArgs analyzeArgs = parseAnalyzeCommand(command, pieces, pla, parseFailed, engine);
-      if(parseFailed) {
-        responseIsError = true;
-        response = "Could not parse genmove_analyze arguments or arguments out of range: '" + Global::concat(pieces," ") + "'";
-      }
+      if(parseFailed)
+        reject("Could not parse genmove_analyze arguments or arguments out of range: '" + Global::concat(pieces," ") + "'");
       else {
-        bool debug = false;
         bool playChosenMove = command == "genmove_analyze" || command == "lz-genmove_analyze" || command == "kata-genmove_analyze";
 
-        GTPEngine::GenmoveArgs gargs;
-        gargs.searchFactorWhenWinningThreshold = searchFactorWhenWinningThreshold;
-        gargs.searchFactorWhenWinning = searchFactorWhenWinning;
-        gargs.cleanupBeforePass = cleanupBeforePass;
-        gargs.friendlyPass = friendlyPass;
-        gargs.ogsChatToStderr = ogsChatToStderr;
-        gargs.allowResignation = allowResignation;
-        gargs.resignThreshold = resignThreshold;
-        gargs.resignConsecTurns = resignConsecTurns;
-        gargs.resignMinScoreDifference = resignMinScoreDifference;
-        gargs.resignMinMovesPerBoardArea = resignMinMovesPerBoardArea;
-        gargs.logSearchInfo = logSearchInfo;
-        gargs.logSearchInfoForChosenMove = logSearchInfoForChosenMove;
-        gargs.logSearchTreeOptions = logSearchTreeOptions;
-        gargs.debug = debug;
-
-        //Make sure the "equals" for GTP is printed out prior to the first analyze line, regardless of thread racing
+        // Write the header before any analysis callback can emit a line.
         printGTPResponseHeader();
-
-        if(command == "kata-search_analyze_cancellable") {
-          engine->genMoveCancellable(
-            pla,
-            logger,
-            gargs,
-            analyzeArgs,
-            printGTPResponseNoHeader
-          );
-          suppressResponse = true; // genmove handles it manually by calling printGTPResponse
-          currentlyGenmoving = true; // so that any newline will interrupt us
-        }
-        else {
-          engine->genMove(
-            pla,
-            logger,
-            gargs,
-            analyzeArgs,
-            playChosenMove,
-            printGTPResponseNoHeader,
-            maybeStartPondering
-          );
-          suppressResponse = true; // genmove handles it manually by calling printGTPResponseNoHeader
-        }
+        runGenMove(pla,analyzeArgs,false,playChosenMove,printGTPResponseNoHeader);
       }
     }
 
@@ -3646,22 +2965,14 @@ int MainCmds::gtp(const vector<string>& args) {
 
     else if(command == "fixed_handicap") {
       int n;
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected one argument for fixed_handicap but got '" + Global::concat(pieces," ") + "'";
-      }
-      else if(!Global::tryStringToInt(pieces[0],n)) {
-        responseIsError = true;
-        response = "Could not parse number of handicap stones: '" + pieces[0] + "'";
-      }
-      else if(n < 2) {
-        responseIsError = true;
-        response = "Number of handicap stones less than 2: '" + pieces[0] + "'";
-      }
-      else if(!engine->bot->getRootBoard().isEmpty()) {
-        responseIsError = true;
-        response = "Board is not empty";
-      }
+      if(pieces.size() != 1)
+        badArguments("one argument for fixed_handicap");
+      else if(!Global::tryStringToInt(pieces[0],n))
+        reject("Could not parse number of handicap stones: '" + pieces[0] + "'");
+      else if(n < 2)
+        reject("Number of handicap stones less than 2: '" + pieces[0] + "'");
+      else if(!engine->bot->getRootBoard().isEmpty())
+        reject("Board is not empty");
       else {
         maybeSaveAvoidPatterns(false);
         engine->placeFixedHandicap(n,response,responseIsError);
@@ -3670,22 +2981,14 @@ int MainCmds::gtp(const vector<string>& args) {
 
     else if(command == "place_free_handicap") {
       int n;
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected one argument for place_free_handicap but got '" + Global::concat(pieces," ") + "'";
-      }
-      else if(!Global::tryStringToInt(pieces[0],n)) {
-        responseIsError = true;
-        response = "Could not parse number of handicap stones: '" + pieces[0] + "'";
-      }
-      else if(n < 2) {
-        responseIsError = true;
-        response = "Number of handicap stones less than 2: '" + pieces[0] + "'";
-      }
-      else if(!engine->bot->getRootBoard().isEmpty()) {
-        responseIsError = true;
-        response = "Board is not empty";
-      }
+      if(pieces.size() != 1)
+        badArguments("one argument for place_free_handicap");
+      else if(!Global::tryStringToInt(pieces[0],n))
+        reject("Could not parse number of handicap stones: '" + pieces[0] + "'");
+      else if(n < 2)
+        reject("Number of handicap stones less than 2: '" + pieces[0] + "'");
+      else if(!engine->bot->getRootBoard().isEmpty())
+        reject("Board is not empty");
       else {
         maybeSaveAvoidPatterns(false);
         engine->placeFreeHandicap(n,response,responseIsError,seedRand);
@@ -3693,10 +2996,8 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(command == "set_free_handicap") {
-      if(!engine->bot->getRootBoard().isEmpty()) {
-        responseIsError = true;
-        response = "Board is not empty";
-      }
+      if(!engine->bot->getRootBoard().isEmpty())
+        reject("Board is not empty");
       else {
         vector<Move> locs;
         int xSize = engine->bot->getRootBoard().x_size;
@@ -3704,19 +3005,15 @@ int MainCmds::gtp(const vector<string>& args) {
         Board board(xSize,ySize);
         for(int i = 0; i<pieces.size(); i++) {
           Loc loc;
-          bool suc = tryParseLoc(pieces[i],board,loc);
-          if(!suc || loc == Board::PASS_LOC) {
-            responseIsError = true;
-            response = "Invalid handicap location: " + pieces[i];
+          if(!(tryParseLoc(pieces[i],board,loc)) || loc == Board::PASS_LOC) {
+            reject("Invalid handicap location: " + pieces[i]);
             break;
           }
           locs.emplace_back(loc,P_BLACK);
         }
         if(!responseIsError) {
-          if(!board.setStonesFailIfNoLibs(locs)) {
-            responseIsError = true;
-            response = "Handicap placement is invalid";
-          }
+          if(!board.setStonesFailIfNoLibs(locs))
+            reject("Handicap placement is invalid");
           else {
             maybeSaveAvoidPatterns(false);
             Player pla = P_WHITE;
@@ -3747,10 +3044,8 @@ int MainCmds::gtp(const vector<string>& args) {
 
     else if(command == "final_status_list") {
       int statusMode = 0;
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected one argument for final_status_list but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 1)
+        badArguments("one argument for final_status_list");
       else {
         if(pieces[0] == "alive")
           statusMode = 0;
@@ -3759,8 +3054,7 @@ int MainCmds::gtp(const vector<string>& args) {
         else if(pieces[0] == "dead")
           statusMode = 2;
         else {
-          responseIsError = true;
-          response = "Argument to final_status_list must be 'alive' or 'seki' or 'dead'";
+          reject("Argument to final_status_list must be 'alive' or 'seki' or 'dead'");
           statusMode = 3;
         }
 
@@ -3770,22 +3064,16 @@ int MainCmds::gtp(const vector<string>& args) {
           vector<Loc> locsToReport;
 
           if(statusMode == 0) {
-            for(int y = 0; y<board.y_size; y++) {
-              for(int x = 0; x<board.x_size; x++) {
-                Loc loc = Location::getLoc(x,y,board.x_size);
-                if(board.colors[loc] != C_EMPTY && isAlive[loc])
-                  locsToReport.push_back(loc);
-              }
-            }
+            Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+              if(board.colors[loc] != C_EMPTY && isAlive[loc])
+                locsToReport.push_back(loc);
+            });
           }
           if(statusMode == 2) {
-            for(int y = 0; y<board.y_size; y++) {
-              for(int x = 0; x<board.x_size; x++) {
-                Loc loc = Location::getLoc(x,y,board.x_size);
-                if(board.colors[loc] != C_EMPTY && !isAlive[loc])
-                  locsToReport.push_back(loc);
-              }
-            }
+            Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+              if(board.colors[loc] != C_EMPTY && !isAlive[loc])
+                locsToReport.push_back(loc);
+            });
           }
 
           response = "";
@@ -3800,10 +3088,8 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(command == "loadsgf") {
-      if(pieces.size() != 1 && pieces.size() != 2) {
-        responseIsError = true;
-        response = "Expected one or two arguments for loadsgf but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 1 && pieces.size() != 2)
+        badArguments("one or two arguments for loadsgf");
       else {
         string filename = pieces[0];
         bool parseFailed = false;
@@ -3818,10 +3104,8 @@ int MainCmds::gtp(const vector<string>& args) {
             moveNumberSpecified = true;
           }
         }
-        if(parseFailed) {
-          responseIsError = true;
-          response = "Invalid value for moveNumber for loadsgf";
-        }
+        if(parseFailed)
+          reject("Invalid value for moveNumber for loadsgf");
         else {
           Board sgfInitialBoard;
           Player sgfInitialNextPla;
@@ -3836,8 +3120,7 @@ int MainCmds::gtp(const vector<string>& args) {
           try {
             sgf = CompactSgf::loadFile(filename);
 
-            if(sgf->moves.size() > 0x3FFFFFFF)
-              throw StringError("Sgf has too many moves");
+            StringError::raiseIf(sgf->moves.size() > 0x3FFFFFFF, "Sgf has too many moves");
             if(!moveNumberSpecified || moveNumber > sgf->moves.size())
               moveNumber = (int)sgf->moves.size();
 
@@ -3892,8 +3175,7 @@ int MainCmds::gtp(const vector<string>& args) {
             //The shared sgf reader takes the first player from the first move. GTP keeps PL when the sgf gives it, so
             //that a game whose first move was out of turn, as printsgf writes it, loads back the same.
             {
-              const Color plPlayer = sgf->rootNode.getPLSpecifiedColor();
-              if(plPlayer == P_BLACK || plPlayer == P_WHITE)
+              if(const Color plPlayer = sgf->rootNode.getPLSpecifiedColor(); plPlayer == P_BLACK || plPlayer == P_WHITE)
                 sgfRecord.initialPla = plPlayer;
             }
             sgfRecord.initialTurnNumber = sgfInitialBoard.numStonesOnBoard(); //Should give more accurate temperaure and time control behavior
@@ -3906,13 +3188,11 @@ int MainCmds::gtp(const vector<string>& args) {
           }
           catch(const StringError& err) {
             sgf = nullptr;
-            responseIsError = true;
-            response = "Could not load sgf: " + string(err.what());
+            reject("Could not load sgf: " + string(err.what()));
           }
           catch(...) {
             sgf = nullptr;
-            responseIsError = true;
-            response = "Cannot load file";
+            reject("Cannot load file");
           }
 
           if(sgfParseSuccess) {
@@ -3955,10 +3235,8 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(command == "printsgf") {
-      if(pieces.size() != 0 && pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected zero or one argument for print but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 0 && pieces.size() != 1)
+        badArguments("zero or one argument for print");
       else {
         auto writeSgfToStream = [&](ostream& out) {
           double overrideFinalScore = std::numeric_limits<double>::quiet_NaN();
@@ -3984,8 +3262,7 @@ int MainCmds::gtp(const vector<string>& args) {
             response = "";
           }
           else {
-            responseIsError = true;
-            response = "Could not open or write to file: " + pieces[0];
+            reject("Could not open or write to file: " + pieces[0]);
           }
         }
       }
@@ -3996,10 +3273,8 @@ int MainCmds::gtp(const vector<string>& args) {
       bool parseFailed = false;
       GTPEngine::AnalyzeArgs analyzeArgs = parseAnalyzeCommand(command, pieces, pla, parseFailed, engine);
 
-      if(parseFailed) {
-        responseIsError = true;
-        response = "Could not parse analyze arguments or arguments out of range: '" + Global::concat(pieces," ") + "'";
-      }
+      if(parseFailed)
+        reject("Could not parse analyze arguments or arguments out of range: '" + Global::concat(pieces," ") + "'");
       else {
         //Make sure the "equals" for GTP is printed out prior to the first analyze line, regardless of thread racing
         printGTPResponseHeader();
@@ -4012,46 +3287,23 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
-    else if(command == "kata-raw-nn") {
+    else if(command == "kata-raw-nn" || command == "kata-raw-human-nn") {
+      const bool human = command == "kata-raw-human-nn";
       int whichSymmetry = NNInputs::SYMMETRY_ALL;
       Player pla = engine->bot->getRootPla();
       double policyOptimism = engine->getGenmoveParams().rootPolicyOptimism;
       string error;
-      bool parsed = parseRawNNArgs(pieces, true, pla, whichSymmetry, policyOptimism, error);
-      if(!parsed) {
-        responseIsError = true;
-        response = error + " for kata-raw-nn (expected an optional color, a symmetry 'all' or index [0-7], and an optional optimism [0-1])";
+      if(!parseRawNNArgs(pieces,!human,pla,whichSymmetry,policyOptimism,error)) {
+        reject(error + (human
+          ? " for kata-raw-human-nn (expected an optional color followed by a symmetry 'all' or index [0-7])"
+          : " for kata-raw-nn (expected an optional color, a symmetry 'all' or index [0-7], and an optional optimism [0-1])"));
       }
-      else {
-        const bool useHumanModel = false;
-        response = engine->rawNN(whichSymmetry, policyOptimism, useHumanModel, pla);
-      }
-    }
-
-    else if(command == "kata-raw-human-nn") {
-      int whichSymmetry = NNInputs::SYMMETRY_ALL;
-      Player pla = engine->bot->getRootPla();
-      double policyOptimism = engine->getGenmoveParams().rootPolicyOptimism;
-      string error;
-      bool parsed = parseRawNNArgs(pieces, false, pla, whichSymmetry, policyOptimism, error);
-      if(!parsed) {
-        responseIsError = true;
-        response = error + " for kata-raw-human-nn (expected an optional color followed by a symmetry 'all' or index [0-7])";
-      }
-      else {
-        if(engine->humanEval == NULL) {
-          responseIsError = true;
-          response = "Cannot run kata-raw-human-nn, -human-model was not provided";
-        }
-        else if(!(engine->getGenmoveParams().humanSLProfile.initialized || !engine->humanEval->requiresSGFMetadata())) {
-          responseIsError = true;
-          response = "Cannot run kata-raw-human-nn, humanSLProfile parameter was not set";
-        }
-        else {
-          const bool useHumanModel = true;
-          response = engine->rawNN(whichSymmetry, policyOptimism, useHumanModel, pla);
-        }
-      }
+      else if(human && engine->humanEval == nullptr)
+        reject("Cannot run kata-raw-human-nn, -human-model was not provided");
+      else if(human && !engine->getGenmoveParams().humanSLProfile.initialized && engine->humanEval->requiresSGFMetadata())
+        reject("Cannot run kata-raw-human-nn, humanSLProfile parameter was not set");
+      else
+        response = engine->rawNN(whichSymmetry,policyOptimism,human,pla);
     }
 
     else if(command == "debug_moves") {
@@ -4072,10 +3324,8 @@ int MainCmds::gtp(const vector<string>& args) {
         if(printBranch.length() > 0)
           options = options.onlyBranch(engine->bot->getRootBoard(),printBranch);
       }
-      catch(const StringError& e) {
-        (void)e;
-        responseIsError = true;
-        response = "Invalid move sequence";
+      catch(const StringError& /*e*/) {
+        reject("Invalid move sequence");
       }
       if(!responseIsError) {
         Search* search = engine->bot->getSearchStopAndWait();
@@ -4086,8 +3336,7 @@ int MainCmds::gtp(const vector<string>& args) {
         BoardHistory hist = engine->bot->getRootHist();
         bool allLegal = true;
         for(Loc loc: options.branch_) {
-          bool suc = hist.makeBoardMoveTolerant(board, loc, pla, false);
-          if(!suc) {
+          if(!hist.makeBoardMoveTolerant(board, loc, pla, false)) {
             allLegal = false;
             break;
           }
@@ -4110,16 +3359,12 @@ int MainCmds::gtp(const vector<string>& args) {
     else if(command == "kata-benchmark") {
       bool parsed = false;
       int64_t numVisits = 0;
-      if(pieces.size() != 1) {
-        responseIsError = true;
-        response = "Expected one argument for kata-benchmark but got '" + Global::concat(pieces," ") + "'";
-      }
+      if(pieces.size() != 1)
+        badArguments("one argument for kata-benchmark");
       else {
         bool suc = Global::tryStringToInt64(pieces[0],numVisits);
-        if(!suc || numVisits < 1) {
-          responseIsError = true;
-          response = "Could not parse number of visits, expected a positive integer: " + pieces[0];
-        }
+        if(!suc || numVisits < 1)
+          reject("Could not parse number of visits, expected a positive integer: " + pieces[0]);
         else {
           parsed = true;
         }
@@ -4131,10 +3376,8 @@ int MainCmds::gtp(const vector<string>& args) {
         int boardSizeX = engine->bot->getRootBoard().x_size;
         int boardSizeY = engine->bot->getRootBoard().y_size;
         if(boardSizeX != boardSizeY) {
-          responseIsError = true;
-          response =
-            "Current board size is " + Global::intToString(boardSizeX) + "x" + Global::intToString(boardSizeY) +
-            ", no built-in benchmarks for rectangular boards";
+          reject("Current board size is " + Global::intToString(boardSizeX) + "x" + Global::intToString(boardSizeY) +
+            ", no built-in benchmarks for rectangular boards");
         }
         else {
           std::unique_ptr<CompactSgf> sgf = nullptr;
@@ -4143,8 +3386,7 @@ int MainCmds::gtp(const vector<string>& args) {
             sgf = CompactSgf::parse(sgfData);
           }
           catch(const StringError& e) {
-            responseIsError = true;
-            response = e.what();
+            reject(e.what());
           }
           if(sgf != nullptr) {
             const PlayUtils::BenchmarkResults* baseline = NULL;
@@ -4170,8 +3412,7 @@ int MainCmds::gtp(const vector<string>& args) {
               (void)results;
             }
             catch(const StringError& e) {
-              responseIsError = true;
-              response = e.what();
+              reject(e.what());
               sgf = nullptr;
             }
             if(sgf != nullptr) {
@@ -4191,8 +3432,7 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else {
-      responseIsError = true;
-      response = "unknown command";
+      reject("unknown command");
     }
 
     if(!suppressResponse)
@@ -4202,7 +3442,7 @@ int MainCmds::gtp(const vector<string>& args) {
       break;
 
     if(maybeStartPondering && ponderingEnabled)
-      engine->ponder(searchFactorWhenWinningThreshold,searchFactorWhenWinning);
+      engine->ponder(moveSettings.searchFactorWhenWinningThreshold,moveSettings.searchFactorWhenWinning);
 
   } //Close read loop
 
@@ -4216,7 +3456,6 @@ int MainCmds::gtp(const vector<string>& args) {
     currentlyGenmoving = false;
     engine->stopAndWait();
   }
-
 
   maybeSaveAvoidPatterns(true);
   delete engine;

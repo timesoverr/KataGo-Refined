@@ -2,7 +2,8 @@
 #include "../book/book.h"
 
 #include <fstream>
-#include <thread>
+#include <optional>
+#include "../core/parallel.h"
 #include "../core/makedir.h"
 #include "../core/test.h"
 #include "../core/fancymath.h"
@@ -107,10 +108,6 @@ std::ostream& operator<<(std::ostream& out, const BookHash& other)
   return out;
 }
 
-std::string BookHash::toString() const {
-  return stateHash.toString() + historyHash.toString();
-}
-
 BookHash BookHash::ofString(const string& s) {
   if(s.size() != 64)
     throw IOError("Could not parse as BookHash: " + s);
@@ -122,12 +119,9 @@ BookHash BookHash::ofString(const string& s) {
 // Just to fill out the extra 128 bits we have with another independent zobrist
 static Hash128 getExtraPosHash(const Board& board) {
   Hash128 hash;
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      hash ^= Board::ZOBRIST_BOARD_HASH2[loc][board.colors[loc]];
-    }
-  }
+  Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+    hash ^= Board::ZOBRIST_BOARD_HASH2[loc][board.colors[loc]];
+  });
   return hash;
 }
 
@@ -217,12 +211,9 @@ void BookHash::getHashAndSymmetry(const BoardHistory& hist, int repBound, BookHa
   }
 }
 
-double BookValues::getAdjustedWinLossError(const Rules& rules) const {
-  (void)rules;
+double BookValues::getAdjustedWinLossError(const Rules& /*rules*/) const {
   // Handle the problem where old model versions don't support error estimates and just treat as no error.
-  if(winLossError < 0)
-    return 0;
-  return winLossError;
+  return winLossError < 0 ? 0 : winLossError;
 }
 
 double BookValues::getAdjustedScoreError(const Rules& rules) const {
@@ -245,27 +236,15 @@ double BookValues::getAdjustedScoreError(const Rules& rules) const {
   }
 }
 
-
 // -----------------------------------------------------------------------------------------------------------
 
-BookMove::BookMove()
-  :move(Board::NULL_LOC),
-   symmetryToAlign(0),
-   hash(),
-   rawPolicy(0.0),
-   costFromRoot(0.0),
-   isWLPV(false),
-   biggestWLCostFromRoot(0.0)
-{}
+BookMove::BookMove() = default;
 
 BookMove::BookMove(Loc mv, int s, const BookHash& h, double rp)
   :move(mv),
    symmetryToAlign(s),
    hash(h),
-   rawPolicy(rp),
-   costFromRoot(0.0),
-   isWLPV(false),
-   biggestWLCostFromRoot(0.0)
+   rawPolicy(rp)
 {}
 
 BookMove BookMove::getSymBookMove(int symmetry, int xSize, int ySize) const {
@@ -287,30 +266,14 @@ BookMove BookMove::getSymBookMove(int symmetry, int xSize, int ySize) const {
 
 // -----------------------------------------------------------------------------------------------------------
 
-
 BookNode::BookNode(const BookHash& h, Book* b, Player p, const vector<int>& syms)
   :hash(h),
    book(b),
    pla(p),
-   symmetries(syms),
-   thisValuesNotInBook(),
-   canExpand(true),
-   canReExpand(true),
-   moves(),
-   parents(),
-   bestParentIdx(0),
-   recursiveValues(),
-   minDepthFromRoot(0),
-   minCostFromRoot(0),
-   thisNodeExpansionCost(0),
-   minCostFromRootWLPV(0),
-   expansionIsWLPV(false),
-   biggestWLCostFromRoot(0),
-   visitedFlag(0)
+   symmetries(syms)
 {}
 
-BookNode::~BookNode() {
-}
+BookNode::~BookNode() = default;
 
 void BookNode::corruptRecursiveValuesOnlyForTesting(Rand& rand) {
   recursiveValues.winLossValue = rand.nextDouble(-1, 1);
@@ -383,13 +346,6 @@ ConstSymBookNode& ConstSymBookNode::operator=(const SymBookNode& other) {
   return *this;
 }
 
-bool SymBookNode::isNull() const {
-  return node == nullptr;
-}
-bool ConstSymBookNode::isNull() const {
-  return node == nullptr;
-}
-
 SymBookNode SymBookNode::applySymmetry(int symmetry) const {
   // symmetry is the map from thisspace -> retspace
   // symmetryOfNode is the map from nodespace -> thisspace
@@ -398,20 +354,6 @@ SymBookNode SymBookNode::applySymmetry(int symmetry) const {
 }
 ConstSymBookNode ConstSymBookNode::applySymmetry(int symmetry) const {
   return ConstSymBookNode(node,SymmetryHelpers::compose(symmetryOfNode,symmetry));
-}
-
-Player SymBookNode::pla() const {
-  return node->pla;
-}
-Player ConstSymBookNode::pla() const {
-  return node->pla;
-}
-
-BookHash SymBookNode::hash() const {
-  return node->hash;
-}
-BookHash ConstSymBookNode::hash() const {
-  return node->hash;
 }
 
 vector<int> SymBookNode::getSymmetries() const {
@@ -428,7 +370,6 @@ vector<int> ConstSymBookNode::getSymmetries() const {
     symmetries.push_back(SymmetryHelpers::compose(invSymmetryOfNode, symmetry, symmetryOfNode));
   return symmetries;
 }
-
 
 bool SymBookNode::isMoveInBook(Loc move) const {
   return ConstSymBookNode(*this).isMoveInBook(move);
@@ -506,7 +447,6 @@ bool ConstSymBookNode::canReExpand() const {
   assert(node != nullptr);
   return node->canReExpand;
 }
-
 
 const RecursiveBookValues& SymBookNode::recursiveValues() const {
   assert(node != nullptr);
@@ -662,8 +602,7 @@ SymBookNode SymBookNode::playAndAddMove(Board& board, BoardHistory& hist, Loc mo
     int symX = Location::getX(symLoc,xSize);
     int symY = Location::getY(symLoc,xSize);
     int bestX = Location::getX(bestLoc,xSize);
-    int bestY = Location::getY(bestLoc,xSize);
-    if(symX > bestX || (symX == bestX && symY < bestY)) {
+    if(int bestY = Location::getY(bestLoc,xSize); symX > bestX || (symX == bestX && symY < bestY)) {
       bestLoc = symLoc;
       bestSymmetry = symmetry;
     }
@@ -795,81 +734,79 @@ static double invSigmoid(double proportion) {
   if(proportion <= 0.0)
     return -std::numeric_limits<double>::infinity();
   double d = 1.0/proportion - 1.0;
-  if(d <= 0.0)
-    return std::numeric_limits<double>::infinity();
-  return -log(d);
+  return d <= 0.0 ? std::numeric_limits<double>::infinity() : -log(d);
 }
 static double sigmoid(double x) {
   if(x >= 50.0)
     return 1.0;
-  if(x <= -50.0)
-    return 0.0;
-  return 1.0 / (1.0 + exp(-x));
+  return x <= -50.0 ? 0.0 : 1.0 / (1.0 + exp(-x));
+}
+
+namespace {
+using B = BookParams;
+struct BookSetting {
+  const char* key;
+  double BookParams::*member;
+  double min;
+  double max;
+  std::optional<double> configDefault;
+  std::optional<double> legacyBookDefault;
+};
+// Configuration and old books intentionally have different fallback values.
+// Keep iteration order stable to preserve which error is reported first.
+constexpr auto required = std::nullopt;
+constexpr BookSetting bookSettings[] = {
+#define KG_BOOK_FIELD(name, init, low, high, cfg, legacy) {#name, &B::name, low, high, cfg, legacy},
+#include "bookparams.inc"
+#undef KG_BOOK_FIELD
+};
+}
+
+std::vector<BookParams::Comparison> BookParams::compareWithBook(const BookParams& book) const {
+  std::vector<Comparison> comparisons;
+  for(const auto& opt : bookSettings)
+    comparisons.push_back({opt.key,this->*opt.member,book.*opt.member});
+  return comparisons;
 }
 
 BookParams BookParams::loadFromCfg(ConfigParser& cfg, int64_t maxVisits, int64_t maxVisitsForLeaves) {
   BookParams cfgParams;
-  cfgParams.errorFactor = cfg.getDouble("errorFactor",0.01,100.0);
-  cfgParams.costPerMove = cfg.getDouble("costPerMove",0.0,1000000.0);
-  cfgParams.costPerUCBWinLossLoss = cfg.getDouble("costPerUCBWinLossLoss",0.0,1000000.0);
-  cfgParams.costPerUCBWinLossLossPow3 = cfg.getDouble("costPerUCBWinLossLossPow3",0.0,1000000.0);
-  cfgParams.costPerUCBWinLossLossPow7 = cfg.getDouble("costPerUCBWinLossLossPow7",0.0,1000000.0);
-  cfgParams.costPerUCBScoreLoss = cfg.getDouble("costPerUCBScoreLoss",0.0,1000000.0);
-  cfgParams.costPerLogPolicy = cfg.getDouble("costPerLogPolicy",0.0,1000000.0);
-  cfgParams.costPerMovesExpanded = cfg.getDouble("costPerMovesExpanded",0.0,1000000.0);
-  cfgParams.costPerSquaredMovesExpanded = cfg.getDouble("costPerSquaredMovesExpanded",0.0,1000000.0);
-  cfgParams.costWhenPassFavored = cfg.getDouble("costWhenPassFavored",0.0,1000000.0);
-  cfgParams.bonusPerWinLossError = cfg.getDouble("bonusPerWinLossError",0.0,1000000.0);
-  cfgParams.bonusPerScoreError = cfg.getDouble("bonusPerScoreError",0.0,1000000.0);
-  cfgParams.bonusPerSharpScoreDiscrepancy = cfg.getDouble("bonusPerSharpScoreDiscrepancy",0.0,1000000.0);
-  cfgParams.bonusPerExcessUnexpandedPolicy = cfg.getDouble("bonusPerExcessUnexpandedPolicy",0.0,1000000.0);
-  cfgParams.bonusPerUnexpandedBestWinLoss = cfg.getDouble("bonusPerUnexpandedBestWinLoss",0.0,1000000.0);
-  cfgParams.bonusForWLPV1 = cfg.contains("bonusForWLPV1") ? cfg.getDouble("bonusForWLPV1",0.0,1000000.0) : 0.0;
-  cfgParams.bonusForWLPV2 = cfg.contains("bonusForWLPV2") ? cfg.getDouble("bonusForWLPV2",0.0,1000000.0) : 0.0;
-  cfgParams.bonusForWLPVFinalProp = cfg.contains("bonusForWLPVFinalProp") ? cfg.getDouble("bonusForWLPVFinalProp",0.0,1.0) : 0.5;
-  cfgParams.bonusForBiggestWLCost = cfg.contains("bonusForBiggestWLCost") ? cfg.getDouble("bonusForBiggestWLCost",0.0,1.0) : 0.0;
-  cfgParams.bonusBehindInVisitsScale = cfg.contains("bonusBehindInVisitsScale") ? cfg.getDouble("bonusBehindInVisitsScale",0.0,1000000.0) : 0.0;
-  cfgParams.scoreLossCap = cfg.getDouble("scoreLossCap",0.0,1000000.0);
-  cfgParams.earlyBookCostReductionFactor = cfg.contains("earlyBookCostReductionFactor") ? cfg.getDouble("earlyBookCostReductionFactor",0.0,1.0) : 0.0;
-  cfgParams.earlyBookCostReductionLambda = cfg.contains("earlyBookCostReductionLambda") ? cfg.getDouble("earlyBookCostReductionLambda",0.0,1.0) : 0.5;
-  cfgParams.utilityPerScore = cfg.getDouble("utilityPerScore",0.0,1000000.0);
-  cfgParams.policyBoostSoftUtilityScale = cfg.getDouble("policyBoostSoftUtilityScale",0.0,1000000.0);
-  cfgParams.utilityPerPolicyForSorting = cfg.getDouble("utilityPerPolicyForSorting",0.0,1000000.0);
-  cfgParams.adjustedVisitsWLScale = cfg.contains("adjustedVisitsWLScale") ? cfg.getDouble("adjustedVisitsWLScale",0.0,1000000.0) : 0.05;
-  cfgParams.maxVisitsForReExpansion = cfg.contains("maxVisitsForReExpansion") ? cfg.getDouble("maxVisitsForReExpansion",0.0,1e50) : 0.0;
-  cfgParams.visitsScale = cfg.contains("visitsScale") ? cfg.getDouble("visitsScale") : (maxVisits + 1) / 2;
-  cfgParams.visitsScaleLeaves = cfg.contains("visitsScaleLeaves") ? cfg.getDouble("visitsScaleLeaves") : maxVisitsForLeaves;
-  cfgParams.sharpScoreOutlierCap = cfg.getDouble("sharpScoreOutlierCap",0.0,1000000.0);
+  for(const auto& opt: bookSettings) {
+    double& value = cfgParams.*opt.member;
+    if(opt.member == &BookParams::visitsScale)
+      value = cfg.contains(opt.key) ? cfg.getDouble(opt.key) : (maxVisits+1) / 2;
+    else if(opt.member == &BookParams::visitsScaleLeaves)
+      value = cfg.contains(opt.key) ? cfg.getDouble(opt.key) : maxVisitsForLeaves;
+    else if(opt.configDefault)
+      value = cfg.getDoubleOr(opt.key,opt.min,opt.max,*opt.configDefault);
+    else
+      value = cfg.getDouble(opt.key,opt.min,opt.max);
+  }
   return cfgParams;
 }
 
 void BookParams::randomizeParams(Rand& rand, double stdev) {
-  errorFactor *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  costPerMove *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  costPerUCBWinLossLoss *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  costPerUCBWinLossLossPow3 *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  costPerUCBWinLossLossPow7 *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  costPerUCBScoreLoss *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  costPerLogPolicy *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  costPerMovesExpanded *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  costPerSquaredMovesExpanded *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  bonusPerWinLossError *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  bonusPerScoreError *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  bonusPerSharpScoreDiscrepancy *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  bonusPerExcessUnexpandedPolicy *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  bonusPerUnexpandedBestWinLoss *= exp(stdev * rand.nextGaussianTruncated(3.0));
-  bonusBehindInVisitsScale *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-
-  //The WLPV bonuses are nonnegative scales, so they vary multiplicatively like the other bonuses. The parameters
-  //below them are proportions from 0 to 1, so they vary in logit space to stay within that range.
-  bonusForWLPV1 *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  bonusForWLPV2 *= exp(0.5 * stdev * rand.nextGaussianTruncated(3.0));
-  bonusForWLPVFinalProp = sigmoid(invSigmoid(bonusForWLPVFinalProp) + stdev*rand.nextGaussianTruncated(3.0));
-  bonusForBiggestWLCost = sigmoid(invSigmoid(bonusForBiggestWLCost) + 0.5*stdev*rand.nextGaussianTruncated(3.0));
-  earlyBookCostReductionFactor = sigmoid(invSigmoid(earlyBookCostReductionFactor) + 0.5*stdev*rand.nextGaussianTruncated(3.0));
-  earlyBookCostReductionLambda = sigmoid(invSigmoid(earlyBookCostReductionLambda) + 0.5*stdev*rand.nextGaussianTruncated(3.0));
+  // Keep the original draw order. Costs use positive multipliers; bounded
+  // proportions vary in logit space.
+  auto scale = [&](double sigma, std::initializer_list<double*> values) {
+    for(double* value: values)
+      *value *= exp(sigma * rand.nextGaussianTruncated(3.0));
+  };
+  const double half = 0.5 * stdev;
+  scale(half,{&errorFactor,&costPerMove});
+  scale(stdev,{&costPerUCBWinLossLoss,&costPerUCBWinLossLossPow3,&costPerUCBWinLossLossPow7,
+               &costPerUCBScoreLoss,&costPerLogPolicy,&costPerMovesExpanded,&costPerSquaredMovesExpanded});
+  scale(half,{&bonusPerWinLossError,&bonusPerScoreError,&bonusPerSharpScoreDiscrepancy});
+  scale(stdev,{&bonusPerExcessUnexpandedPolicy,&bonusPerUnexpandedBestWinLoss});
+  scale(half,{&bonusBehindInVisitsScale,&bonusForWLPV1,&bonusForWLPV2});
+  auto adjust = [&](double& p, double sigma) {
+    p = sigmoid(invSigmoid(p) + sigma * rand.nextGaussianTruncated(3.0));
+  };
+  adjust(bonusForWLPVFinalProp,stdev);
+  adjust(bonusForBiggestWLCost,half);
+  adjust(earlyBookCostReductionFactor,half);
+  adjust(earlyBookCostReductionLambda,half);
 }
-
 
 Book::Book(
   int bversion,
@@ -879,18 +816,15 @@ Book::Book(
   int rb,
   const BoardHistoryModes& hModes,
   BookParams bp
-) : bookVersion(bversion),
-    initialBoard(b),
-    initialRules(r),
-    initialPla(p),
-    repBound(rb),
-    historyModes(hModes),
-    params(bp),
-    initialSymmetry(0),
-    root(nullptr),
-    nodes(),
-    nodeIdxMapsByHash(nullptr),
-    nextVisitedDoneValue(1)
+)
+  :bookVersion(bversion),
+   initialBoard(b),
+   initialRules(r),
+   initialPla(p),
+   repBound(rb),
+   historyModes(hModes),
+   params(bp),
+   nodes()
 {
   //Older binaries silently mis-hash flagged books rather than erroring, so a book flagged with a
   //mode must use at least the version that introduced that mode, which those binaries reject.
@@ -912,8 +846,7 @@ Book::Book(
   int symmetryToAlign;
   vector<int> rootSymmetries;
 
-  int initialEncorePhase = 0;
-  BoardHistory initialHist(initialBoard, initialPla, initialRules, initialEncorePhase, historyModes);
+  BoardHistory initialHist(initialBoard, initialPla, initialRules, /*initialEncorePhase=*/0, historyModes);
   BookHash::getHashAndSymmetry(initialHist, repBound, rootHash, symmetryToAlign, rootSymmetries, bookVersion);
 
   initialSymmetry = symmetryToAlign;
@@ -928,16 +861,8 @@ Book::~Book() {
   delete[] nodeIdxMapsByHash;
 }
 
-BoardHistory Book::getInitialHist() const {
-  return getInitialHist(0);
-}
 BoardHistory Book::getInitialHist(int symmetry) const {
-  int initialEncorePhase = 0;
-  return BoardHistory(SymmetryHelpers::getSymBoard(initialBoard,symmetry), initialPla, initialRules, initialEncorePhase, historyModes);
-}
-
-size_t Book::size() const {
-  return nodes.size();
+  return BoardHistory(SymmetryHelpers::getSymBoard(initialBoard,symmetry), initialPla, initialRules, /*initialEncorePhase=*/0, historyModes);
 }
 
 const BookParams& Book::getParams() const { return params; }
@@ -950,7 +875,6 @@ std::map<BookHash,double> Book::getVisitsRequiredByHash() const { return visitsR
 void Book::setVisitsRequiredByHash(const std::map<BookHash,double>& d) { visitsRequiredByHash = d; }
 std::map<BookHash,int> Book::getBranchRequiredByHash() const { return branchRequiredByHash; }
 void Book::setBranchRequiredByHash(const std::map<BookHash,int>& d) { branchRequiredByHash = d; }
-
 
 SymBookNode Book::getRoot() {
   // Invert because SymBookNode needs map from node space -> initial space, but initialSymmetry is map initial space -> node space.
@@ -979,309 +903,86 @@ ConstSymBookNode Book::get(const BoardHistory& hist) const {
   return node;
 }
 
-void Book::recompute(const vector<SymBookNode>& newAndChangedNodes) {
-  // Walk up from all changed nodes and mark all parents dirty recursively.
-  std::set<BookHash> dirtyNodes;
-  std::function<DFSAction(BookNode*)> markDirty = [&dirtyNodes](const BookNode* node) {
-    // cout << "Mark dirty " << node->hash << " " << node << endl;
-    if(contains(dirtyNodes, node->hash))
-      return DFSAction::skip;
-    dirtyNodes.insert(node->hash);
-    return DFSAction::recurse;
-  };
-  for(SymBookNode node: newAndChangedNodes) {
-    reverseDepthFirstSearchWithPostF(node.node, markDirty, std::function<void(BookNode*)>(nullptr), nextVisitedDoneValue++);
-  }
-
-  // Walk down through all dirty nodes recomputing values
-  bool allDirty = false;
-  iterateDirtyNodesPostOrder(
-    dirtyNodes,
-    allDirty,
-    [this](BookNode* node) {
-      recomputeNodeValues(node);
-    },
-    NULL,
-    nextVisitedDoneValue++
-  );
-
-  // Walk down through entire book, recomputing costs.
-  iterateEntireBookPreOrder(
-    [this](BookNode* node) {
-      recomputeNodeCost(node);
-    },
-    NULL,
-    nextVisitedDoneValue++
-  );
+void Book::recompute(const vector<SymBookNode>& nodesToUpdate) {
+  recomputeInternal(&nodesToUpdate,nullptr,1);
 }
 
 void Book::recomputeEverything() {
-  // Walk down through all nodes recomputing values
-  bool allDirty = true;
-  iterateDirtyNodesPostOrder(
-    std::set<BookHash>(),
-    allDirty,
-    [this](BookNode* node) {
-      recomputeNodeValues(node);
-    },
-    NULL,
-    nextVisitedDoneValue++
-  );
-
-  // Walk down through entire book, recomputing costs.
-  iterateEntireBookPreOrder(
-    [this](BookNode* node) {
-      recomputeNodeCost(node);
-    },
-    NULL,
-    nextVisitedDoneValue++
-  );
+  recomputeInternal(nullptr,nullptr,1);
 }
 
-void Book::recomputeMultiThreaded(const std::vector<SymBookNode>& newAndChangedNodes, MutexPool& mutexPool, int numThreads) {
-  // Mark all dirty nodes
-  std::set<BookHash> dirtyNodes;
-  std::function<DFSAction(BookNode*)> markDirty = [&dirtyNodes](const BookNode* node) {
-    if(contains(dirtyNodes, node->hash))
-      return DFSAction::skip;
-    dirtyNodes.insert(node->hash);
-    return DFSAction::recurse;
+void Book::recomputeMultiThreaded(const vector<SymBookNode>& nodesToUpdate, MutexPool& pool, int numThreads) {
+  recomputeInternal(&nodesToUpdate,&pool,numThreads);
+}
+
+void Book::recomputeEverythingMultiThreaded(MutexPool& pool, int numThreads) {
+  recomputeInternal(nullptr,&pool,numThreads);
+}
+
+// A null update list means every node. An empty list still recomputes costs,
+// but marks no values dirty. A null mutex pool preserves deterministic DFS.
+void Book::recomputeInternal(const vector<SymBookNode>* changed, MutexPool* pool, int numThreads) {
+  std::set<BookHash> dirty;
+  if(changed != nullptr) {
+    auto mark = [&](BookNode* node) {
+      return dirty.insert(node->hash).second ? DFSAction::recurse : DFSAction::skip;
+    };
+    for(const SymBookNode& node: *changed)
+      reverseDepthFirstSearchWithPostF(node.node,mark,nullptr,nextVisitedDoneValue++);
+  }
+
+  auto update = [&](BookNode* node, bool costs) {
+    auto compute = [&]() {
+      if(costs)
+        recomputeNodeCost(node);
+      else
+        recomputeNodeValues(node);
+    };
+    if(pool == nullptr)
+      return compute();
+
+    // Lock the node and every dependency in a consistent order. Different
+    // book positions may hash to the same mutex, so deduplicate before locking.
+    vector<uint32_t> indices;
+    indices.reserve(1 + (costs ? node->parents.size() : node->moves.size()));
+    auto add = [&](const BookHash& hash) {
+      const Hash128 mixed = hash.historyHash ^ hash.stateHash;
+      indices.push_back((uint32_t)((mixed.hash0 ^ mixed.hash1) % pool->getNumMutexes()));
+    };
+    add(node->hash);
+    if(costs) {
+      for(const auto& parent: node->parents)
+        add(parent.first);
+    }
+    else {
+      for(const auto& move: node->moves)
+        add(move.second.hash);
+    }
+    std::sort(indices.begin(),indices.end());
+    indices.erase(std::unique(indices.begin(),indices.end()),indices.end());
+    vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(indices.size());
+    for(uint32_t index: indices)
+      locks.emplace_back(pool->getMutex(index));
+    compute();
   };
-  for(SymBookNode node: newAndChangedNodes) {
-    reverseDepthFirstSearchWithPostF(node.node, markDirty, std::function<void(BookNode*)>(nullptr), nextVisitedDoneValue++);
-  }
 
-  // Get the visitedDoneValue once before spawning threads
-  int visitedDoneValue = nextVisitedDoneValue;
-
-  // Spawn threads
-  std::vector<std::thread> threads;
-  threads.reserve(numThreads);
-  for(int i = 0; i < numThreads; i++) {
-    threads.emplace_back([this, &dirtyNodes, &mutexPool, visitedDoneValue]() {
+  auto pass = [&](auto visit) {
+    const int visited = nextVisitedDoneValue++;
+    if(pool == nullptr)
+      return visit(nullptr,visited);
+    Parallel::runThreads(numThreads,[&](int) {
       Rand rand;
-      bool allDirty = false;
-      iterateDirtyNodesPostOrder(
-        dirtyNodes,
-        allDirty,
-        [this, &mutexPool](BookNode* node) {
-          // Compute all mutex indices
-          std::vector<uint32_t> mutexIndices;
-
-          // Add index for this node
-          Hash128 nodeHashXor = node->hash.historyHash ^ node->hash.stateHash;
-          uint32_t nodeIdx = (uint32_t)((nodeHashXor.hash0 ^ nodeHashXor.hash1) % mutexPool.getNumMutexes());
-          mutexIndices.push_back(nodeIdx);
-
-          // Add indices for all children
-          for(auto iter = node->moves.begin(); iter != node->moves.end(); ++iter) {
-            Hash128 childHashXor = iter->second.hash.historyHash ^ iter->second.hash.stateHash;
-            uint32_t childIdx = (uint32_t)((childHashXor.hash0 ^ childHashXor.hash1) % mutexPool.getNumMutexes());
-            mutexIndices.push_back(childIdx);
-          }
-
-          // Sort and remove duplicates to avoid deadlock
-          std::sort(mutexIndices.begin(), mutexIndices.end());
-          auto newLast = std::unique(mutexIndices.begin(), mutexIndices.end());
-          mutexIndices.erase(newLast, mutexIndices.end());
-
-          // Acquire locks in sorted order
-          std::vector<std::unique_lock<std::mutex>> locks;
-          locks.reserve(mutexIndices.size());
-          for(uint32_t idx : mutexIndices) {
-            locks.emplace_back(mutexPool.getMutex(idx));
-          }
-
-          // Now safe to recompute
-          recomputeNodeValues(node);
-
-          // Locks released automatically when locks vector goes out of scope
-        },
-        &rand,
-        visitedDoneValue
-      );
+      visit(&rand,visited);
     });
-  }
-
-  // Join all threads
-  for(size_t i = 0; i < threads.size(); i++) {
-    threads[i].join();
-  }
-
-  // Increment visitedDoneValue after all threads are done
-  nextVisitedDoneValue++;
-
-  // Walk down through entire book, recomputing costs (multithreaded).
-  int visitedDoneValueForCosts = nextVisitedDoneValue;
-
-  threads.clear();
-  for(int i = 0; i < numThreads; i++) {
-    threads.emplace_back([this, &mutexPool, visitedDoneValueForCosts]() {
-      Rand rand;
-      iterateEntireBookPreOrder(
-        [this, &mutexPool](BookNode* node) {
-          // Compute all mutex indices
-          std::vector<uint32_t> mutexIndices;
-
-          // Add index for this node
-          Hash128 nodeHashXor = node->hash.historyHash ^ node->hash.stateHash;
-          uint32_t nodeIdx = (uint32_t)((nodeHashXor.hash0 ^ nodeHashXor.hash1) % mutexPool.getNumMutexes());
-          mutexIndices.push_back(nodeIdx);
-
-          // Add indices for all parents
-          for(size_t j = 0; j < node->parents.size(); j++) {
-            Hash128 parentHashXor = node->parents[j].first.historyHash ^ node->parents[j].first.stateHash;
-            uint32_t parentIdx = (uint32_t)((parentHashXor.hash0 ^ parentHashXor.hash1) % mutexPool.getNumMutexes());
-            mutexIndices.push_back(parentIdx);
-          }
-
-          // Sort and remove duplicates to avoid deadlock
-          std::sort(mutexIndices.begin(), mutexIndices.end());
-          auto newLast = std::unique(mutexIndices.begin(), mutexIndices.end());
-          mutexIndices.erase(newLast, mutexIndices.end());
-
-          // Acquire locks in sorted order
-          std::vector<std::unique_lock<std::mutex>> locks;
-          locks.reserve(mutexIndices.size());
-          for(uint32_t idx : mutexIndices) {
-            locks.emplace_back(mutexPool.getMutex(idx));
-          }
-
-          // Now safe to recompute costs
-          recomputeNodeCost(node);
-
-          // Locks released automatically when locks vector goes out of scope
-        },
-        &rand,
-        visitedDoneValueForCosts
-      );
-    });
-  }
-
-  // Join all threads
-  for(size_t i = 0; i < threads.size(); i++) {
-    threads[i].join();
-  }
-
-  // Increment visitedDoneValue after all threads are done
-  nextVisitedDoneValue++;
-}
-
-void Book::recomputeEverythingMultiThreaded(MutexPool& mutexPool, int numThreads) {
-  // Get the visitedDoneValue once before spawning threads
-  int visitedDoneValue = nextVisitedDoneValue;
-
-  // Spawn threads
-  std::vector<std::thread> threads;
-  threads.reserve(numThreads);
-  for(int i = 0; i < numThreads; i++) {
-    threads.emplace_back([this, &mutexPool, visitedDoneValue]() {
-      Rand rand;
-      bool allDirty = true;
-      iterateDirtyNodesPostOrder(
-        std::set<BookHash>(),
-        allDirty,
-        [this, &mutexPool](BookNode* node) {
-          // Compute all mutex indices
-          std::vector<uint32_t> mutexIndices;
-
-          // Add index for this node
-          Hash128 nodeHashXor = node->hash.historyHash ^ node->hash.stateHash;
-          uint32_t nodeIdx = (uint32_t)((nodeHashXor.hash0 ^ nodeHashXor.hash1) % mutexPool.getNumMutexes());
-          mutexIndices.push_back(nodeIdx);
-
-          // Add indices for all children
-          for(auto iter = node->moves.begin(); iter != node->moves.end(); ++iter) {
-            Hash128 childHashXor = iter->second.hash.historyHash ^ iter->second.hash.stateHash;
-            uint32_t childIdx = (uint32_t)((childHashXor.hash0 ^ childHashXor.hash1) % mutexPool.getNumMutexes());
-            mutexIndices.push_back(childIdx);
-          }
-
-          // Sort and remove duplicates to avoid deadlock
-          std::sort(mutexIndices.begin(), mutexIndices.end());
-          auto newLast = std::unique(mutexIndices.begin(), mutexIndices.end());
-          mutexIndices.erase(newLast, mutexIndices.end());
-
-          // Acquire locks in sorted order
-          std::vector<std::unique_lock<std::mutex>> locks;
-          locks.reserve(mutexIndices.size());
-          for(uint32_t idx : mutexIndices) {
-            locks.emplace_back(mutexPool.getMutex(idx));
-          }
-
-          // Now safe to recompute
-          recomputeNodeValues(node);
-
-          // Locks released automatically when locks vector goes out of scope
-        },
-        &rand,
-        visitedDoneValue
-      );
-    });
-  }
-
-  // Join all threads
-  for(size_t i = 0; i < threads.size(); i++) {
-    threads[i].join();
-  }
-
-  // Increment visitedDoneValue after all threads are done
-  nextVisitedDoneValue++;
-
-  // Walk down through entire book, recomputing costs (multithreaded).
-  int visitedDoneValueForCosts = nextVisitedDoneValue;
-
-  threads.clear();
-  for(int i = 0; i < numThreads; i++) {
-    threads.emplace_back([this, &mutexPool, visitedDoneValueForCosts]() {
-      Rand rand;
-      iterateEntireBookPreOrder(
-        [this, &mutexPool](BookNode* node) {
-          // Compute all mutex indices
-          std::vector<uint32_t> mutexIndices;
-
-          // Add index for this node
-          Hash128 nodeHashXor = node->hash.historyHash ^ node->hash.stateHash;
-          uint32_t nodeIdx = (uint32_t)((nodeHashXor.hash0 ^ nodeHashXor.hash1) % mutexPool.getNumMutexes());
-          mutexIndices.push_back(nodeIdx);
-
-          // Add indices for all parents
-          for(size_t j = 0; j < node->parents.size(); j++) {
-            Hash128 parentHashXor = node->parents[j].first.historyHash ^ node->parents[j].first.stateHash;
-            uint32_t parentIdx = (uint32_t)((parentHashXor.hash0 ^ parentHashXor.hash1) % mutexPool.getNumMutexes());
-            mutexIndices.push_back(parentIdx);
-          }
-
-          // Sort and remove duplicates to avoid deadlock
-          std::sort(mutexIndices.begin(), mutexIndices.end());
-          auto newLast = std::unique(mutexIndices.begin(), mutexIndices.end());
-          mutexIndices.erase(newLast, mutexIndices.end());
-
-          // Acquire locks in sorted order
-          std::vector<std::unique_lock<std::mutex>> locks;
-          locks.reserve(mutexIndices.size());
-          for(uint32_t idx : mutexIndices) {
-            locks.emplace_back(mutexPool.getMutex(idx));
-          }
-
-          // Now safe to recompute costs
-          recomputeNodeCost(node);
-
-          // Locks released automatically when locks vector goes out of scope
-        },
-        &rand,
-        visitedDoneValueForCosts
-      );
-    });
-  }
-
-  // Join all threads
-  for(size_t i = 0; i < threads.size(); i++) {
-    threads[i].join();
-  }
-
-  // Increment visitedDoneValue after all threads are done
-  nextVisitedDoneValue++;
+  };
+  // Finish all bottom-up value updates before the top-down cost pass.
+  pass([&](Rand* rand, int visited) {
+    iterateDirtyNodesPostOrder(dirty,changed == nullptr,[&](BookNode* node) { update(node,false); },rand,visited);
+  });
+  pass([&](Rand* rand, int visited) {
+    iterateEntireBookPreOrder([&](BookNode* node) { update(node,true); },rand,visited);
+  });
 }
 
 vector<SymBookNode> Book::getNextNToExpand(int n) {
@@ -1311,8 +1012,7 @@ vector<SymBookNode> Book::getAllLeaves(double minVisits) {
     if(node->recursiveValues.visits >= minVisits) {
       bool allChildrenLess = true;
       for(auto iter = node->moves.begin(); iter != node->moves.end(); ++iter) {
-        const BookNode* child = getAssertNotNull(iter->second.hash);
-        if(child->recursiveValues.visits >= minVisits) {
+        if(const BookNode* child = getAssertNotNull(iter->second.hash); child->recursiveValues.visits >= minVisits) {
           allChildrenLess = false;
           break;
         }
@@ -1337,25 +1037,19 @@ std::vector<SymBookNode> Book::getAllNodes() {
 int64_t Book::getIdx(const BookHash& hash) const {
   std::map<BookHash,int64_t>& nodeIdxMap = nodeIdxMapsByHash[hash.stateHash.hash0 % NUM_HASH_BUCKETS];
   auto iter = nodeIdxMap.find(hash);
-  if(iter == nodeIdxMap.end())
-    throw StringError("Node idx not found for hash");
+  StringError::raiseIf(iter == nodeIdxMap.end(), "Node idx not found for hash");
   return iter->second;
 }
 BookNode* Book::get(const BookHash& hash) {
   std::map<BookHash,int64_t>& nodeIdxMap = nodeIdxMapsByHash[hash.stateHash.hash0 % NUM_HASH_BUCKETS];
   auto iter = nodeIdxMap.find(hash);
-  if(iter == nodeIdxMap.end())
-    return nullptr;
-  return nodes[iter->second];
+  return iter == nodeIdxMap.end() ? nullptr : nodes[iter->second];
 }
 const BookNode* Book::get(const BookHash& hash) const {
   const std::map<BookHash,int64_t>& nodeIdxMap = nodeIdxMapsByHash[hash.stateHash.hash0 % NUM_HASH_BUCKETS];
   auto iter = nodeIdxMap.find(hash);
-  if(iter == nodeIdxMap.end())
-    return nullptr;
-  return nodes[iter->second];
+  return iter == nodeIdxMap.end() ? nullptr : nodes[iter->second];
 }
-
 
 BookNode* Book::getAssertNotNull(const BookHash& hash) {
   BookNode* node = get(hash);
@@ -1371,30 +1065,23 @@ const BookNode* Book::getAssertNotNull(const BookHash& hash) const {
   return node;
 }
 
-
 SymBookNode Book::getByHash(const BookHash& hash) {
   BookNode* node = get(hash);
-  if(node == nullptr)
-    return SymBookNode(nullptr);
-  return SymBookNode(node,0);
+  return node == nullptr ? SymBookNode(nullptr) : SymBookNode(node,0);
 }
 ConstSymBookNode Book::getByHash(const BookHash& hash) const {
   const BookNode* node = get(hash);
-  if(node == nullptr)
-    return ConstSymBookNode(nullptr);
-  return ConstSymBookNode(node,0);
+  return node == nullptr ? ConstSymBookNode(nullptr) : ConstSymBookNode(node,0);
 }
 
 bool Book::add(const BookHash& hash, BookNode* node) {
   std::map<BookHash,int64_t>& nodeIdxMap = nodeIdxMapsByHash[hash.stateHash.hash0 % NUM_HASH_BUCKETS];
-  auto iter = nodeIdxMap.find(hash);
-  if(iter != nodeIdxMap.end())
+  if(auto iter = nodeIdxMap.find(hash); iter != nodeIdxMap.end())
     return false;
   nodeIdxMap[hash] = (int64_t)nodes.size();
   nodes.push_back(node);
   return true;
 }
-
 
 // Walk the entire reverse-subtree starting at node, calling f with the current (stack,moveStack) at each step.
 // stack is the stack of moves searched. moveStack[i] is the move to make from stack[i] to reach stack[i-1], in stack[i]'s symmetry alignment.
@@ -1647,9 +1334,7 @@ void Book::iterateEntireBookPreOrder(
     reverseDepthFirstSearchWithPostF(
       initialNode,
       [&visitedHashes](const BookNode* node) {
-        if(contains(visitedHashes, node->hash))
-          return DFSAction::skip;
-        return DFSAction::recurse;
+        return contains(visitedHashes, node->hash) ? DFSAction::skip : DFSAction::recurse;
       },
       [&visitedHashes,&f](BookNode* node) {
         if(contains(visitedHashes, node->hash))
@@ -1850,10 +1535,6 @@ void Book::recomputeNodeValues(BookNode* node) {
   // cout << "Setting " << node->hash << " values" << endl;
   // cout << "Values " << values.winLossLCB << " " << values.winLossValue << " " << values.winLossUCB << endl;
   // cout << "Score " << values.scoreLCB << " " << values.scoreMean << " " << values.scoreUCB << endl;
-}
-
-double Book::getUtility(const RecursiveBookValues& values) const {
-  return values.winLossValue + values.scoreMean * params.utilityPerScore;
 }
 
 Book::MinCostResult Book::computeMinCostToChangeWinLoss(
@@ -2070,7 +1751,6 @@ void Book::recomputeNodeCost(BookNode* node) {
   }
   double bestWinLoss = (node->pla == P_WHITE ? bestWinLossThisPerspective : -bestWinLossThisPerspective);
 
-
   // Look at other children whose policy is higher, and if this is better than those by a lot
   // softly boost the policy of this move.
   auto boostLogRawPolicy = [&](double logRawPolicy, double childUtility, double rawPolicy) {
@@ -2090,8 +1770,7 @@ void Book::recomputeNodeCost(BookNode* node) {
       // Explicit shift to make boost factor count a little bit immediately if at all better
       policyBoostFactor = 0.1 + 0.9 * policyBoostFactor;
       double otherLogRawPolicy = log(otherLocAndBookMove.second.rawPolicy + 1e-100);
-      double p = logRawPolicy + policyBoostFactor * (otherLogRawPolicy - logRawPolicy);
-      if(p > boostedLogRawPolicy)
+      if(double p = logRawPolicy + policyBoostFactor * (otherLogRawPolicy - logRawPolicy); p > boostedLogRawPolicy)
         boostedLogRawPolicy = p;
       // cout << "Boosting policy " << logRawPolicy << " " << otherLogRawPolicy << " " << p << " " << gainOverOtherChild << endl;
     }
@@ -2101,8 +1780,7 @@ void Book::recomputeNodeCost(BookNode* node) {
   // Figure out whether pass is the favored move
   double passPolicy = 0.0;
   double passUtility = node->pla == P_WHITE ? -1e100 : 1e100;
-  const Loc passLoc = Board::PASS_LOC;
-  if(node->moves.find(passLoc) != node->moves.end()) {
+  if(const Loc passLoc = Board::PASS_LOC; node->moves.find(passLoc) != node->moves.end()) {
     passPolicy = node->moves[passLoc].rawPolicy;
     passUtility = getUtility(getAssertNotNull(node->moves[passLoc].hash)->recursiveValues);
   }
@@ -2248,13 +1926,10 @@ void Book::recomputeNodeCost(BookNode* node) {
       movesExpanded = movesExpandedCap;
     }
 
-
     // If we have more than 1/N of unexpanded policy, we cap the penalty for expanded moves as if we had N.
     if(movesExpanded > 1.0 / (rawPolicy + 1e-30)) {
       movesExpanded = 1.0 / (rawPolicy + 1e-30);
     }
-
-
 
     // cout << "Expansion thisValues " <<
     //   node->thisValuesNotInBook.winLossValue - errorFactor * winLossError << " " <<
@@ -2374,8 +2049,7 @@ void Book::recomputeNodeCost(BookNode* node) {
       params.bonusPerWinLossError * winLossError +
       params.bonusPerScoreError * scoreError +
       params.bonusPerSharpScoreDiscrepancy * sharpScoreDiscrepancy;
-    double bonusCap1 = (locAndBookMove.second.costFromRoot - node->minCostFromRoot) * 0.75;
-    if(bonus > bonusCap1)
+    if(double bonusCap1 = (locAndBookMove.second.costFromRoot - node->minCostFromRoot) * 0.75; bonus > bonusCap1)
       bonus = bonusCap1;
     // cout << "Child " << (int)locAndBookMove.first
     //      << " cost " << locAndBookMove.second.costFromRoot
@@ -2415,8 +2089,7 @@ void Book::recomputeNodeCost(BookNode* node) {
       params.bonusPerScoreError * scoreError +
       params.bonusPerSharpScoreDiscrepancy * std::min(sharpScoreDiscrepancy, 1.0) +
       params.bonusPerExcessUnexpandedPolicy * excessUnexpandedPolicy;
-    double bonusCap1 = node->thisNodeExpansionCost * 0.75;
-    if(bonus > bonusCap1)
+    if(double bonusCap1 = node->thisNodeExpansionCost * 0.75; bonus > bonusCap1)
       bonus = bonusCap1;
 
     // Sharp score discrepancy is an uncapped bonus at the very final node
@@ -2489,8 +2162,7 @@ void Book::recomputeNodeCost(BookNode* node) {
           visitsFactor -= std::min(1.0, sqrt(bestWinLossChild->recursiveValues.visits / std::max(1.0, params.visitsScale)));
 
           for(auto& locAndBookMove: node->moves) {
-            const BookNode* child = getAssertNotNull(locAndBookMove.second.hash);
-            if(child == bestWinLossChild) {
+            if(const BookNode* child = getAssertNotNull(locAndBookMove.second.hash); child == bestWinLossChild) {
               locAndBookMove.second.costFromRoot -=
                 0.75 * params.bonusPerUnexpandedBestWinLoss * (bestWinLossThisPerspective - bestOtherWinLossThisPerspective + BEST_WINLOSS_OFFSET) * visitsFactor;
               break;
@@ -2613,8 +2285,7 @@ void Book::recomputeNodeCost(BookNode* node) {
       int childEnoughVisitsCount = 0;
       for(auto& locAndBookMove: node->moves) {
         const BookNode* child = getAssertNotNull(locAndBookMove.second.hash);
-        double childVisits = child->recursiveValues.visits;
-        if(childVisits > params.maxVisitsForReExpansion) {
+        if(double childVisits = child->recursiveValues.visits; childVisits > params.maxVisitsForReExpansion) {
           childEnoughVisitsCount += 1;
         }
       }
@@ -2648,8 +2319,7 @@ void Book::recomputeNodeCost(BookNode* node) {
           Loc loc = locBuf[idx];
           BookMove& bookMove = node->moves[loc];
           const BookNode* child = getAssertNotNull(bookMove.hash);
-          double childVisits = child->recursiveValues.visits;
-          if(childVisits <= params.maxVisitsForReExpansion) {
+          if(double childVisits = child->recursiveValues.visits; childVisits <= params.maxVisitsForReExpansion) {
             numBonused += 1;
             bookMove.costFromRoot -= 200.0;
           }
@@ -2692,7 +2362,6 @@ double Book::getSortingValue(
     + params.utilityPerPolicyForSorting * (0.75 * rawPolicy + 0.5 * log10(rawPolicy + 0.0001)/4.0) * (1.0 + winLossValue*winLossValue);
   return sortingValue;
 }
-
 
 int64_t Book::exportToHtmlDir(
   const string& dirName,
@@ -2778,13 +2447,11 @@ int64_t Book::exportToHtmlDir(
       html.replace(pos, key.size(), replacement);
     };
 
-    const int symmetry = 0;
-    SymBookNode symNode(node, symmetry);
+    SymBookNode symNode(node, /*symmetry=*/0);
 
     BoardHistory hist;
     vector<Loc> moveHistory;
-    bool suc = symNode.getBoardHistoryReachingHere(hist,moveHistory);
-    if(!suc) {
+    if(!symNode.getBoardHistoryReachingHere(hist,moveHistory)) {
       logger.write("WARNING: Failed to get board history reaching node when trying to export to html, probably there is some bug");
       logger.write("or else some hash collision or something else is wrong.");
       logger.write("BookHash of node unable to export: " + symNode.hash().toString());
@@ -2804,8 +2471,7 @@ int64_t Book::exportToHtmlDir(
 
     if(contains(rulesLabel,'"') || contains(rulesLabel,'\n'))
       throw StringError("rulesLabel cannot contain quotes or newlines");
-    if(contains(rulesLink,'"') || contains(rulesLink,'\n'))
-      throw StringError("rulesLink cannot contain quotes or newlines");
+    StringError::raiseIf(contains(rulesLink,'"') || contains(rulesLink,'\n'), "rulesLink cannot contain quotes or newlines");
     string dataVarsStr;
     dataVarsStr += "const nextPla = " + Global::intToString(node->pla) + ";\n";
     {
@@ -2821,31 +2487,25 @@ int64_t Book::exportToHtmlDir(
       }
     }
     dataVarsStr += "const board = [";
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        dataVarsStr += Global::intToString(board.colors[loc]) + ",";
-      }
-    }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+      dataVarsStr += Global::intToString(board.colors[loc]) + ",";
+    });
     dataVarsStr += "];\n";
     dataVarsStr += "const links = {";
     string linkSymmetriesStr = "const linkSyms = {";
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        SymBookNode child = symNode.follow(loc);
-        // Entirely omit linking children that are simply leaves, to save on the number of files we have to produce and serve.
-        // if(!child.isNull() && child.node->moves.size() > 0) {
-        if(!child.isNull()) {
-          // Omit exporting nodes that have too few visits
-          if(child.recursiveValues().visits >= htmlMinVisits) {
-            string childPath = getFilePath(child.node, true);
-            dataVarsStr += Global::intToString(x+y*board.x_size) + ":'../" + childPath + "',";
-            linkSymmetriesStr += Global::intToString(x+y*board.x_size) + ":" + Global::intToString(child.symmetryOfNode) + ",";
-          }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc loc) {
+      SymBookNode child = symNode.follow(loc);
+      // Entirely omit linking children that are simply leaves, to save on the number of files we have to produce and serve.
+      // if(!child.isNull() && child.node->moves.size() > 0) {
+      if(!child.isNull()) {
+        // Omit exporting nodes that have too few visits
+        if(child.recursiveValues().visits >= htmlMinVisits) {
+          string childPath = getFilePath(child.node, true);
+          dataVarsStr += Global::intToString(x+y*board.x_size) + ":'../" + childPath + "',";
+          linkSymmetriesStr += Global::intToString(x+y*board.x_size) + ":" + Global::intToString(child.symmetryOfNode) + ",";
         }
       }
-    }
+    });
     // Also handle pass, pass get indexed one after the legal moves
     {
       Loc loc = Board::PASS_LOC;
@@ -3041,37 +2701,8 @@ void Book::saveToStream(std::ostream& out) const {
     paramsDump["repBound"] = repBound;
     paramsDump["alwaysComputePassAliveUnderSuicideRules"] = historyModes.alwaysComputePassAliveUnderSuicideRules;
     paramsDump["excludeTerritoryAdjacentToAtari"] = historyModes.excludeTerritoryAdjacentToAtari;
-    paramsDump["errorFactor"] = params.errorFactor;
-    paramsDump["costPerMove"] = params.costPerMove;
-    paramsDump["costPerUCBWinLossLoss"] = params.costPerUCBWinLossLoss;
-    paramsDump["costPerUCBWinLossLossPow3"] = params.costPerUCBWinLossLossPow3;
-    paramsDump["costPerUCBWinLossLossPow7"] = params.costPerUCBWinLossLossPow7;
-    paramsDump["costPerUCBScoreLoss"] = params.costPerUCBScoreLoss;
-    paramsDump["costPerLogPolicy"] = params.costPerLogPolicy;
-    paramsDump["costPerMovesExpanded"] = params.costPerMovesExpanded;
-    paramsDump["costPerSquaredMovesExpanded"] = params.costPerSquaredMovesExpanded;
-    paramsDump["costWhenPassFavored"] = params.costWhenPassFavored;
-    paramsDump["bonusPerWinLossError"] = params.bonusPerWinLossError;
-    paramsDump["bonusPerScoreError"] = params.bonusPerScoreError;
-    paramsDump["bonusPerSharpScoreDiscrepancy"] = params.bonusPerSharpScoreDiscrepancy;
-    paramsDump["bonusPerExcessUnexpandedPolicy"] = params.bonusPerExcessUnexpandedPolicy;
-    paramsDump["bonusPerUnexpandedBestWinLoss"] = params.bonusPerUnexpandedBestWinLoss;
-    paramsDump["bonusForWLPV1"] = params.bonusForWLPV1;
-    paramsDump["bonusForWLPV2"] = params.bonusForWLPV2;
-    paramsDump["bonusForWLPVFinalProp"] = params.bonusForWLPVFinalProp;
-    paramsDump["bonusForBiggestWLCost"] = params.bonusForBiggestWLCost;
-    paramsDump["bonusBehindInVisitsScale"] = params.bonusBehindInVisitsScale;
-    paramsDump["scoreLossCap"] = params.scoreLossCap;
-    paramsDump["earlyBookCostReductionFactor"] = params.earlyBookCostReductionFactor;
-    paramsDump["earlyBookCostReductionLambda"] = params.earlyBookCostReductionLambda;
-    paramsDump["utilityPerScore"] = params.utilityPerScore;
-    paramsDump["policyBoostSoftUtilityScale"] = params.policyBoostSoftUtilityScale;
-    paramsDump["utilityPerPolicyForSorting"] = params.utilityPerPolicyForSorting;
-    paramsDump["adjustedVisitsWLScale"] = params.adjustedVisitsWLScale;
-    paramsDump["maxVisitsForReExpansion"] = params.maxVisitsForReExpansion;
-    paramsDump["visitsScale"] = params.visitsScale;
-    paramsDump["visitsScaleLeaves"] = params.visitsScaleLeaves;
-    paramsDump["sharpScoreOutlierCap"] = params.sharpScoreOutlierCap;
+    for(const auto& opt: bookSettings)
+      paramsDump[opt.key] = params.*opt.member;
     paramsDump["initialSymmetry"] = initialSymmetry;
     out << paramsDump.dump() << endl;
   }
@@ -3233,37 +2864,10 @@ Book* Book::loadFromStreamHelper(std::istream& in, int numThreadsForRecompute, c
       int repBound = params["repBound"].get<int>();
 
       BookParams bookParams;
-      bookParams.errorFactor = params["errorFactor"].get<double>();
-      bookParams.costPerMove = params["costPerMove"].get<double>();
-      bookParams.costPerUCBWinLossLoss = params["costPerUCBWinLossLoss"].get<double>();
-      bookParams.costPerUCBWinLossLossPow3 = params.contains("costPerUCBWinLossLossPow3") ? params["costPerUCBWinLossLossPow3"].get<double>() : 0.0;
-      bookParams.costPerUCBWinLossLossPow7 = params.contains("costPerUCBWinLossLossPow7") ? params["costPerUCBWinLossLossPow7"].get<double>() : 0.0;
-      bookParams.costPerUCBScoreLoss = params["costPerUCBScoreLoss"].get<double>();
-      bookParams.costPerLogPolicy = params["costPerLogPolicy"].get<double>();
-      bookParams.costPerMovesExpanded = params["costPerMovesExpanded"].get<double>();
-      bookParams.costPerSquaredMovesExpanded = params["costPerSquaredMovesExpanded"].get<double>();
-      bookParams.costWhenPassFavored = params["costWhenPassFavored"].get<double>();
-      bookParams.bonusPerWinLossError = params["bonusPerWinLossError"].get<double>();
-      bookParams.bonusPerScoreError = params.contains("bonusPerScoreError") ? params["bonusPerScoreError"].get<double>() : 0.0;
-      bookParams.bonusPerSharpScoreDiscrepancy = params.contains("bonusPerSharpScoreDiscrepancy") ? params["bonusPerSharpScoreDiscrepancy"].get<double>() : 0.0;
-      bookParams.bonusPerExcessUnexpandedPolicy = params.contains("bonusPerExcessUnexpandedPolicy") ? params["bonusPerExcessUnexpandedPolicy"].get<double>() : 0.0;
-      bookParams.bonusPerUnexpandedBestWinLoss = params.contains("bonusPerUnexpandedBestWinLoss") ? params["bonusPerUnexpandedBestWinLoss"].get<double>() : 0.0;
-      bookParams.bonusForWLPV1 = params.contains("bonusForWLPV1") ? params["bonusForWLPV1"].get<double>() : 0.0;
-      bookParams.bonusForWLPV2 = params.contains("bonusForWLPV2") ? params["bonusForWLPV2"].get<double>() : 0.0;
-      bookParams.bonusForWLPVFinalProp = params.contains("bonusForWLPVFinalProp") ? params["bonusForWLPVFinalProp"].get<double>() : 0.5;
-      bookParams.bonusForBiggestWLCost = params.contains("bonusForBiggestWLCost") ? params["bonusForBiggestWLCost"].get<double>() : 0.0;
-      bookParams.bonusBehindInVisitsScale = params.contains("bonusBehindInVisitsScale") ? params["bonusBehindInVisitsScale"].get<double>() : 0.0;
-      bookParams.scoreLossCap = params["scoreLossCap"].get<double>();
-      bookParams.earlyBookCostReductionFactor = params.contains("earlyBookCostReductionFactor") ? params["earlyBookCostReductionFactor"].get<double>() : 0.0;
-      bookParams.earlyBookCostReductionLambda = params.contains("earlyBookCostReductionLambda") ? params["earlyBookCostReductionLambda"].get<double>() : 0.0;
-      bookParams.utilityPerScore = params["utilityPerScore"].get<double>();
-      bookParams.policyBoostSoftUtilityScale = params["policyBoostSoftUtilityScale"].get<double>();
-      bookParams.utilityPerPolicyForSorting = params["utilityPerPolicyForSorting"].get<double>();
-      bookParams.adjustedVisitsWLScale = params.contains("adjustedVisitsWLScale") ? params["adjustedVisitsWLScale"].get<double>() : 0.05;
-      bookParams.maxVisitsForReExpansion = params.contains("maxVisitsForReExpansion") ? params["maxVisitsForReExpansion"].get<double>() : 0.0;
-      bookParams.visitsScale = params.contains("visitsScale") ? params["visitsScale"].get<double>() : 1.0;
-      bookParams.visitsScaleLeaves = params.contains("visitsScaleLeaves") ? params["visitsScaleLeaves"].get<double>() : 1.0;
-      bookParams.sharpScoreOutlierCap = params.contains("sharpScoreOutlierCap") ? params["sharpScoreOutlierCap"].get<double>() : 10000.0;
+      for(const auto& opt: bookSettings) {
+        bookParams.*opt.member = opt.legacyBookDefault && !params.contains(opt.key) ?
+          *opt.legacyBookDefault : params[opt.key].get<double>();
+      }
 
       //Absent flags in older book files = false
       BoardHistoryModes historyModes;
@@ -3282,8 +2886,7 @@ Book* Book::loadFromStreamHelper(std::istream& in, int numThreadsForRecompute, c
         bookParams
       );
 
-      int initialSymmetry = params["initialSymmetry"].get<int>();
-      if(book->initialSymmetry != initialSymmetry)
+      if(int initialSymmetry = params["initialSymmetry"].get<int>(); book->initialSymmetry != initialSymmetry)
         throw IOError("Inconsistent initial symmetry with initialization");
     }
 

@@ -69,26 +69,9 @@ class ComputeHandleStartupLatch {
 
 //-------------------------------------------------------------------------------------
 
-NNResultBuf::NNResultBuf()
-  : clientWaitingForResult(),
-    resultMutex(),
-    hasResult(false),
-    includeOwnerMap(false),
-    boardXSizeForServer(0),
-    boardYSizeForServer(0),
-    rowSpatialBuf(),
-    rowGlobalBuf(),
-    rowMetaBuf(),
-    hasRowMeta(false),
-    result(nullptr),
-    errorLogLockout(false),
-    // If no symmetry is specified, it will use default or random based on config.
-    symmetry(NNInputs::SYMMETRY_NOTSPECIFIED),
-    policyOptimism(0.0)
-{}
+NNResultBuf::NNResultBuf() = default;
 
-NNResultBuf::~NNResultBuf() {
-}
+NNResultBuf::~NNResultBuf() = default;
 
 //-------------------------------------------------------------------------------------
 
@@ -142,36 +125,12 @@ NNEvaluator::NNEvaluator(
    gpuIdxByServerThread(gpuIdxByServerThr),
    randSeed(rSeed),
    debugSkipNeuralNet(skipNeuralNet),
-   warmupForTiming(false),
-   computeContext(NULL),
-   loadedModel(NULL),
-   nnCacheTable(NULL),
    logger(lg),
-   internalModelName(),
-   modelVersion(-1),
-   inputsVersion(-1),
-   numInputMetaChannels(0),
-   postProcessParams(),
-   numServerThreadsEverSpawned(0),
-   serverThreads(),
    maxBatchSize(maxBatchSz),
    numEffectiveDevices(NeuralNet::getNumEffectiveDevices(cfg, gpuIdxByServerThr)),
-   m_numRowsProcessed(0),
-   m_numBatchesProcessed(0),
-   m_numCacheHits(0),
-   bufferMutex(),
-   isKilled(false),
-   numServerThreadsStartingUp(0),
-   mainThreadWaitingForSpawn(),
-   numOngoingEvals(0),
-   numWaitingEvals(0),
-   numEvalsToAwaken(0),
-   waitingForFinish(),
    currentDoRandomize(doRandomize),
    currentDefaultSymmetry(defaultSymmetry),
-   maxRowsToSendPerBatch(maxBatchSz),
-   queryQueue(),
-   handleStartupLatch()
+   maxRowsToSendPerBatch(maxBatchSz)
 {
   if(nnXLen > NNPos::MAX_BOARD_LEN)
     throw StringError("Maximum supported nnEval board size is " + Global::intToString(NNPos::MAX_BOARD_LEN));
@@ -179,8 +138,7 @@ NNEvaluator::NNEvaluator(
     throw StringError("Maximum supported nnEval board size is " + Global::intToString(NNPos::MAX_BOARD_LEN));
   if(maxBatchSize <= 0)
     throw StringError("maxBatchSize is negative: " + Global::intToString(maxBatchSize));
-  if(gpuIdxByServerThread.size() != numThreads)
-    throw StringError("gpuIdxByServerThread.size() != numThreads");
+  StringError::raiseIf(gpuIdxByServerThread.size() != numThreads, "gpuIdxByServerThread.size() != numThreads");
 
   if(logger != NULL) {
     logger->write(
@@ -240,16 +198,6 @@ NNEvaluator::~NNEvaluator() {
   delete nnCacheTable;
 }
 
-string NNEvaluator::getModelName() const {
-  return modelName;
-}
-string NNEvaluator::getModelFileName() const {
-  return modelFileName;
-}
-string NNEvaluator::getInternalModelName() const {
-  return internalModelName;
-}
-
 static bool tryAbbreviateStepString(const string& input, string& buf) {
   size_t i = 0;
   while(i < input.length() && !Global::isDigit(input[i]))
@@ -259,8 +207,7 @@ static bool tryAbbreviateStepString(const string& input, string& buf) {
 
   string prefix = input.substr(0, i);
   int64_t number;
-  bool suc = Global::tryStringToInt64(input.substr(i),number);
-  if(!suc)
+  if(!Global::tryStringToInt64(input.substr(i),number))
     return false;
 
   if(number >= 10000000)
@@ -294,36 +241,11 @@ string NNEvaluator::getAbbrevInternalModelName() const {
   return Global::concat(newPieces,"-");
 }
 
-Logger* NNEvaluator::getLogger() {
-  return logger;
-}
-bool NNEvaluator::isNeuralNetLess() const {
-  return debugSkipNeuralNet;
-}
-int NNEvaluator::getMaxBatchSize() const {
-  return maxBatchSize;
-}
-int NNEvaluator::getMaxRowsToSendPerBatch() const {
-  return maxRowsToSendPerBatch.load(std::memory_order_acquire);
-}
 void NNEvaluator::setMaxRowsToSendPerBatch(int maxRows) {
-  if(maxRows <= 0 || maxRows > maxBatchSize)
-    throw StringError("Invalid setting for max rows to send per batch");
+  StringError::raiseIf(maxRows <= 0 || maxRows > maxBatchSize, "Invalid setting for max rows to send per batch");
   maxRowsToSendPerBatch.store(maxRows,std::memory_order_release);
 }
-bool NNEvaluator::requiresSGFMetadata() const {
-  return numInputMetaChannels > 0;
-}
 
-int NNEvaluator::getNumGpus() const {
-  return numEffectiveDevices;
-}
-int NNEvaluator::getNumServerThreads() const {
-  return (int)gpuIdxByServerThread.size();
-}
-const std::vector<int>& NNEvaluator::getGpuIdxByServerThread() const {
-  return gpuIdxByServerThread;
-}
 std::set<int> NNEvaluator::getGpuIdxs() const {
   std::set<int> gpuIdxs;
 #ifdef USE_EIGEN_BACKEND
@@ -336,18 +258,6 @@ std::set<int> NNEvaluator::getGpuIdxs() const {
   return gpuIdxs;
 }
 
-int NNEvaluator::getNNXLen() const {
-  return nnXLen;
-}
-int NNEvaluator::getNNYLen() const {
-  return nnYLen;
-}
-bool NNEvaluator::getRequireExactNNLen() const {
-  return requireExactNNLen;
-}
-int NNEvaluator::getModelVersion() const {
-  return modelVersion;
-}
 double NNEvaluator::getTrunkSpatialConvDepth() const {
   return NeuralNet::getModelDesc(loadedModel).getTrunkSpatialConvDepth();
 }
@@ -364,14 +274,6 @@ bool NNEvaluator::modelHasAnyNestedBottleneckBlocks() const {
   return NeuralNet::getModelDesc(loadedModel).hasAnyNestedBottleneckBlocks();
 }
 
-enabled_t NNEvaluator::getUsingFP16Mode() const {
-  return usingFP16Mode;
-}
-
-bool NNEvaluator::supportsShorttermError() const {
-  return modelVersion >= 9;
-}
-
 bool NNEvaluator::modelPreferPassAliveUnderSuicideRules() const {
   if(loadedModel == NULL)
     return true;
@@ -384,12 +286,6 @@ bool NNEvaluator::modelPreferExcludeTerritoryAdjacentToAtari() const {
   return NeuralNet::getModelDesc(loadedModel).preferExcludeTerritoryAdjacentToAtari;
 }
 
-bool NNEvaluator::getDoRandomize() const {
-  return currentDoRandomize.load(std::memory_order_acquire);
-}
-int NNEvaluator::getDefaultSymmetry() const {
-  return currentDefaultSymmetry.load(std::memory_order_acquire);
-}
 void NNEvaluator::setDoRandomize(bool b) {
   currentDoRandomize.store(b, std::memory_order_release);
 }
@@ -405,20 +301,9 @@ Rules NNEvaluator::getSupportedRules(const Rules& desiredRules, bool& supported)
   return NeuralNet::getModelDesc(loadedModel).getSupportedRules(desiredRules, supported);
 }
 
-uint64_t NNEvaluator::numRowsProcessed() const {
-  return m_numRowsProcessed.load(std::memory_order_relaxed);
-}
-uint64_t NNEvaluator::numBatchesProcessed() const {
-  return m_numBatchesProcessed.load(std::memory_order_relaxed);
-}
 double NNEvaluator::averageProcessedBatchSize() const {
   uint64_t numBatches = numBatchesProcessed();
-  if(numBatches == 0)
-    return 0.0;
-  return (double)numRowsProcessed() / (double)numBatches;
-}
-uint64_t NNEvaluator::numCacheHits() const {
-  return m_numCacheHits.load(std::memory_order_relaxed);
+  return numBatches == 0 ? 0.0 : (double)numRowsProcessed() / (double)numBatches;
 }
 
 void NNEvaluator::clearStats() {
@@ -431,7 +316,6 @@ void NNEvaluator::clearCache() {
   if(nnCacheTable != NULL)
     nnCacheTable->clear();
 }
-
 
 bool NNEvaluator::isAnyThreadUsingFP16() const {
   lock_guard<std::mutex> lock(bufferMutex);
@@ -460,15 +344,13 @@ static void serveEvals(
     nnEval->serve(rand,gpuIdxForThisThread,serverThreadIdx);
   }
   catch(const std::exception& e) {
-    Logger* logger = nnEval->getLogger();
-    if(logger != NULL)
+    if(Logger* logger = nnEval->getLogger(); logger != NULL)
       logger->write(string("ERROR: NN server thread failed: ") + e.what());
     cerr << (string("ERROR: NN server thread failed: ") + e.what()) << endl;
     throw;
   }
   catch(...) {
-    Logger* logger = nnEval->getLogger();
-    if(logger != NULL)
+    if(Logger* logger = nnEval->getLogger(); logger != NULL)
       logger->write("ERROR: NN server thread failed with an exception that is not a std::exception");
     cerr << "ERROR: NN server thread failed with an exception that is not a std::exception" << endl;
     throw;
@@ -476,8 +358,7 @@ static void serveEvals(
 }
 
 void NNEvaluator::setNumThreads(const vector<int>& gpuIdxByServerThr) {
-  if(serverThreads.size() != 0)
-    throw StringError("NNEvaluator::setNumThreads called when threads were already running!");
+  StringError::raiseIf(serverThreads.size() != 0, "NNEvaluator::setNumThreads called when threads were already running!");
   numThreads = (int)gpuIdxByServerThr.size();
   gpuIdxByServerThread = gpuIdxByServerThr;
 }
@@ -671,16 +552,12 @@ NNEvalBenchmarkResult NNEvaluator::benchmarkPureForward(
   int numIterations,
   const std::vector<int>& boardSizes
 ) {
-  if(numIterations <= 0)
-    throw StringError("benchmarkPureForward: numIterations must be positive");
-  if(numWarmups < 0)
-    throw StringError("benchmarkPureForward: numWarmups must be nonnegative");
-  if(boardSizes.size() <= 0)
-    throw StringError("benchmarkPureForward: no board sizes specified");
+  StringError::raiseIf(numIterations <= 0, "benchmarkPureForward: numIterations must be positive");
+  StringError::raiseIf(numWarmups < 0, "benchmarkPureForward: numWarmups must be nonnegative");
+  StringError::raiseIf(boardSizes.size() <= 0, "benchmarkPureForward: no board sizes specified");
   if(debugSkipNeuralNet || loadedModel == NULL || computeContext == NULL)
     throw StringError("benchmarkPureForward requires a real neural net model");
-  if(serverThreads.size() > 0)
-    throw StringError("benchmarkPureForward: server threads must not be spawned");
+  StringError::raiseIf(serverThreads.size() > 0, "benchmarkPureForward: server threads must not be spawned");
   for(int bSize: boardSizes) {
     if(bSize < 2 || bSize > nnXLen || bSize > nnYLen)
       throw StringError("benchmarkPureForward: board size " + Global::intToString(bSize) + " out of range for NN buffer size");
@@ -943,26 +820,20 @@ void NNEvaluator::serve(
         // At this point, these aren't probabilities, since this is before the postprocessing
         // that happens for each result. These just need to be unnormalized log probabilities.
         // Illegal move filtering happens later.
-        for(int y = 0; y<boardYSize; y++) {
-          for(int x = 0; x<boardXSize; x++) {
-            int pos = NNPos::xyToPos(x,y,nnXLen);
-            policyProbs[pos] = (float)rand.nextGaussian();
-          }
-        }
+        Location::forEachPoint(boardXSize,boardYSize,[&](int x, int y, Loc) {
+          int pos = NNPos::xyToPos(x,y,nnXLen);
+          policyProbs[pos] = (float)rand.nextGaussian();
+        });
         policyProbs[NNPos::locToPos(Board::PASS_LOC,boardXSize,nnXLen,nnYLen)] = (float)rand.nextGaussian();
 
         resultBuf->result->nnXLen = nnXLen;
         resultBuf->result->nnYLen = nnYLen;
         if(resultBuf->includeOwnerMap) {
-          float* whiteOwnerMap = new float[nnXLen*nnYLen];
-          for(int i = 0; i<nnXLen*nnYLen; i++)
-            whiteOwnerMap[i] = 0.0;
-          for(int y = 0; y<boardYSize; y++) {
-            for(int x = 0; x<boardXSize; x++) {
-              int pos = NNPos::xyToPos(x,y,nnXLen);
-              whiteOwnerMap[pos] = (float)rand.nextGaussian() * 0.20f;
-            }
-          }
+          float* whiteOwnerMap = new float[nnXLen*nnYLen]{};
+          Location::forEachPoint(boardXSize,boardYSize,[&](int x, int y, Loc) {
+            int pos = NNPos::xyToPos(x,y,nnXLen);
+            whiteOwnerMap[pos] = (float)rand.nextGaussian() * 0.20f;
+          });
           resultBuf->result->whiteOwnerMap = whiteOwnerMap;
         }
         else {
@@ -998,10 +869,7 @@ void NNEvaluator::serve(
         testAssert(resultBufs[row] != NULL);
         emptyOutput->nnXLen = nnXLen;
         emptyOutput->nnYLen = nnYLen;
-        if(resultBufs[row]->includeOwnerMap)
-          emptyOutput->whiteOwnerMap = new float[nnXLen*nnYLen];
-        else
-          emptyOutput->whiteOwnerMap = NULL;
+        emptyOutput->whiteOwnerMap = resultBufs[row]->includeOwnerMap ? new float[nnXLen*nnYLen] : nullptr;
         outputBuf.push_back(emptyOutput);
       }
 
@@ -1072,13 +940,9 @@ void NNEvaluator::waitForNextNNEvalIfAny() {
   numEvalsToAwaken--;
 }
 
-
 static double softPlus(double x) {
   // Avoid blowup
-  if(x > 40.0)
-    return x;
-  else
-    return log(1.0 + exp(x));
+  return x > 40.0 ? x : log(1.0 + exp(x));
 }
 
 static const int daggerPattern[9][8] = {
@@ -1285,8 +1149,7 @@ void NNEvaluator::evaluate(
 
     if(nnInputParams.avoidMYTDaggerHack && xSize >= 13 && ySize >= 13) {
       for(int symmetry = 0; symmetry < 8; symmetry++) {
-        Loc banned = Board::NULL_LOC;
-        if(daggerMatch(board, nextPlayer, banned, symmetry)) {
+        if(Loc banned = Board::NULL_LOC; daggerMatch(board, nextPlayer, banned, symmetry)) {
           if(banned != Board::NULL_LOC) {
             isLegal[NNPos::locToPos(banned,xSize,nnXLen,nnYLen)] = false;
           }
@@ -1575,7 +1438,6 @@ void NNEvaluator::evaluate(
     }
   }
 
-
   // And record the nnHash in the result and put it into the table
   buf.result->nnHash = nnHash;
   if(nnCacheTable != NULL)
@@ -1585,17 +1447,6 @@ void NNEvaluator::evaluate(
 
 // Uncomment this to lower the effective hash size down to one where we get true collisions
 // #define SIMULATE_TRUE_HASH_COLLISIONS
-
-NNCacheTable::Bucket::Bucket()
-  :clock(0)
-{
-  for(int i = 0; i<BUCKET_SIZE; i++) {
-    tags[i] = 0;
-    lastUsed[i] = 0;
-  }
-}
-NNCacheTable::Bucket::~Bucket()
-{}
 
 static inline uint32_t nnCacheTag(Hash128 nnHash) {
 #if defined(SIMULATE_TRUE_HASH_COLLISIONS)
@@ -1694,8 +1545,7 @@ void NNCacheTable::set(const shared_ptr<NNOutput>& p) {
         target = i;
         break;
       }
-      uint32_t age = bucket.clock - bucket.lastUsed[i];
-      if(age >= oldestAge) {
+      if(uint32_t age = bucket.clock - bucket.lastUsed[i]; age >= oldestAge) {
         oldestAge = age;
         oldest = i;
       }

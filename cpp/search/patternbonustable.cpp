@@ -73,9 +73,7 @@ PatternBonusEntry PatternBonusTable::get(Hash128 hash) const {
 
   const std::map<Hash128,PatternBonusEntry>& subMap = entries[subMapIdx];
   auto iter = subMap.find(hash);
-  if(iter == subMap.end())
-    return PatternBonusEntry();
-  return iter->second;
+  return iter == subMap.end() ? PatternBonusEntry() : iter->second;
 }
 
 PatternBonusEntry PatternBonusTable::get(Player pla, Loc moveLoc, const Board& board) const {
@@ -124,8 +122,7 @@ void PatternBonusTable::addBonusForGameMoves(const BoardHistory& game, double bo
     Player pla = game.moveHistory[i].pla;
     Loc loc = game.moveHistory[i].loc;
     //We first play the move to see if it's a move we can accept
-    bool suc = hist.makeBoardMoveTolerant(board, loc, pla);
-    if(!suc)
+    if(!hist.makeBoardMoveTolerant(board, loc, pla))
       break;
     if(onlyPla == C_EMPTY || onlyPla == pla) {
       for(int flipColors = 0; flipColors < 2; flipColors++) {
@@ -204,9 +201,8 @@ void PatternBonusTable::avoidRepeatedSgfMoves(
     bool hashComments = true;
     bool hashParent = true;
     bool flipIfPassOrWFirst = false;
-    bool allowGameOver = false;
     std::set<Hash128> uniqueHashes;
-    sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, allowGameOver, NULL, posHandler);
+    sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, /*allowGameOver=*/false, NULL, posHandler);
     logger.write("Added " + Global::uint64ToString(hashesThisGame.size()) + " shapes to penalize repeats for " + logSource + " from " + fileName);
 
     factor *= decayOlderFilesLambda;
@@ -247,8 +243,7 @@ void PatternBonusTable::avoidRepeatedPosMovesAndDeleteExcessFiles(
         try {
           posSample = Sgf::PositionSample::ofJsonLine(line);
         }
-        catch(const StringError& err) {
-          (void)err;
+        catch(const StringError& /*err*/) {
           numPosLoadErrors += 1;
           continue;
         }

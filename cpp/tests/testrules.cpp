@@ -1,6 +1,8 @@
 #include "../tests/tests.h"
 #include "../dataio/sgf.h"
 
+#include <algorithm>
+
 using namespace std;
 using namespace TestCommon;
 
@@ -79,6 +81,58 @@ static double finalScoreIfGameEndedNow(const BoardHistory& baseHist, const Board
 void Tests::runRulesTests() {
   cout << "Running rules tests" << endl;
   ostringstream out;
+
+  {
+    const Rules base = Rules::getTrompTaylorish();
+    testAssert(base == Rules::parseRules("TrompTaylor"));
+    testAssert(!(base != Rules()));
+    auto checkField = [&](auto field, auto value) {
+      Rules changed = base;
+      changed.*field = value;
+      testAssert(!(changed == base) && changed != base);
+      testAssert(changed.equalsIgnoringKomi(base) == (changed.komi != base.komi));
+    };
+    checkField(&Rules::koRule,Rules::KO_SIMPLE);
+    checkField(&Rules::scoringRule,Rules::SCORING_TERRITORY);
+    checkField(&Rules::taxRule,Rules::TAX_SEKI);
+    checkField(&Rules::multiStoneSuicideLegal,false);
+    checkField(&Rules::hasButton,true);
+    checkField(&Rules::whiteHandicapBonusRule,Rules::WHB_N);
+    checkField(&Rules::friendlyPassOk,true);
+    checkField(&Rules::komi,6.5f);
+  }
+
+  //Black can recreate the initial position by self-capturing at a never-played point.
+  //Check each ban against actual play on a copy, without the occupancy shortcut.
+  for(int koRule: {Rules::KO_POSITIONAL,Rules::KO_SITUATIONAL,Rules::KO_SPIGHT}) {
+    for(bool suicideLegal: {false,true}) {
+      Rules rules;
+      rules.koRule = koRule;
+      rules.multiStoneSuicideLegal = suicideLegal;
+      Board board = Board::parseBoard(3,3,"..O\nOOO\n...");
+      BoardHistory hist(board,P_BLACK,rules,0,BoardHistoryModes(false,false));
+      makeMoveAssertLegal(hist,board,Location::getLoc(0,0,3),P_BLACK,__LINE__);
+      makeMoveAssertLegal(hist,board,Board::PASS_LOC,P_WHITE,__LINE__);
+      Loc suicide = Location::getLoc(1,0,3);
+      testAssert(!hist.wasEverOccupiedOrPlayed[suicide] && board.isSuicide(suicide,P_BLACK));
+      testAssert(hist.superKoBanned[suicide] == (suicideLegal && koRule == Rules::KO_POSITIONAL));
+      const auto& history = hist.koHashHistory;
+      for(int y = 0; y<3; y++) {
+        for(int x = 0; x<3; x++) {
+          Loc loc = Location::getLoc(x,y,3);
+          Board after(board);
+          bool repeated = false;
+          if(after.playMove(loc,P_BLACK,suicideLegal)) {
+            Hash128 hash = after.pos_hash;
+            if(koRule == Rules::KO_SITUATIONAL)
+              hash ^= Board::ZOBRIST_PLAYER_HASH[P_WHITE];
+            repeated = std::find(history.begin(),history.end(),hash) != history.end();
+          }
+          testAssert(hist.superKoBanned[loc] == repeated);
+        }
+      }
+    }
+  }
 
   //Some helpers
   auto printIllegalMoves = [](ostream& o, const Board& board, const BoardHistory& hist, Player pla) {

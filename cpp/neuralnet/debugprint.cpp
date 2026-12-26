@@ -51,8 +51,7 @@ static void printStatsLine(
     name.c_str(), shapeStr.c_str(),
     validCount, minVal, maxVal, mean, rms);
 
-  int n = std::min(numToPrint, totalSize);
-  if(n > 0) {
+  if(int n = std::min(numToPrint, totalSize); n > 0) {
     fprintf(stderr, " first%d=", n);
     for(int i = 0; i < n; i++)
       fprintf(stderr, " %.6g", data[i]);

@@ -45,6 +45,16 @@ int MainCmds::printclockinfo(const vector<string>& args) {
   return 0;
 }
 
+static NNEvaluator* loadOptionalModel(ConfigParser& cfg, Logger& logger, Rand& rand, const string& modelFile) {
+  if(cfg.getFileName().empty())
+    return nullptr;
+  SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
+  Setup::initializeSession(cfg);
+  auto* nnEval = Setup::LocalModelSetup{cfg,logger,rand,params.numThreads,Setup::SETUP_FOR_GTP}.load(modelFile);
+  logger.write("Loaded neural net");
+  return nnEval;
+}
+
 int MainCmds::sampleinitializations(const vector<string>& args) {
   Board::initHash();
   ScoreValue::initTables();
@@ -53,52 +63,26 @@ int MainCmds::sampleinitializations(const vector<string>& args) {
   string modelFile;
   int numToGen;
   bool evaluate;
-  try {
+  {
     KataGoCommandLine cmd("View startposes");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<int> numToGenArg("","num","Num to gen",false,1,"N");
-    TCLAP::SwitchArg evaluateArg("","evaluate","Print out values and scores on the inited poses");
-    cmd.add(numToGenArg);
-    cmd.add(evaluateArg);
+    cmd.bindValue(numToGen, "num","Num to gen",false,1,"N");
+    cmd.bindSwitch(evaluate, "evaluate","Print out values and scores on the inited poses");
     cmd.parseArgs(args);
-    numToGen = numToGenArg.getValue();
-    evaluate = evaluateArg.getValue();
 
     cmd.getConfigAllowEmpty(cfg);
     if(cfg.getFileName() != "")
       modelFile = cmd.getModelFile();
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   Rand rand;
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
-  NNEvaluator* nnEval = NULL;
-  if(cfg.getFileName() != "") {
-    SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
-    {
-      Setup::initializeSession(cfg);
-      const int expectedConcurrentEvals = params.numThreads;
-      const bool defaultRequireExactNNLen = false;
-      const bool disableFP16 = false;
-      const string expectedSha256 = "";
-      nnEval = Setup::initializeNNEvaluator(
-        modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-        Board::MAX_LEN,Board::MAX_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_GTP
-      );
-    }
-    logger.write("Loaded neural net");
-  }
-
+  NNEvaluator* nnEval = loadOptionalModel(cfg,logger,rand,modelFile);
   AsyncBot* evalBot;
   {
     SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_DISTRIBUTED);
@@ -111,8 +95,7 @@ int MainCmds::sampleinitializations(const vector<string>& args) {
   //Play no moves in game, since we're sampling initializations
   cfg.overrideKey("maxMovesPerGame","0");
 
-  const bool isDistributed = false;
-  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, /*isDistributed=*/false);
   GameRunner* gameRunner = new GameRunner(cfg, playSettings, logger);
 
   for(int i = 0; i<numToGen; i++) {
@@ -153,8 +136,7 @@ int MainCmds::sampleinitializations(const vector<string>& args) {
 
   delete gameRunner;
   delete evalBot;
-  if(nnEval != NULL)
-    delete nnEval;
+  delete nnEval;
 
   ScoreValue::freeTables();
   return 0;
@@ -166,7 +148,7 @@ int MainCmds::evalrandominits(const vector<string>& args) {
 
   ConfigParser cfg;
   string modelFile;
-  try {
+  {
     KataGoCommandLine cmd("Eval random inits");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
@@ -178,34 +160,12 @@ int MainCmds::evalrandominits(const vector<string>& args) {
     if(cfg.getFileName() != "")
       modelFile = cmd.getModelFile();
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   Rand rand;
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
-  NNEvaluator* nnEval = NULL;
-  if(cfg.getFileName() != "") {
-    SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
-    {
-      Setup::initializeSession(cfg);
-      const int expectedConcurrentEvals = params.numThreads;
-      const bool defaultRequireExactNNLen = false;
-      const bool disableFP16 = false;
-      const string expectedSha256 = "";
-      nnEval = Setup::initializeNNEvaluator(
-        modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-        Board::MAX_LEN,Board::MAX_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_GTP
-      );
-    }
-    logger.write("Loaded neural net");
-  }
-
+  NNEvaluator* nnEval = loadOptionalModel(cfg,logger,rand,modelFile);
   Search* evalBot;
   {
     SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_DISTRIBUTED);
@@ -244,8 +204,7 @@ int MainCmds::evalrandominits(const vector<string>& args) {
     cout << numInitialMovesToPlay << "," << values.winLossValue << "," << values.lead << endl;
   }
   delete evalBot;
-  if(nnEval != NULL)
-    delete nnEval;
+  delete nnEval;
 
   ScoreValue::freeTables();
   return 0;
@@ -258,29 +217,22 @@ int MainCmds::searchentropyanalysis(const vector<string>& args) {
   ConfigParser cfg;
   string modelFile;
   string boardSizeDataset;
-  try {
+  {
     KataGoCommandLine cmd("Analyze search entropy across datasets");
     cmd.addConfigFileArg(KataGoCommandLine::defaultGtpConfigFileName(),"gtp_example.cfg");
     cmd.addModelFileArg();
-    TCLAP::ValueArg<string> boardSizeDatasetArg("","boardsizedataset", "Dataset to analyze (9,13,19,10x14,rectangle)", true, "", "SIZE");
-    cmd.add(boardSizeDatasetArg);
+    cmd.bindValue(boardSizeDataset, "boardsizedataset", "Dataset to analyze (9,13,19,10x14,rectangle)", true, "", "SIZE");
     cmd.addOverrideConfigArg();
 
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
-    boardSizeDataset = boardSizeDatasetArg.getValue();
     cmd.getConfig(cfg);
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   Rand rand;
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.write("Search Entropy Analysis");
   logger.write("Model: " + modelFile);
   logger.write("Dataset: " + boardSizeDataset);
@@ -289,15 +241,7 @@ int MainCmds::searchentropyanalysis(const vector<string>& args) {
   NNEvaluator* nnEval = NULL;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = params.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-      Board::MAX_LEN,Board::MAX_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_GTP
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,rand,params.numThreads,Setup::SETUP_FOR_GTP}.load(modelFile);
   }
   logger.write("Loaded neural net");
 
@@ -376,12 +320,10 @@ int MainCmds::searchentropyanalysis(const vector<string>& args) {
     Player pla;
     BoardHistory hist;
     Rules initialRules;
-    const bool useBeganInEncorePhase = false;
-    sgfObj->setupInitialBoardAndHist(initialRules, board, pla, hist, bot->getRootHist().modes, useBeganInEncorePhase);
+    sgfObj->setupInitialBoardAndHist(initialRules, board, pla, hist, bot->getRootHist().modes, /*useBeganInEncorePhase=*/false);
 
     for(int i = 0; i < turnIdx; i++) {
-      Loc moveLoc = sgfObj->moves[i].loc;
-      if(moveLoc != Board::NULL_LOC && hist.isLegal(board, moveLoc, pla)) {
+      if(Loc moveLoc = sgfObj->moves[i].loc; moveLoc != Board::NULL_LOC && hist.isLegal(board, moveLoc, pla)) {
         hist.makeBoardMoveAssumeLegal(board, moveLoc, pla, NULL);
         pla = getOpp(pla);
       }
@@ -487,37 +429,27 @@ int MainCmds::selfplaysurprisedump(const vector<string>& args) {
   string outputFile;
   int64_t numGamesTotal;
   bool reanalyzeAll;
-  try {
+  {
     KataGoCommandLine cmd("Run selfplay games with a fixed model and dump per-position policy and value surprise stats to csv");
     cmd.addConfigFileArg("","selfplay config file");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> outputArg("","output","Csv file to write one row per recorded turn to",true,string(),"FILE");
     TCLAP::ValueArg<int> numGamesArg("","num-games","Number of games to run",true,0,"N");
-    TCLAP::SwitchArg reanalyzeAllArg("","reanalyze-all","Instead of disabling reanalysis, reanalyze every cheap-search position, so each such row records both the cheap search's (before) and the full search's (after) surprise stats");
-    cmd.add(outputArg);
+    cmd.bindValue(outputFile, "output","Csv file to write one row per recorded turn to",true,string(),"FILE");
     cmd.add(numGamesArg);
-    cmd.add(reanalyzeAllArg);
+    cmd.bindSwitch(reanalyzeAll, "reanalyze-all","Instead of disabling reanalysis, reanalyze every cheap-search position, so each such row records both the cheap search's (before) and the full search's (after) surprise stats");
     cmd.parseArgs(args);
-    outputFile = outputArg.getValue();
     numGamesTotal = numGamesArg.getValue();
-    reanalyzeAll = reanalyzeAllArg.getValue();
-    if(numGamesTotal <= 0)
-      throw StringError("-num-games must be positive");
+    StringError::raiseIf(numGamesTotal <= 0, "-num-games must be positive");
 
     cmd.getConfig(cfg);
     modelFile = cmd.getModelFile();
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   Rand seedRand;
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.write("Selfplay surprise stats dump");
   logger.write("Model: " + modelFile);
 
@@ -525,8 +457,7 @@ int MainCmds::selfplaysurprisedump(const vector<string>& args) {
   const string gameSeedBase = Global::uint64ToHexString(seedRand.nextUInt64());
 
   const SearchParams baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
-  const bool isDistributed = false;
-  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, /*isDistributed=*/false);
   if(reanalyzeAll) {
     //Reanalyze every cheap-search position, so that every cheap-search row records both the cheap search's
     //surprise stats (the ones that would drive reanalysis selection, preserved as origPolicySurprise and
@@ -559,11 +490,10 @@ int MainCmds::selfplaysurprisedump(const vector<string>& args) {
   {
     const int expectedConcurrentEvals = cfg.getInt("numSearchThreads") * numGameThreads;
     const bool defaultRequireExactNNLen = minBoardXSizeUsed == maxBoardXSizeUsed && minBoardYSizeUsed == maxBoardYSizeUsed;
-    const bool disableFP16 = false;
     const string expectedSha256 = "";
     nnEval = Setup::initializeNNEvaluator(
       modelFile,modelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      maxBoardXSizeUsed,maxBoardYSizeUsed,Setup::MaxBatchSizeRequest::requireFromConfig(),defaultRequireExactNNLen,disableFP16,
+      maxBoardXSizeUsed,maxBoardYSizeUsed,Setup::MaxBatchSizeRequest::requireFromConfig(),defaultRequireExactNNLen,/*disableFP16=*/false,
       Setup::SETUP_FOR_OTHER
     );
   }

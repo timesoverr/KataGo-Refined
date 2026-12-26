@@ -48,6 +48,7 @@
 #error "Define only one of KATAGO_GPU_CUDA and KATAGO_GPU_HIP (the gates below are if/else)"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <map>
@@ -60,6 +61,9 @@
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/sgfmetadata.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/nnoutputbatch.h"
+#include "../neuralnet/backendblocks.h"
+#include <type_traits>
 #include "../neuralnet/desc.h"
 
 #include "../core/simpleallocator.h"
@@ -217,8 +221,7 @@ struct SDPAGraphCache {
     if(!key.usingFP16)
       return nullptr;
 
-    auto it = plansByKey.find(key);
-    if(it != plansByKey.end())
+    if(auto it = plansByKey.find(key); it != plansByKey.end())
       return it->second;
 
     namespace fe = cudnn_frontend;
@@ -373,8 +376,7 @@ static bool isCkFmhaSupportedArch(const hipDeviceProp_t& prop) {
 // slower. Extend this list if NHWC measures faster there too, testable via rocmUseNHWC=true.
 static bool isNhwcFp16PreferredArch(const hipDeviceProp_t& prop) {
   std::string arch(prop.gcnArchName);
-  size_t colonPos = arch.find(':');
-  if(colonPos != std::string::npos)
+  if(size_t colonPos = arch.find(':'); colonPos != std::string::npos)
     arch = arch.substr(0, colonPos);
   return
     arch == "gfx908" || arch == "gfx90a" ||
@@ -396,8 +398,7 @@ struct OwnedComputeStream {
   OwnedComputeStream() { CUDA_ERR("CudaHandles",cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking)); }
   ~OwnedComputeStream() { (void)cudaStreamDestroy(stream); }
   operator cudaStream_t() const { return stream; }
-  OwnedComputeStream(const OwnedComputeStream&) = delete;
-  OwnedComputeStream& operator=(const OwnedComputeStream&) = delete;
+  KATAGO_DISABLE_COPY(OwnedComputeStream);
 };
 
 //Owners for the cublas/hipblas and cudnn/miopen library handles held by CudaHandles.
@@ -406,16 +407,14 @@ struct OwnedCublasHandle {
   OwnedCublasHandle() { CUBLAS_ERR("CudaHandles",cublasCreate(&handle)); }
   ~OwnedCublasHandle() { (void)cublasDestroy(handle); }
   operator cublasHandle_t() const { return handle; }
-  OwnedCublasHandle(const OwnedCublasHandle&) = delete;
-  OwnedCublasHandle& operator=(const OwnedCublasHandle&) = delete;
+  KATAGO_DISABLE_COPY(OwnedCublasHandle);
 };
 struct OwnedCudnnHandle {
   cudnnHandle_t handle;
   OwnedCudnnHandle() { CUDNN_ERR("CudaHandles",cudnnCreate(&handle)); }
   ~OwnedCudnnHandle() { (void)cudnnDestroy(handle); }
   operator cudnnHandle_t() const { return handle; }
-  OwnedCudnnHandle(const OwnedCudnnHandle&) = delete;
-  OwnedCudnnHandle& operator=(const OwnedCudnnHandle&) = delete;
+  KATAGO_DISABLE_COPY(OwnedCudnnHandle);
 };
 
 //Owner for a vendor descriptor object (ConvLayer's filter/convolution descriptors). Starts
@@ -426,8 +425,7 @@ struct OwnedDesc {
   OwnedDesc() {}
   ~OwnedDesc() { if(desc != nullptr) (void)DestroyFn(desc); }
   operator T() const { return desc; }
-  OwnedDesc(const OwnedDesc&) = delete;
-  OwnedDesc& operator=(const OwnedDesc&) = delete;
+  KATAGO_DISABLE_COPY(OwnedDesc);
 };
 
 //Owner for a raw device buffer (filled via CudaUtils::mallocAndCopyToDevice and the like).
@@ -435,8 +433,7 @@ struct OwnedDeviceBuf {
   void* buf = nullptr;
   OwnedDeviceBuf() {}
   ~OwnedDeviceBuf() { if(buf != nullptr) (void)cudaFree(buf); }
-  OwnedDeviceBuf(const OwnedDeviceBuf&) = delete;
-  OwnedDeviceBuf& operator=(const OwnedDeviceBuf&) = delete;
+  KATAGO_DISABLE_COPY(OwnedDeviceBuf);
 };
 
 //Refcounted owner for a device weight buffer that may be shared between the compute handles of
@@ -511,8 +508,7 @@ static SharedDeviceBuf mallocAndCopyToDeviceMaybeShared(
   CUDA_ERR(name.c_str(), cudaGetDevice(&device));
   Key key{shareKey, (int)kind, device, useFP16};
   std::lock_guard<std::mutex> lock(registryMutex);
-  auto it = registry.find(key);
-  if(it != registry.end()) {
+  if(auto it = registry.find(key); it != registry.end()) {
     std::shared_ptr<void> p = it->second.lock();
     if(p != nullptr) {
       out.owner = p;
@@ -635,8 +631,7 @@ struct CudaHandles {
     return new CudaHandles(prop.major, prop.minor);
   }
 
-  CudaHandles(const CudaHandles&) = delete;
-  CudaHandles& operator=(const CudaHandles&) = delete;
+  KATAGO_DISABLE_COPY(CudaHandles);
 };
 #else  // KATAGO_GPU_HIP
 struct CudaHandles {
@@ -709,8 +704,7 @@ struct CudaHandles {
     bool decided = false;
     int instance = -1;
     FusedGemmChoice() = default;
-    FusedGemmChoice(const FusedGemmChoice&) = delete;
-    FusedGemmChoice& operator=(const FusedGemmChoice&) = delete;
+    KATAGO_DISABLE_COPY(FusedGemmChoice);
     ~FusedGemmChoice() {
       for(hipEvent_t e : sampleEvents)
         (void)hipEventDestroy(e);
@@ -763,8 +757,7 @@ struct CudaHandles {
     return new CudaHandles(prop.major, prop.minor, NULL, isCkFmhaSupportedArch(prop), false);
   }
 
-  CudaHandles(const CudaHandles&) = delete;
-  CudaHandles& operator=(const CudaHandles&) = delete;
+  KATAGO_DISABLE_COPY(CudaHandles);
 };
 #endif
 
@@ -1040,8 +1033,7 @@ struct ByBatchSize {
     data = new T[maxBatchSize]();  //value-init: descriptor entries start null
   }
 
-  ByBatchSize(const ByBatchSize&) = delete;
-  ByBatchSize& operator=(const ByBatchSize&) = delete;
+  KATAGO_DISABLE_COPY(ByBatchSize);
 
   ~ByBatchSize() {
     if(destroyFunc != nullptr && data != nullptr) {
@@ -1194,9 +1186,7 @@ struct ScratchBuffers {
   std::unique_ptr<SizedBuf<void*>> attnBiasBuf;
   bool attnBiasBuiltThisForward = false;
 
-  ScratchBuffers() = delete;
-  ScratchBuffers(const ScratchBuffers&) = delete;
-  ScratchBuffers& operator=(const ScratchBuffers&) = delete;
+  KATAGO_DISABLE_COPY(ScratchBuffers);
 
   ScratchBuffers(int maxBatchSize_, int nnXLen, int nnYLen, bool useFP16)
     : maxBatchSize(maxBatchSize_),
@@ -1271,9 +1261,7 @@ struct ConvLayer {
   SharedDeviceBuf matmulWeightBuf;
   bool usingFP16;
 
-  ConvLayer() = delete;
-  ConvLayer(const ConvLayer&) = delete;
-  ConvLayer& operator=(const ConvLayer&) = delete;
+  KATAGO_DISABLE_COPY(ConvLayer);
 
   ConvLayer(
     CudaHandles* cudaHandles,
@@ -1416,8 +1404,7 @@ struct ConvLayer {
           &returnedAlgoCount,
           results
         ));
-        if(returnedAlgoCount <= 0)
-          throw StringError("cudnnGetConvolutionForwardAlgorithm_v7 returned no algorithms?");
+        StringError::raiseIf(returnedAlgoCount <= 0, "cudnnGetConvolutionForwardAlgorithm_v7 returned no algorithms?");
         (*convolutionAlgorithms)[batchSize] = results[0];
 #else
         size_t bytesMemoryLimit = 0;
@@ -1606,9 +1593,7 @@ struct ConvLayer {
   // both filters exist at once.
   SharedDeviceBuf nchwFilterBuf;
 
-  ConvLayer() = delete;
-  ConvLayer(const ConvLayer&) = delete;
-  ConvLayer& operator=(const ConvLayer&) = delete;
+  KATAGO_DISABLE_COPY(ConvLayer);
 
   ConvLayer(
     CudaHandles* cudaHandles,
@@ -1806,8 +1791,7 @@ struct ConvLayer {
         outputDescriptor,
         &availableAlgoCount
       ));
-      if(availableAlgoCount <= 0)
-        throw StringError("miopenConvolutionForwardGetSolutionCount returned 0 algorithms?");
+      StringError::raiseIf(availableAlgoCount <= 0, "miopenConvolutionForwardGetSolutionCount returned 0 algorithms?");
       std::vector<miopenConvSolution_t> solutions(availableAlgoCount);
       size_t returnedAlgoCount = 0;
       CUDNN_ERR(name.c_str(),miopenConvolutionForwardGetSolution(
@@ -1820,8 +1804,7 @@ struct ConvLayer {
           &returnedAlgoCount,
           solutions.data()
         ));
-      if(returnedAlgoCount <= 0)
-        throw StringError("miopenConvolutionForwardGetSolution returned no algorithms?");
+      StringError::raiseIf(returnedAlgoCount <= 0, "miopenConvolutionForwardGetSolution returned no algorithms?");
       (*convolutionAlgorithms)[batchSize] = solutions[0];
       // MIOpen stamps its naive fallback with a sentinel time of 1000ms so that it sorts last.
       // Do not also test the solver id: ids are not stable across MIOpen versions, and one that
@@ -2092,9 +2075,7 @@ struct BatchNormLayer {
   OwnedDeviceBuf mergedScaleBuf;
   OwnedDeviceBuf mergedBiasBuf;
 
-  BatchNormLayer() = delete;
-  BatchNormLayer(const BatchNormLayer&) = delete;
-  BatchNormLayer& operator=(const BatchNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(BatchNormLayer);
 
   BatchNormLayer(
     CudaHandles* cudaHandles,
@@ -2172,9 +2153,7 @@ struct MatMulLayer {
   // some shapes.
   SharedDeviceBuf matBufOutMajor;
 
-  MatMulLayer() = delete;
-  MatMulLayer(const MatMulLayer&) = delete;
-  MatMulLayer& operator=(const MatMulLayer&) = delete;
+  KATAGO_DISABLE_COPY(MatMulLayer);
 
   // tokenGemm: this layer's apply() always multiplies over every board position of the batch
   // (transformer projections), so it is worth the fused GEMM path (ROCm only).
@@ -2209,9 +2188,8 @@ struct MatMulLayer {
   }
 
   size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles
+    CudaHandles* /*cudaHandles*/
   ) const {
-    (void)cudaHandles;
     size_t workspaceBytes = 0;
     return workspaceBytes;
   }
@@ -2447,9 +2425,7 @@ struct MatBiasLayer {
 
   OwnedDeviceBuf biasBuf;
 
-  MatBiasLayer() = delete;
-  MatBiasLayer(const MatBiasLayer&) = delete;
-  MatBiasLayer& operator=(const MatBiasLayer&) = delete;
+  KATAGO_DISABLE_COPY(MatBiasLayer);
 
   MatBiasLayer(
     CudaHandles* cudaHandles,
@@ -2500,9 +2476,7 @@ struct NormActConv {
   const bool usingFP16;
   const bool usingNHWC;
 
-  NormActConv() = delete;
-  NormActConv(const NormActConv&) = delete;
-  NormActConv& operator=(const NormActConv&) = delete;
+  KATAGO_DISABLE_COPY(NormActConv);
 
   NormActConv(
     CudaHandles* cudaHandles,
@@ -2526,18 +2500,8 @@ struct NormActConv {
     testAssert(norm.numChannels == conv.inChannels);
   }
 
-  ~NormActConv()
-  {}
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-    b = conv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return conv.requiredWorkspaceBytes(cudaHandles,batchSize);
   }
 
   void apply(
@@ -2569,9 +2533,7 @@ struct ResidualBlock {
   const NormActConv normActConv1;
   const NormActConv normActConv2;
 
-  ResidualBlock() = delete;
-  ResidualBlock(const ResidualBlock&) = delete;
-  ResidualBlock& operator=(const ResidualBlock&) = delete;
+  KATAGO_DISABLE_COPY(ResidualBlock);
 
   ResidualBlock(
     CudaHandles* cudaHandles,
@@ -2587,20 +2549,11 @@ struct ResidualBlock {
   {
   }
 
-  ~ResidualBlock()
-  {}
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-    b = normActConv1.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = normActConv2.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      normActConv1.requiredWorkspaceBytes(cudaHandles,batchSize),
+      normActConv2.requiredWorkspaceBytes(cudaHandles,batchSize)
+    });
   }
 
   void apply(
@@ -2641,9 +2594,7 @@ struct GlobalPoolingResidualBlock {
   const bool usingFP16;
   const bool usingNHWC;
 
-  GlobalPoolingResidualBlock() = delete;
-  GlobalPoolingResidualBlock(const GlobalPoolingResidualBlock&) = delete;
-  GlobalPoolingResidualBlock& operator=(const GlobalPoolingResidualBlock&) = delete;
+  KATAGO_DISABLE_COPY(GlobalPoolingResidualBlock);
 
   GlobalPoolingResidualBlock(
     CudaHandles* cudaHandles,
@@ -2669,26 +2620,14 @@ struct GlobalPoolingResidualBlock {
   {
   }
 
-  ~GlobalPoolingResidualBlock() {
-  }
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-    b = regularConv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = gpoolConv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = gpoolToBiasMul.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = normActConv2.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = sizeof(float)*batchSize*gpoolChannels*nnXLen*nnYLen;
-    bytes = std::max(bytes,b);
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      regularConv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      gpoolConv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      gpoolToBiasMul.requiredWorkspaceBytes(cudaHandles),
+      normActConv2.requiredWorkspaceBytes(cudaHandles,batchSize),
+      sizeof(float)*batchSize*gpoolChannels*nnXLen*nnYLen
+    });
   }
 
   void apply(
@@ -2760,9 +2699,7 @@ struct BlockStack {
   const bool usingNHWC;
   vector<pair<int,unique_ptr_void>> blocks;
 
-  BlockStack() = delete;
-  BlockStack(const BlockStack&) = delete;
-  BlockStack& operator=(const BlockStack&) = delete;
+  KATAGO_DISABLE_COPY(BlockStack);
 
   BlockStack(
     CudaHandles* cudaHandles,
@@ -2806,9 +2743,7 @@ struct NestedBottleneckResidualBlock {
   const BlockStack blocks;
   const NormActConv normActConv2;
 
-  NestedBottleneckResidualBlock() = delete;
-  NestedBottleneckResidualBlock(const NestedBottleneckResidualBlock&) = delete;
-  NestedBottleneckResidualBlock& operator=(const NestedBottleneckResidualBlock&) = delete;
+  KATAGO_DISABLE_COPY(NestedBottleneckResidualBlock);
 
   NestedBottleneckResidualBlock(
     CudaHandles* cudaHandles,
@@ -2825,22 +2760,12 @@ struct NestedBottleneckResidualBlock {
   {
   }
 
-  ~NestedBottleneckResidualBlock()
-  {}
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-    b = normActConv1.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = blocks.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = normActConv2.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      normActConv1.requiredWorkspaceBytes(cudaHandles,batchSize),
+      blocks.requiredWorkspaceBytes(cudaHandles,batchSize),
+      normActConv2.requiredWorkspaceBytes(cudaHandles,batchSize)
+    });
   }
 
   // When inputNormed is set, preBN of trunkBuf has already been computed into trunkScratchBuf.
@@ -2930,9 +2855,7 @@ struct TransformerRMSNormLayer {
   OwnedDeviceBuf weightBuf;
   OwnedDeviceBuf zeroBetaBuf;
 
-  TransformerRMSNormLayer() = delete;
-  TransformerRMSNormLayer(const TransformerRMSNormLayer&) = delete;
-  TransformerRMSNormLayer& operator=(const TransformerRMSNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(TransformerRMSNormLayer);
 
   // With unitGain, normalizes without the gain, which the consumer has folded into its weights
   // (ROCm, see the foldsPreLNGain of the transformer blocks).
@@ -3021,9 +2944,7 @@ struct RMSNormLayer {
   OwnedDeviceBuf gammaBuf;
   OwnedDeviceBuf betaBuf;
 
-  RMSNormLayer() = delete;
-  RMSNormLayer(const RMSNormLayer&) = delete;
-  RMSNormLayer& operator=(const RMSNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(RMSNormLayer);
 
   RMSNormLayer(
     CudaHandles* cudaHandles,
@@ -3229,9 +3150,7 @@ struct TransformerAttentionBlock {
   }
 #endif
 
-  TransformerAttentionBlock() = delete;
-  TransformerAttentionBlock(const TransformerAttentionBlock&) = delete;
-  TransformerAttentionBlock& operator=(const TransformerAttentionBlock&) = delete;
+  KATAGO_DISABLE_COPY(TransformerAttentionBlock);
 
   TransformerAttentionBlock(
     CudaHandles* cudaHandles,
@@ -3416,11 +3335,9 @@ struct TransformerAttentionBlock {
   }
 
   size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
+    CudaHandles* /*cudaHandles*/,
+    int /*batchSize*/
   ) const {
-    (void)cudaHandles;
-    (void)batchSize;
     return 0;
   }
 
@@ -4092,9 +4009,7 @@ struct TransformerFFNBlock {
   }
 #endif
 
-  TransformerFFNBlock() = delete;
-  TransformerFFNBlock(const TransformerFFNBlock&) = delete;
-  TransformerFFNBlock& operator=(const TransformerFFNBlock&) = delete;
+  KATAGO_DISABLE_COPY(TransformerFFNBlock);
 
   TransformerFFNBlock(
     CudaHandles* cudaHandles,
@@ -4196,15 +4111,10 @@ struct TransformerFFNBlock {
     }
   }
 
-  ~TransformerFFNBlock()
-  {}
-
   size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
+    CudaHandles* /*cudaHandles*/,
+    int /*batchSize*/
   ) const {
-    (void)cudaHandles;
-    (void)batchSize;
     return 0;
   }
 
@@ -4384,6 +4294,10 @@ struct TransformerFFNBlock {
 
 //------------------------------------------------------------------------------
 
+using RuntimeBlocks = BackendBlocks<
+  ResidualBlock,GlobalPoolingResidualBlock,NestedBottleneckResidualBlock,TransformerAttentionBlock,TransformerFFNBlock
+>;
+
 BlockStack::BlockStack(
   CudaHandles* cudaHandles,
   CudnnManager* manager,
@@ -4402,125 +4316,26 @@ BlockStack::BlockStack(
   usingFP16(useFP16),
   usingNHWC(useNHWC)
 {
-  testAssert(numBlocks == descBlocks.size());
-  for(int i = 0; i<numBlocks; i++) {
-    if(descBlocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* blockDesc = (ResidualBlockDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new ResidualBlock(
-          cudaHandles,
-          manager,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16,
-          useNHWC
-        )
-      );
-      blocks.emplace_back(ORDINARY_BLOCK_KIND,std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* blockDesc = (GlobalPoolingResidualBlockDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new GlobalPoolingResidualBlock(
-          cudaHandles,
-          manager,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16,
-          useNHWC
-        )
-      );
-      blocks.emplace_back(GLOBAL_POOLING_BLOCK_KIND,std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* blockDesc = (NestedBottleneckResidualBlockDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new NestedBottleneckResidualBlock(
-          cudaHandles,
-          manager,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16,
-          useNHWC
-        )
-      );
-      blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND,std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionDesc* blockDesc = (TransformerAttentionDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new TransformerAttentionBlock(
-          cudaHandles,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16,
-          useNHWC
-        )
-      );
-      blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNDesc* blockDesc = (TransformerFFNDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new TransformerFFNBlock(
-          cudaHandles,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16,
-          useNHWC
-        )
-      );
-      blocks.emplace_back(TRANSFORMER_FFN_BLOCK_KIND, std::move(blockPtr));
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  testAssert(descBlocks.size() == (size_t)numBlocks);
+  RuntimeBlocks::build(descBlocks,blocks,[&](auto types, const auto* desc) {
+    using Layer = typename decltype(types)::Layer;
+    if constexpr(decltype(types)::transformer)
+      return make_unique_void(new Layer(cudaHandles,desc,nnXLen,nnYLen,useFP16,useNHWC));
+    else
+      return make_unique_void(new Layer(cudaHandles,manager,desc,nnXLen,nnYLen,useFP16,useNHWC));
+  });
 }
-BlockStack::~BlockStack() {
-}
+BlockStack::~BlockStack() = default;
 
 size_t BlockStack::requiredWorkspaceBytes(
   CudaHandles* cudaHandles,
   int batchSize
 ) const {
   size_t bytes = 0;
-  size_t b;
-
-  for(int i = 0; i<blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlock* block = (ResidualBlock*)blocks[i].second.get();
-      b = block->requiredWorkspaceBytes(cudaHandles,batchSize);
-      bytes = std::max(bytes,b);
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlock* block = (GlobalPoolingResidualBlock*)blocks[i].second.get();
-      b = block->requiredWorkspaceBytes(cudaHandles,batchSize);
-      bytes = std::max(bytes,b);
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlock* block = (NestedBottleneckResidualBlock*)blocks[i].second.get();
-      b = block->requiredWorkspaceBytes(cudaHandles,batchSize);
-      bytes = std::max(bytes,b);
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionBlock* block = (TransformerAttentionBlock*)blocks[i].second.get();
-      b = block->requiredWorkspaceBytes(cudaHandles, batchSize);
-      bytes = std::max(bytes, b);
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNBlock* block = (TransformerFFNBlock*)blocks[i].second.get();
-      b = block->requiredWorkspaceBytes(cudaHandles, batchSize);
-      bytes = std::max(bytes, b);
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
+  for(const auto& block: blocks) {
+    RuntimeBlocks::visit(block,[&](auto* layer) {
+      bytes = std::max(bytes,layer->requiredWorkspaceBytes(cudaHandles,batchSize));
+    });
   }
   return bytes;
 }
@@ -4593,103 +4408,38 @@ void BlockStack::apply(
 #endif
     trunkScratchHoldsNorm = false;
 
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      flushPendingDelta();
-      trunkRowSumSq.valid = false;
-      ResidualBlock* block = (ResidualBlock*)blocks[i].second.get();
-      block->apply(
-        cudaHandles,
-        scratch,
-        batchSize,
-        trunkBuf,
-        trunkScratchBuf,
-        maskBuf,
-        workspaceBuf,
-        workspaceBytes
-      );
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      flushPendingDelta();
-      trunkRowSumSq.valid = false;
-      GlobalPoolingResidualBlock* block = (GlobalPoolingResidualBlock*)blocks[i].second.get();
-      block->apply(
-        cudaHandles,
-        scratch,
-        batchSize,
-        trunkBuf,
-        trunkScratchBuf,
-        maskBuf,
-        maskSumBuf,
-        workspaceBuf,
-        workspaceBytes
-      );
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      flushPendingDelta();
-      trunkRowSumSq.valid = false;
-      NestedBottleneckResidualBlock* block = (NestedBottleneckResidualBlock*)blocks[i].second.get();
-      // A following nested bottleneck block's preBN reads only the trunk this block's postConv
-      // writes, so it is computed there (fused into the GEMM where possible).
-      const BatchNormLayer* nextNorm = NULL;
-      if(!isLast && blocks[i+1].first == NESTED_BOTTLENECK_BLOCK_KIND)
-        nextNorm = &((NestedBottleneckResidualBlock*)blocks[i+1].second.get())->normActConv1.norm;
-      block->apply(
-        cudaHandles,
-        scratch,
-        batchSize,
-        trunkBuf,
-        trunkScratchBuf,
-        maskBuf,
-        maskSumBuf,
-        workspaceBuf,
-        workspaceBytes,
-        inputNormed,
-        isLast ? finalNorm : nextNorm,
-        isLast ? finalNormBuf : trunkScratchBuf
-      );
-      trunkScratchHoldsNorm = nextNorm != NULL;
-      finalNormDone |= isLast;
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionBlock* block = (TransformerAttentionBlock*)blocks[i].second.get();
-      block->apply(
-        cudaHandles,
-        scratch,
-        batchSize,
-        trunkBuf,
-        trunkScratchBuf,
-        maskBuf,
-        maskSumBuf,
-        workspaceBuf,
-        workspaceBytes,
-        pendingDeltaArg,
-        trunkRowSumSqArg
-      );
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNBlock* block = (TransformerFFNBlock*)blocks[i].second.get();
-      // On exact boards the residual add is not deferred, so the final norm can follow it here.
-      const bool takesFinalNorm = isLast && maskBuf == NULL;
-      block->apply(
-        cudaHandles,
-        scratch,
-        batchSize,
-        trunkBuf,
-        trunkScratchBuf,
-        maskBuf,
-        maskSumBuf,
-        workspaceBuf,
-        workspaceBytes,
-        pendingDeltaArg,
-        trunkRowSumSqArg,
-        takesFinalNorm ? finalNorm : NULL,
-        takesFinalNorm ? finalNormBuf : NULL
-      );
-      finalNormDone |= takesFinalNorm;
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
+    RuntimeBlocks::visit(blocks[i],[&](auto* block) {
+      using Layer = std::remove_pointer_t<decltype(block)>;
+      if constexpr(!std::is_same_v<Layer,TransformerAttentionBlock> && !std::is_same_v<Layer,TransformerFFNBlock>) {
+        flushPendingDelta();
+        trunkRowSumSq.valid = false;
+      }
+      if constexpr(std::is_same_v<Layer,ResidualBlock>)
+        block->apply(cudaHandles,scratch,batchSize,trunkBuf,trunkScratchBuf,maskBuf,workspaceBuf,workspaceBytes);
+      else if constexpr(std::is_same_v<Layer,GlobalPoolingResidualBlock>)
+        block->apply(cudaHandles,scratch,batchSize,trunkBuf,trunkScratchBuf,maskBuf,maskSumBuf,workspaceBuf,workspaceBytes);
+      else if constexpr(std::is_same_v<Layer,NestedBottleneckResidualBlock>) {
+        // A following nested bottleneck can fuse its first normalization
+        // into this block's final convolution.
+        const BatchNormLayer* nextNorm = nullptr;
+        if(!isLast && blocks[i+1].first == NESTED_BOTTLENECK_BLOCK_KIND)
+          nextNorm = &static_cast<NestedBottleneckResidualBlock*>(blocks[i+1].second.get())->normActConv1.norm;
+        block->apply(cudaHandles,scratch,batchSize,trunkBuf,trunkScratchBuf,maskBuf,maskSumBuf,workspaceBuf,workspaceBytes,
+                     inputNormed,isLast ? finalNorm : nextNorm,isLast ? finalNormBuf : trunkScratchBuf);
+        trunkScratchHoldsNorm = nextNorm != nullptr;
+        finalNormDone |= isLast;
+      }
+      else if constexpr(std::is_same_v<Layer,TransformerAttentionBlock>)
+        block->apply(cudaHandles,scratch,batchSize,trunkBuf,trunkScratchBuf,maskBuf,maskSumBuf,workspaceBuf,workspaceBytes,
+                     pendingDeltaArg,trunkRowSumSqArg);
+      else {
+        // On exact boards the residual add is not deferred.
+        const bool takesFinalNorm = isLast && maskBuf == nullptr;
+        block->apply(cudaHandles,scratch,batchSize,trunkBuf,trunkScratchBuf,maskBuf,maskSumBuf,workspaceBuf,workspaceBytes,
+                     pendingDeltaArg,trunkRowSumSqArg,takesFinalNorm ? finalNorm : nullptr,takesFinalNorm ? finalNormBuf : nullptr);
+        finalNormDone |= takesFinalNorm;
+      }
+    });
 
     if(!cudaHandles->loggedUsingFusedResidualNorm && pendingDelta != NULL) {
       cudaHandles->loggedUsingFusedResidualNorm = true;
@@ -4714,9 +4464,7 @@ struct SGFMetadataEncoder {
   const MatBiasLayer bias2;
   const MatMulLayer mul3;
 
-  SGFMetadataEncoder() = delete;
-  SGFMetadataEncoder(const SGFMetadataEncoder&) = delete;
-  SGFMetadataEncoder& operator=(const SGFMetadataEncoder&) = delete;
+  KATAGO_DISABLE_COPY(SGFMetadataEncoder);
 
   SGFMetadataEncoder(
     CudaHandles* cudaHandles,
@@ -4733,26 +4481,12 @@ struct SGFMetadataEncoder {
   {
   }
 
-  ~SGFMetadataEncoder()
-  {
-  }
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    (void)batchSize;
-    size_t bytes = 0;
-    size_t b;
-
-    b = mul1.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = mul2.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = mul3.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int /*batchSize*/) const {
+    return std::max({
+      mul1.requiredWorkspaceBytes(cudaHandles),
+      mul2.requiredWorkspaceBytes(cudaHandles),
+      mul3.requiredWorkspaceBytes(cudaHandles)
+    });
   }
 
   void apply(
@@ -4804,9 +4538,7 @@ struct Trunk {
   std::unique_ptr<BatchNormLayer> trunkTipBN;
   std::unique_ptr<RMSNormLayer> trunkTipRMSNorm;
 
-  Trunk() = delete;
-  Trunk(const Trunk&) = delete;
-  Trunk& operator=(const Trunk&) = delete;
+  KATAGO_DISABLE_COPY(Trunk);
 
   Trunk(
     CudaHandles* cudaHandles,
@@ -4868,31 +4600,13 @@ struct Trunk {
     testAssert(desc->blocks.size() == numBlocks);
   }
 
-  ~Trunk()
-  {
-  }
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-
-    b = initialConv->requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-
-    b = initialMatMul->requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-
-    if(sgfMetadataEncoder != nullptr) {
-      b = sgfMetadataEncoder->requiredWorkspaceBytes(cudaHandles,batchSize);
-      bytes = std::max(bytes,b);
-    }
-
-    b = blocks.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      initialConv->requiredWorkspaceBytes(cudaHandles,batchSize),
+      initialMatMul->requiredWorkspaceBytes(cudaHandles),
+      sgfMetadataEncoder ? sgfMetadataEncoder->requiredWorkspaceBytes(cudaHandles,batchSize) : size_t{0},
+      blocks.requiredWorkspaceBytes(cudaHandles,batchSize)
+    });
   }
 
   void apply(
@@ -5055,9 +4769,7 @@ struct PolicyHead {
   const MatBiasLayer gpoolToPassBias;
   const MatMulLayer gpoolToPassMul2;
 
-  PolicyHead() = delete;
-  PolicyHead(const PolicyHead&) = delete;
-  PolicyHead& operator=(const PolicyHead&) = delete;
+  KATAGO_DISABLE_COPY(PolicyHead);
 
   PolicyHead(
     CudaHandles* cudaHandles,
@@ -5089,33 +4801,16 @@ struct PolicyHead {
   {
   }
 
-  ~PolicyHead()
-  {
-  }
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-
-    b = p1Conv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = g1Conv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = gpoolToBiasMul.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = p2Conv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = gpoolToPassMul.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = gpoolToPassMul2.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = sizeof(float)*batchSize*g1Channels*nnXLen*nnYLen;
-    bytes = std::max(bytes,b);
-
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      p1Conv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      g1Conv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      gpoolToBiasMul.requiredWorkspaceBytes(cudaHandles),
+      p2Conv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      gpoolToPassMul.requiredWorkspaceBytes(cudaHandles),
+      gpoolToPassMul2.requiredWorkspaceBytes(cudaHandles),
+      sizeof(float)*batchSize*g1Channels*nnXLen*nnYLen
+    });
   }
 
   void apply(
@@ -5236,9 +4931,7 @@ struct ValueHead {
   const MatBiasLayer sv3Bias;
   const ConvLayer vOwnershipConv;
 
-  ValueHead() = delete;
-  ValueHead(const ValueHead&) = delete;
-  ValueHead& operator=(const ValueHead&) = delete;
+  KATAGO_DISABLE_COPY(ValueHead);
 
   ValueHead(
     CudaHandles* cudaHandles,
@@ -5272,34 +4965,16 @@ struct ValueHead {
   {
   }
 
-  ~ValueHead()
-  {
-  }
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-
-    b = v1Conv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = v2Mul.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = v3Mul.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = sizeof(float)*batchSize*v1Channels*nnXLen*nnYLen;
-    bytes = std::max(bytes,b);
-
-    b = sv3Mul.requiredWorkspaceBytes(cudaHandles);
-    bytes = std::max(bytes,b);
-    b = vOwnershipConv.requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = sizeof(float)*batchSize*ownershipChannels*nnXLen*nnYLen;
-    bytes = std::max(bytes,b);
-
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      v1Conv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      v2Mul.requiredWorkspaceBytes(cudaHandles),
+      v3Mul.requiredWorkspaceBytes(cudaHandles),
+      sizeof(float)*batchSize*v1Channels*nnXLen*nnYLen,
+      sv3Mul.requiredWorkspaceBytes(cudaHandles),
+      vOwnershipConv.requiredWorkspaceBytes(cudaHandles,batchSize),
+      sizeof(float)*batchSize*ownershipChannels*nnXLen*nnYLen
+    });
   }
 
 
@@ -5389,9 +5064,7 @@ struct Model {
   std::unique_ptr<ValueHead> valueHead;
   std::unique_ptr<CudnnManager> manager;
 
-  Model() = delete;
-  Model(const Model&) = delete;
-  Model& operator=(const Model&) = delete;
+  KATAGO_DISABLE_COPY(Model);
 
   Model(
     CudaHandles* cudaHandles,
@@ -5428,8 +5101,7 @@ struct Model {
         nnYLen, NNPos::MAX_BOARD_LEN
       ));
 
-    int numFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
-    if(numInputChannels != numFeatures)
+    if(int numFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion); numInputChannels != numFeatures)
       throw StringError(Global::strprintf("Neural net numInputChannels (%d) was not the expected number based on version (%d)",
         numInputChannels, numFeatures
       ));
@@ -5459,25 +5131,12 @@ struct Model {
     valueHead = std::make_unique<ValueHead>(cudaHandles,manager.get(),&desc->valueHead,nnXLen,nnYLen,useFP16,useNHWC);
   }
 
-  ~Model()
-  {
-  }
-
-  size_t requiredWorkspaceBytes(
-    CudaHandles* cudaHandles,
-    int batchSize
-  ) const {
-    size_t bytes = 0;
-    size_t b;
-
-    b = trunk->requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = policyHead->requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-    b = valueHead->requiredWorkspaceBytes(cudaHandles,batchSize);
-    bytes = std::max(bytes,b);
-
-    return bytes;
+  size_t requiredWorkspaceBytes(CudaHandles* cudaHandles, int batchSize) const {
+    return std::max({
+      trunk->requiredWorkspaceBytes(cudaHandles,batchSize),
+      policyHead->requiredWorkspaceBytes(cudaHandles,batchSize),
+      valueHead->requiredWorkspaceBytes(cudaHandles,batchSize)
+    });
   }
 
   void apply(
@@ -5594,153 +5253,55 @@ struct Model {
 
 //------------------------------------------------------------------------------
 
-struct LoadedModel {
-  ModelDesc modelDesc;
-
-  LoadedModel(const string& fileName, const string& expectedSha256) {
-    ModelDesc::loadFromFileMaybeGZipped(fileName,modelDesc,expectedSha256);
-    modelDesc.applyScale8ToReduceActivations();
-  }
-
-  LoadedModel() = delete;
-  LoadedModel(const LoadedModel&) = delete;
-  LoadedModel& operator=(const LoadedModel&) = delete;
-};
-
-LoadedModel* NeuralNet::loadModelFile(const string& file, const string& expectedSha256) {
-  LoadedModel* loadedModel = new LoadedModel(file,expectedSha256);
-  return loadedModel;
-}
-
-void NeuralNet::freeLoadedModel(LoadedModel* loadedModel) {
-  delete loadedModel;
-}
-
-const ModelDesc& NeuralNet::getModelDesc(const LoadedModel* loadedModel) {
-  return loadedModel->modelDesc;
-}
+#include "../neuralnet/nativemodel.inc"
 
 //------------------------------------------------------------------------------
 
+// Bind the allocation to its capacity. Already constructed members free their
+// memory if a later allocation or workspace query throws during construction.
+struct DeviceTensor : OwnedDeviceBuf {
+  size_t bytes = 0;
+
+  void allocate(size_t size) {
+    assert(buf == nullptr);
+    CUDA_ERR("Buffers",cudaMalloc(&buf,size));
+    bytes = size;
+  }
+  float* floats() const { return static_cast<float*>(buf); }
+};
+
 struct Buffers {
-  //All of these are device pointers
+  DeviceTensor input, global, meta;
+  DeviceTensor inputFloat, globalFloat, metaFloat;
+  DeviceTensor policyPass, policy, value, score, ownership, workspace;
 
-  float* inputBufFloat;
-  void* inputBuf;
-  float* inputGlobalBufFloat;
-  void* inputGlobalBuf;
-  float* inputMetaBufFloat;
-  void* inputMetaBuf;
-  size_t inputBufBytesFloat;
-  size_t inputBufBytes;
-  size_t inputGlobalBufBytesFloat;
-  size_t inputGlobalBufBytes;
-  size_t inputMetaBufBytesFloat;
-  size_t inputMetaBufBytes;
-
-  float* policyPassBuf;
-  size_t policyPassBufBytes;
-  float* policyBuf;
-  size_t policyBufBytes;
-
-  float* valueBuf;
-  size_t valueBufBytes;
-  float* scoreValueBuf;
-  size_t scoreValueBufBytes;
-  void* ownershipBuf;
-  size_t ownershipBufBytes;
-
-  void* workspaceBuf;
-  size_t workspaceBytes;
-
-  Buffers() = delete;
-  Buffers(const Buffers&) = delete;
-  Buffers& operator=(const Buffers&) = delete;
+  KATAGO_DISABLE_COPY(Buffers);
 
   Buffers(CudaHandles* cudaHandles, const Model& m, const ScratchBuffers& scratch) {
-    size_t batchXYFloatBytes = (size_t)scratch.batchXYFloatBytes;
-    size_t batchFloatBytes = (size_t)scratch.batchFloatBytes;
-    size_t batchXYBytes = (size_t)scratch.batchXYBytes;
-    size_t batchBytes = (size_t)scratch.batchBytes;
-
-    inputBufBytesFloat = m.numInputChannels * batchXYFloatBytes;
-    inputBufBytes = m.numInputChannels * batchXYBytes;
-    inputGlobalBufBytesFloat = m.numInputGlobalChannels * batchFloatBytes;
-    inputGlobalBufBytes = m.numInputGlobalChannels * batchBytes;
-    inputMetaBufBytesFloat = m.numInputMetaChannels * batchFloatBytes;
-    inputMetaBufBytes = m.numInputMetaChannels * batchBytes;
-
-    CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&inputBufFloat), inputBufBytesFloat));
-    CUDA_ERR("Buffers",cudaMalloc(&inputBuf, inputBufBytes));
-    CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&inputGlobalBufFloat), inputGlobalBufBytesFloat));
-    CUDA_ERR("Buffers",cudaMalloc(&inputGlobalBuf, inputGlobalBufBytes));
+    inputFloat.allocate(m.numInputChannels * scratch.batchXYFloatBytes);
+    input.allocate(m.numInputChannels * scratch.batchXYBytes);
+    globalFloat.allocate(m.numInputGlobalChannels * scratch.batchFloatBytes);
+    global.allocate(m.numInputGlobalChannels * scratch.batchBytes);
     if(m.numInputMetaChannels > 0) {
-      CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&inputMetaBufFloat), inputMetaBufBytesFloat));
-      CUDA_ERR("Buffers",cudaMalloc(&inputMetaBuf, inputMetaBufBytes));
-    }
-    else {
-      inputMetaBufFloat = NULL;
-      inputMetaBuf = NULL;
+      metaFloat.allocate(m.numInputMetaChannels * scratch.batchFloatBytes);
+      meta.allocate(m.numInputMetaChannels * scratch.batchBytes);
     }
 
-    if(m.modelVersion >= 17)
-      testAssert(m.policyHead->p2Channels == 2 || m.policyHead->p2Channels == 4);
-    else if(m.modelVersion >= 16)
-      testAssert(m.policyHead->p2Channels == 4);
-    else if(m.modelVersion >= 12)
-      testAssert(m.policyHead->p2Channels == 2);
-    else
-      testAssert(m.policyHead->p2Channels == 1);
+    const int channels = m.policyHead->p2Channels;
+    NNOutputBatch::checkPolicyChannels(m.modelVersion,channels);
+    policyPass.allocate(channels * scratch.batchFloatBytes);
+    policy.allocate(channels * scratch.batchXYFloatBytes);
+    value.allocate(m.valueHead->valueChannels * scratch.batchFloatBytes);
+    score.allocate(m.valueHead->scoreValueChannels * scratch.batchFloatBytes);
+    // Ownership may contain a half-precision intermediate, but its final result is FP32.
+    ownership.allocate(m.valueHead->ownershipChannels * scratch.batchXYFloatBytes);
 
-    policyPassBufBytes = m.policyHead->p2Channels * batchFloatBytes;
-    CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&policyPassBuf), policyPassBufBytes));
-    policyBufBytes = m.policyHead->p2Channels * batchXYFloatBytes;
-    CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&policyBuf), policyBufBytes));
-
-    valueBufBytes = m.valueHead->valueChannels * batchFloatBytes;
-    CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&valueBuf), valueBufBytes));
-
-    scoreValueBufBytes = m.valueHead->scoreValueChannels * batchFloatBytes;
-    CUDA_ERR("Buffers",cudaMalloc(reinterpret_cast<void**>(&scoreValueBuf), scoreValueBufBytes));
-
-    //This buf is used for both an intermdiate fp16 result in fp16 mode, and ALSO the final fp32 output, so always must be fp32-sized
-    ownershipBufBytes = m.valueHead->ownershipChannels * batchXYFloatBytes;
-    CUDA_ERR("Buffers",cudaMalloc(&ownershipBuf, ownershipBufBytes));
-
-    //In theory the requiredWorkspaceBytes calls could give us values non-monotone in batch size
-    //such as if the convolution algorithm changes between batch size 1 and larger.
-    //So we call it for all the batch sizes.
+    // Algorithm selection makes the workspace non-monotone in batch size.
     size_t bytes = 0;
-    size_t b;
-    for(int batchSize = 1; batchSize <= m.maxBatchSize; batchSize++) {
-      b = m.requiredWorkspaceBytes(cudaHandles,batchSize);
-      bytes = std::max(bytes,b);
-    }
-
-    CUDA_ERR("Buffers",cudaMalloc(&workspaceBuf, bytes));
-    workspaceBytes = bytes;
+    for(int batchSize = 1; batchSize <= m.maxBatchSize; batchSize++)
+      bytes = std::max(bytes,m.requiredWorkspaceBytes(cudaHandles,batchSize));
+    workspace.allocate(bytes);
   }
-
-  ~Buffers() {
-    (void)cudaFree(inputBufFloat);
-    (void)cudaFree(inputBuf);
-    (void)cudaFree(inputGlobalBufFloat);
-    (void)cudaFree(inputGlobalBuf);
-    if(inputMetaBufFloat != NULL)
-      (void)cudaFree(inputMetaBufFloat);
-    if(inputMetaBuf != NULL)
-      (void)cudaFree(inputMetaBuf);
-
-    (void)cudaFree(policyPassBuf);
-    (void)cudaFree(policyBuf);
-
-    (void)cudaFree(valueBuf);
-    (void)cudaFree(scoreValueBuf);
-    (void)cudaFree(ownershipBuf);
-
-    (void)cudaFree(workspaceBuf);
-  }
-
 };
 
 //------------------------------------------------------------------------------
@@ -5807,19 +5368,15 @@ struct ComputeContext {
 
 #ifdef KATAGO_GPU_CUDA
 ComputeContext* NeuralNet::createComputeContext(
-  const std::vector<int>& gpuIdxs,
-  Logger* logger,
+  const std::vector<int>& /*gpuIdxs*/,
+  Logger* /*logger*/,
   int nnXLen,
   int nnYLen,
-  const string& homeDataDirOverride,
+  const string& /*homeDataDirOverride*/,
   enabled_t useFP16Mode,
-  const LoadedModel* loadedModel,
+  const LoadedModel* /*loadedModel*/,
   ConfigParser& cfg
 ) {
-  (void)gpuIdxs;
-  (void)logger;
-  (void)homeDataDirOverride;
-  (void)loadedModel;
 
   ComputeContext* context = new ComputeContext();
   context->nnXLen = nnXLen;
@@ -5828,54 +5385,50 @@ ComputeContext* NeuralNet::createComputeContext(
 
   // NHWC layout is a CUDA-specific option read directly off of cfg. Auto means "NHWC if FP16" (see below).
   context->useNHWCMode =
-    cfg.contains("cudaUseNHWC") ? cfg.getEnabled("cudaUseNHWC") : enabled_t::Auto;
+    cfg.getEnabledOr("cudaUseNHWC",enabled_t::Auto);
   context->cudaDisableGraphSDPA =
-    cfg.contains("cudaDisableGraphSDPA") ? cfg.getBool("cudaDisableGraphSDPA") : false;
+    cfg.getBoolOr("cudaDisableGraphSDPA",false);
   context->use1x1MatmulMode =
-    cfg.contains("cudaUse1x1Matmul") ? cfg.getEnabled("cudaUse1x1Matmul") : enabled_t::Auto;
+    cfg.getEnabledOr("cudaUse1x1Matmul",enabled_t::Auto);
   context->useMmaAttentionMode =
-    cfg.contains("cudaUseMmaAttention") ? cfg.getEnabled("cudaUseMmaAttention") : enabled_t::Auto;
+    cfg.getEnabledOr("cudaUseMmaAttention",enabled_t::Auto);
   context->shareModelWeights =
-    cfg.contains("cudaShareModelWeights") ? cfg.getBool("cudaShareModelWeights") : false;
+    cfg.getBoolOr("cudaShareModelWeights",false);
   context->fuseResidualNorm =
-    cfg.contains("cudaFuseResidualNorm") ? cfg.getBool("cudaFuseResidualNorm") : true;
+    cfg.getBoolOr("cudaFuseResidualNorm",true);
   context->combineQKV =
-    cfg.contains("cudaCombineQKV") ? cfg.getBool("cudaCombineQKV") : true;
+    cfg.getBoolOr("cudaCombineQKV",true);
   context->useFusedFFNMode =
-    cfg.contains("cudaUseFusedFFN") ? cfg.getEnabled("cudaUseFusedFFN") : enabled_t::Auto;
+    cfg.getEnabledOr("cudaUseFusedFFN",enabled_t::Auto);
   context->useCudaGraphsMode =
-    cfg.contains("cudaUseCudaGraphs") ? cfg.getEnabled("cudaUseCudaGraphs") : enabled_t::Auto;
+    cfg.getEnabledOr("cudaUseCudaGraphs",enabled_t::Auto);
   context->mmaAttentionFP16Accum =
-    cfg.contains("cudaMmaAttentionFP16Accum") ? cfg.getBool("cudaMmaAttentionFP16Accum") : true;
+    cfg.getBoolOr("cudaMmaAttentionFP16Accum",true);
   return context;
 }
 #else  // KATAGO_GPU_HIP
 ComputeContext* NeuralNet::createComputeContext(
-  const std::vector<int>& gpuIdxs,
-  Logger* logger,
+  const std::vector<int>& /*gpuIdxs*/,
+  Logger* /*logger*/,
   int nnXLen,
   int nnYLen,
-  const string& homeDataDirOverride,
+  const string& /*homeDataDirOverride*/,
   enabled_t useFP16Mode,
-  const LoadedModel* loadedModel,
+  const LoadedModel* /*loadedModel*/,
   ConfigParser& cfg
 ) {
-  (void)gpuIdxs;
-  (void)logger;
-  (void)homeDataDirOverride;
-  (void)loadedModel;
 
   // ROCm-specific NHWC override, read directly off cfg (mirrors cudaUseNHWC in the CUDA backend).
   enabled_t useNHWCMode =
-    cfg.contains("rocmUseNHWC") ? cfg.getEnabled("rocmUseNHWC") : enabled_t::Auto;
+    cfg.getEnabledOr("rocmUseNHWC",enabled_t::Auto);
   // Disables the optional CK FMHA fused attention path (see KATAGO_ROCM_HAS_CK_FMHA), mirroring
   // the CUDA backend's cudaDisableGraphSDPA. Only meaningful for transformer models.
   bool disableFusedAttention =
-    cfg.contains("rocmDisableFusedAttention") ? cfg.getBool("rocmDisableFusedAttention") : false;
+    cfg.getBoolOr("rocmDisableFusedAttention",false);
   // Mirrors the CUDA backend's cudaUse1x1Matmul, but matters more here, since MIOpen's NHWC conv
   // solver coverage is weak on some architectures where hipBLAS is fast.
   enabled_t use1x1MatmulMode =
-    cfg.contains("rocmUse1x1Matmul") ? cfg.getEnabled("rocmUse1x1Matmul") : enabled_t::Auto;
+    cfg.getEnabledOr("rocmUse1x1Matmul",enabled_t::Auto);
 
   ComputeContext* context = new ComputeContext();
   context->nnXLen = nnXLen;
@@ -5884,25 +5437,21 @@ ComputeContext* NeuralNet::createComputeContext(
   context->useNHWCMode = useNHWCMode;
   context->disableFusedAttention = disableFusedAttention;
   context->shareModelWeights =
-    cfg.contains("rocmShareModelWeights") ? cfg.getBool("rocmShareModelWeights") : false;
+    cfg.getBoolOr("rocmShareModelWeights",false);
   context->fuseResidualNorm =
-    cfg.contains("rocmFuseResidualNorm") ? cfg.getBool("rocmFuseResidualNorm") : true;
+    cfg.getBoolOr("rocmFuseResidualNorm",true);
   context->use1x1MatmulMode = use1x1MatmulMode;
   context->useDot2AttentionMode =
-    cfg.contains("rocmUseDot2Attention") ? cfg.getEnabled("rocmUseDot2Attention") : enabled_t::Auto;
+    cfg.getEnabledOr("rocmUseDot2Attention",enabled_t::Auto);
   context->useCkGemmMode =
-    cfg.contains("rocmUseCkGemm") ? cfg.getEnabled("rocmUseCkGemm") : enabled_t::Auto;
+    cfg.getEnabledOr("rocmUseCkGemm",enabled_t::Auto);
   context->useMmaGemmMode =
-    cfg.contains("rocmUseMmaGemm") ? cfg.getEnabled("rocmUseMmaGemm") : enabled_t::Auto;
+    cfg.getEnabledOr("rocmUseMmaGemm",enabled_t::Auto);
   context->useGraphs =
-    cfg.contains("rocmUseGraphs") ? cfg.getBool("rocmUseGraphs") : true;
+    cfg.getBoolOr("rocmUseGraphs",true);
   return context;
 }
 #endif
-
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  delete computeContext;
-}
 
 //------------------------------------------------------------------------------
 
@@ -6243,9 +5792,7 @@ struct ComputeHandle {
     cudaHandles.reset();
   }
 
-  ComputeHandle() = delete;
-  ComputeHandle(const ComputeHandle&) = delete;
-  ComputeHandle& operator=(const ComputeHandle&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandle);
 };
 
 // Refuses at load an nnMaxBatchSize whose tensors the kernels cannot index. Most custom kernels index
@@ -6467,10 +6014,6 @@ ComputeHandle* NeuralNet::createComputeHandle(
 }
 #endif
 
-void NeuralNet::freeComputeHandle(ComputeHandle* gpuHandle) {
-  delete gpuHandle;
-}
-
 bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
   return handle->usingFP16;
 }
@@ -6540,142 +6083,27 @@ void NeuralNet::printDevices() {
   }
 }
 
-std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
-  (void)cfg;
-  return std::string();
-}
-
-NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
-  (void)cfg;
-  return NeuralNet::BatchPolicy::Dynamic;
-}
-
-int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
-  (void)cfg;
-  // -1 (no device configured) selects device 0 in createComputeHandle.
-  std::set<int> distinctDevices;
-  for(int gpuIdx : gpuIdxByServerThread)
-    distinctDevices.insert(gpuIdx == -1 ? 0 : gpuIdx);
-  return std::max(1, (int)distinctDevices.size());
-}
-
-
 //------------------------------------------------------------------------------
 
-struct InputBuffers {
-  int maxBatchSize;
-
-  size_t singleInputElts;
-  size_t singleInputBytes;
-  size_t singleInputGlobalElts;
-  size_t singleInputGlobalBytes;
-  size_t singleInputMetaElts;
-  size_t singleInputMetaBytes;
-  size_t singlePolicyPassResultElts;
-  size_t singlePolicyPassResultBytes;
-  size_t singlePolicyResultElts;
-  size_t singlePolicyResultBytes;
-  size_t singleValueResultElts;
-  size_t singleValueResultBytes;
-  size_t singleScoreValueResultElts;
-  size_t singleScoreValueResultBytes;
-  size_t singleOwnershipResultElts;
-  size_t singleOwnershipResultBytes;
-
-  size_t userInputBufferBytes;
-  size_t userInputGlobalBufferBytes;
-  size_t userInputMetaBufferBytes;
-  size_t policyPassResultBufferBytes;
-  size_t policyResultBufferBytes;
-  size_t valueResultBufferBytes;
-  size_t scoreValueResultBufferBytes;
-  size_t ownershipResultBufferBytes;
-
-  float* userInputBuffer; //Host pointer
-  float* userInputGlobalBuffer; //Host pointer
-  float* userInputMetaBuffer; //Host pointer
-
-  float* policyPassResults; //Host pointer
-  float* policyResults; //Host pointer
-  float* valueResults; //Host pointer
-  float* scoreValueResults; //Host pointer
-  float* ownershipResults; //Host pointer
-
-  InputBuffers(const LoadedModel* loadedModel, int maxBatchSz, int nnXLen, int nnYLen) {
-    const ModelDesc& m = loadedModel->modelDesc;
-
-    maxBatchSize = maxBatchSz;
-    singleInputElts = (size_t)m.numInputChannels * nnXLen * nnYLen;
-    singleInputBytes = (size_t)m.numInputChannels * nnXLen * nnYLen * sizeof(float);
-    singleInputGlobalElts = (size_t)m.numInputGlobalChannels;
-    singleInputGlobalBytes = (size_t)m.numInputGlobalChannels * sizeof(float);
-    singleInputMetaElts = (size_t)m.numInputMetaChannels;
-    singleInputMetaBytes = (size_t)m.numInputMetaChannels * sizeof(float);
-    singlePolicyPassResultElts = (size_t)(m.numPolicyChannels);
-    singlePolicyPassResultBytes = (size_t)(m.numPolicyChannels) * sizeof(float);
-    singlePolicyResultElts = (size_t)(m.numPolicyChannels * nnXLen * nnYLen);
-    singlePolicyResultBytes = (size_t)(m.numPolicyChannels * nnXLen * nnYLen) * sizeof(float);
-    singleValueResultElts = (size_t)m.numValueChannels;
-    singleValueResultBytes = (size_t)m.numValueChannels * sizeof(float);
-    singleScoreValueResultElts = (size_t)m.numScoreValueChannels;
-    singleScoreValueResultBytes = (size_t)m.numScoreValueChannels * sizeof(float);
-    singleOwnershipResultElts = (size_t)m.numOwnershipChannels * nnXLen * nnYLen;
-    singleOwnershipResultBytes = (size_t)m.numOwnershipChannels * nnXLen * nnYLen * sizeof(float);
-
-    testAssert(NNModelVersion::getNumSpatialFeatures(m.modelVersion) == m.numInputChannels);
-    testAssert(NNModelVersion::getNumGlobalFeatures(m.modelVersion) == m.numInputGlobalChannels);
-    if(m.numInputMetaChannels > 0) {
-      testAssert(SGFMetadata::METADATA_INPUT_NUM_CHANNELS == m.numInputMetaChannels);
+struct InputBuffers : NNOutputBatch::Shape {
+  struct HostDeleter {
+    bool pinned;
+    explicit HostDeleter(bool isPinned = false) noexcept : pinned(isPinned) {}
+    void operator()(float* p) const noexcept {
+      if(pinned)
+        (void)cudaFreeHost(p);
+      else
+        free(p);
     }
+  };
+  using HostBuffer = std::unique_ptr<float,HostDeleter>;
+  HostBuffer userInputBuffer, userInputGlobalBuffer, userInputMetaBuffer;
+  HostBuffer policyPassResults, policyResults, valueResults, scoreValueResults, ownershipResults;
 
-    userInputBufferBytes = (size_t)m.numInputChannels * maxBatchSize * nnXLen * nnYLen * sizeof(float);
-    userInputGlobalBufferBytes = (size_t)m.numInputGlobalChannels * maxBatchSize * sizeof(float);
-    userInputMetaBufferBytes = (size_t)m.numInputMetaChannels * maxBatchSize * sizeof(float);
-    policyPassResultBufferBytes = (size_t)maxBatchSize * m.numPolicyChannels * sizeof(float);
-    policyResultBufferBytes = (size_t)maxBatchSize * m.numPolicyChannels * nnXLen * nnYLen * sizeof(float);
-    valueResultBufferBytes = (size_t)maxBatchSize * m.numValueChannels * sizeof(float);
-    scoreValueResultBufferBytes = (size_t)maxBatchSize * m.numScoreValueChannels * sizeof(float);
-    ownershipResultBufferBytes = (size_t)maxBatchSize * nnXLen * nnYLen * m.numOwnershipChannels * sizeof(float);
-
-    // Pinned host memory, so the async transfers in getOutput are true DMA and overlap between
-    // the streams of different NN server threads.
-    userInputBuffer = NULL;
-    userInputGlobalBuffer = NULL;
-    userInputMetaBuffer = NULL;
-    policyPassResults = NULL;
-    policyResults = NULL;
-    valueResults = NULL;
-    scoreValueResults = NULL;
-    ownershipResults = NULL;
-    try {
-      userInputBuffer = mallocPinned((size_t)m.numInputChannels * maxBatchSize * nnXLen * nnYLen);
-      userInputGlobalBuffer = mallocPinned((size_t)m.numInputGlobalChannels * maxBatchSize);
-      if(m.numInputMetaChannels > 0)
-        userInputMetaBuffer = mallocPinned((size_t)m.numInputMetaChannels * maxBatchSize);
-
-      policyPassResults = mallocPinned((size_t)maxBatchSize * m.numPolicyChannels);
-      policyResults = mallocPinned((size_t)maxBatchSize * m.numPolicyChannels * nnXLen * nnYLen);
-      valueResults = mallocPinned((size_t)maxBatchSize * m.numValueChannels);
-
-      scoreValueResults = mallocPinned((size_t)maxBatchSize * m.numScoreValueChannels);
-      ownershipResults = mallocPinned((size_t)maxBatchSize * nnXLen * nnYLen * m.numOwnershipChannels);
-    }
-    catch(...) {
-      freeBuffers();
-      throw;
-    }
-  }
-
-  //Tracks each allocation's flavor so freeBuffers releases it with the matching call.
-  std::vector<void*> pinnedPtrs;
-  std::vector<void*> pageablePtrs;
-
-  float* mallocPinned(size_t numFloats) {
-    void* buf = NULL;
-    if(cudaHostAlloc(&buf, numFloats * sizeof(float), cudaHostAllocPortable) == cudaSuccess) {
-      pinnedPtrs.push_back(buf);
-      return (float*)buf;
-    }
+  static HostBuffer allocate(size_t numFloats) {
+    void* buf = nullptr;
+    if(cudaHostAlloc(&buf,numFloats*sizeof(float),cudaHostAllocPortable) == cudaSuccess)
+      return HostBuffer(static_cast<float*>(buf),HostDeleter{true});
     //Clear the sticky error so a later cudaPeekAtLastError doesn't see this failure.
     (void)cudaGetLastError();
     //Pinned memory is a limited resource (e.g. many KataGo processes on one machine), so degrade
@@ -6684,28 +6112,24 @@ struct InputBuffers {
     if(!warned.exchange(true))
       std::cerr << "WARNING: pinned host memory allocation failed, falling back to pageable memory for NN input/output buffers (GPU transfers may overlap less)" << std::endl;
     buf = malloc(numFloats * sizeof(float));
-    if(buf == NULL)
-      throw StringError("InputBuffers: out of host memory");
-    pageablePtrs.push_back(buf);
-    return (float*)buf;
+    StringError::raiseIf(buf == NULL, "InputBuffers: out of host memory");
+    return HostBuffer(static_cast<float*>(buf),HostDeleter{false});
   }
 
-  void freeBuffers() {
-    for(void* p: pinnedPtrs)
-      (void)cudaFreeHost(p);
-    for(void* p: pageablePtrs)
-      free(p);
-    pinnedPtrs.clear();
-    pageablePtrs.clear();
+  InputBuffers(const LoadedModel* loadedModel, int maxBatchSz, int nnXLen, int nnYLen) {
+    initShape(loadedModel->modelDesc,maxBatchSz,nnXLen,nnYLen);
+    userInputBuffer = allocate(spatialShape.total);
+    userInputGlobalBuffer = allocate(globalShape.total);
+    if(metaShape.total > 0)
+      userInputMetaBuffer = allocate(metaShape.total);
+    policyPassResults = allocate(passShape.total);
+    policyResults = allocate(policyShape.total);
+    valueResults = allocate(valueShape.total);
+    scoreValueResults = allocate(scoreShape.total);
+    ownershipResults = allocate(ownerShape.total);
   }
 
-  ~InputBuffers() {
-    freeBuffers();
-  }
-
-  InputBuffers() = delete;
-  InputBuffers(const InputBuffers&) = delete;
-  InputBuffers& operator=(const InputBuffers&) = delete;
+  KATAGO_DISABLE_COPY(InputBuffers);
 
 };
 
@@ -6887,526 +6311,194 @@ void NeuralNet::getOutput(
 
   const int numSpatialFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
   const int numGlobalFeatures = NNModelVersion::getNumGlobalFeatures(modelVersion);
-  const int numMetaFeatures = inputBuffers->singleInputMetaElts;
+  const int numMetaFeatures = inputBuffers->metaShape.row;
   assert(numSpatialFeatures == gpuHandle->model->numInputChannels);
-  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->singleInputElts);
-  assert(numGlobalFeatures == inputBuffers->singleInputGlobalElts);
+  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->spatialShape.row);
+  assert(numGlobalFeatures == inputBuffers->globalShape.row);
   const int numPolicyChannels = gpuHandle->model->numPolicyChannels;
 
-  for(int nIdx = 0; nIdx<batchSize; nIdx++) {
-    float* rowSpatialInput = inputBuffers->userInputBuffer + (inputBuffers->singleInputElts * nIdx);
-    float* rowGlobalInput = inputBuffers->userInputGlobalBuffer + (inputBuffers->singleInputGlobalElts * nIdx);
-    // userInputMetaBuffer is NULL when the model has no meta channels, so don't do pointer
-    // arithmetic on it in that case.
-    float* rowMetaInput = numMetaFeatures > 0 ? inputBuffers->userInputMetaBuffer + (inputBuffers->singleInputMetaElts * nIdx) : NULL;
-
-    const float* rowGlobal = inputBufs[nIdx]->rowGlobalBuf.data();
-    const float* rowSpatial = inputBufs[nIdx]->rowSpatialBuf.data();
-    const float* rowMeta = inputBufs[nIdx]->rowMetaBuf.data();
-    bool hasRowMeta = inputBufs[nIdx]->hasRowMeta;
-    std::copy(rowGlobal,rowGlobal+numGlobalFeatures,rowGlobalInput);
-    if(numMetaFeatures > 0) {
-      testAssert(rowMeta != NULL);
-      testAssert(hasRowMeta);
-      std::copy(rowMeta,rowMeta+numMetaFeatures,rowMetaInput);
-    }
-    else {
-      testAssert(!hasRowMeta);
-    }
-    SymmetryHelpers::copyInputsWithSymmetry(rowSpatial, rowSpatialInput, 1, nnYLen, nnXLen, numSpatialFeatures, gpuHandle->inputsUseNHWC, inputBufs[nIdx]->symmetry);
-  }
+  const NNOutputBatch::Features features{
+    inputBuffers->userInputBuffer.get(),inputBuffers->userInputGlobalBuffer.get(),
+    inputBuffers->userInputMetaBuffer.get(),nullptr
+  };
+  NNOutputBatch::pack(*inputBuffers,features,inputBufs,batchSize,nnXLen,nnYLen,numSpatialFeatures,gpuHandle->inputsUseNHWC);
 
   Buffers* buffers = gpuHandle->buffers.get();
   ScratchBuffers* scratch = gpuHandle->scratch.get();
   CudaHandles* cudaHandles = gpuHandle->cudaHandles.get();
   cudaStream_t stream = cudaHandles->stream;
 
-  if(!gpuHandle->usingFP16) {
-    assert(inputBuffers->userInputBufferBytes == buffers->inputBufBytes);
-    assert(inputBuffers->userInputGlobalBufferBytes == buffers->inputGlobalBufBytes);
-    assert(inputBuffers->userInputMetaBufferBytes == buffers->inputMetaBufBytes);
-    assert(inputBuffers->policyPassResultBufferBytes == buffers->policyPassBufBytes);
-    assert(inputBuffers->policyResultBufferBytes == buffers->policyBufBytes);
-    assert(inputBuffers->valueResultBufferBytes == buffers->valueBufBytes);
-    assert(inputBuffers->singleInputBytes == inputBuffers->singleInputElts*4);
-    assert(inputBuffers->singleInputGlobalBytes == inputBuffers->singleInputGlobalElts*4);
-    assert(inputBuffers->singleInputMetaBytes == inputBuffers->singleInputMetaElts*4);
-    assert(inputBuffers->singlePolicyPassResultElts == numPolicyChannels);
-    assert(inputBuffers->singlePolicyPassResultBytes == numPolicyChannels * sizeof(float));
-    assert(inputBuffers->singlePolicyResultElts == numPolicyChannels*nnXLen*nnYLen);
-    assert(inputBuffers->singlePolicyResultBytes == numPolicyChannels*nnXLen*nnYLen * sizeof(float));
-    assert(inputBuffers->scoreValueResultBufferBytes == buffers->scoreValueBufBytes);
-    assert(inputBuffers->ownershipResultBufferBytes == buffers->ownershipBufBytes);
-    assert(inputBuffers->singleOwnershipResultElts == nnXLen*nnYLen);
-    assert(inputBuffers->singleOwnershipResultBytes == nnXLen*nnYLen * sizeof(float));
+  using NNOutputBatch::TensorSize;
+  static_assert(sizeof(float) == 4 && sizeof(half_t) == 2, "Unexpected tensor element size");
+  const bool fp16 = gpuHandle->usingFP16;
+  assert(inputBuffers->passShape.row == numPolicyChannels);
+  assert(inputBuffers->policyShape.row == numPolicyChannels * nnXLen * nnYLen);
+  assert(inputBuffers->ownerShape.row == nnXLen * nnYLen);
 
-    CUDA_ERR("getOutput",cudaMemcpyAsync(buffers->inputBuf, inputBuffers->userInputBuffer, inputBuffers->singleInputBytes*batchSize, cudaMemcpyHostToDevice, stream));
-    CUDA_ERR("getOutput",cudaMemcpyAsync(buffers->inputGlobalBuf, inputBuffers->userInputGlobalBuffer, inputBuffers->singleInputGlobalBytes*batchSize, cudaMemcpyHostToDevice, stream));
-    if(numMetaFeatures > 0) {
-      CUDA_ERR("getOutput",cudaMemcpyAsync(buffers->inputMetaBuf, inputBuffers->userInputMetaBuffer, inputBuffers->singleInputMetaBytes*batchSize, cudaMemcpyHostToDevice, stream));
-    }
-  }
-  else {
-    assert(inputBuffers->userInputBufferBytes == buffers->inputBufBytesFloat);
-    assert(inputBuffers->userInputGlobalBufferBytes == buffers->inputGlobalBufBytesFloat);
-    assert(inputBuffers->userInputMetaBufferBytes == buffers->inputMetaBufBytesFloat);
-    assert(inputBuffers->policyResultBufferBytes == buffers->policyBufBytes);
-    assert(inputBuffers->valueResultBufferBytes == buffers->valueBufBytes);
-    assert(inputBuffers->userInputBufferBytes == buffers->inputBufBytes*2);
-    assert(inputBuffers->userInputGlobalBufferBytes == buffers->inputGlobalBufBytes*2);
-    assert(inputBuffers->userInputMetaBufferBytes == buffers->inputMetaBufBytes*2);
-    assert(inputBuffers->singleInputBytes == inputBuffers->singleInputElts*4);
-    assert(inputBuffers->singleInputGlobalBytes == inputBuffers->singleInputGlobalElts*4);
-    assert(inputBuffers->singleInputMetaBytes == inputBuffers->singleInputMetaElts*4);
-    assert(inputBuffers->singlePolicyPassResultElts == numPolicyChannels);
-    assert(inputBuffers->singlePolicyPassResultBytes == numPolicyChannels * sizeof(float));
-    assert(inputBuffers->singlePolicyResultElts == numPolicyChannels*nnXLen*nnYLen);
-    assert(inputBuffers->singlePolicyResultBytes == numPolicyChannels*nnXLen*nnYLen * sizeof(float));
-    assert(inputBuffers->scoreValueResultBufferBytes == buffers->scoreValueBufBytes);
-    assert(inputBuffers->ownershipResultBufferBytes == buffers->ownershipBufBytes);
-    assert(inputBuffers->singleOwnershipResultElts == nnXLen*nnYLen);
-    assert(inputBuffers->singleOwnershipResultBytes == nnXLen*nnYLen * sizeof(float));
-
-    CUDA_ERR("getOutput",cudaMemcpyAsync(buffers->inputBufFloat, inputBuffers->userInputBuffer, inputBuffers->singleInputBytes*batchSize, cudaMemcpyHostToDevice, stream));
-    CUDA_ERR("getOutput",cudaMemcpyAsync(buffers->inputGlobalBufFloat, inputBuffers->userInputGlobalBuffer, inputBuffers->singleInputGlobalBytes*batchSize, cudaMemcpyHostToDevice, stream));
-    if(numMetaFeatures > 0) {
-      CUDA_ERR("getOutput",cudaMemcpyAsync(buffers->inputMetaBufFloat, inputBuffers->userInputMetaBuffer, inputBuffers->singleInputMetaBytes*batchSize, cudaMemcpyHostToDevice, stream));
-    }
-
-  }
+  auto upload = [&](const DeviceTensor& dst, const DeviceTensor& staging, const float* host, TensorSize size) {
+    const DeviceTensor& target = fp16 ? staging : dst;
+    assert(size.bytes() == target.bytes);
+    assert(!fp16 || size.bytes() == dst.bytes * 2);
+    CUDA_ERR("getOutput",cudaMemcpyAsync(target.buf,host,size.rowBytes()*batchSize,cudaMemcpyHostToDevice,stream));
+  };
+  upload(buffers->input,buffers->inputFloat,features.spatial,inputBuffers->spatialShape);
+  upload(buffers->global,buffers->globalFloat,features.global,inputBuffers->globalShape);
+  if(numMetaFeatures > 0)
+    upload(buffers->meta,buffers->metaFloat,features.meta,inputBuffers->metaShape);
 
   auto runDeviceForward = [&]() {
-  if(gpuHandle->usingFP16) {
-    customCudaCopyToHalf((const float*)buffers->inputBufFloat,(half*)buffers->inputBuf,inputBuffers->singleInputElts*batchSize,cudaHandles->stream);
-    CUDA_ERR("getOutput",cudaPeekAtLastError());
-    customCudaCopyToHalf((const float*)buffers->inputGlobalBufFloat,(half*)buffers->inputGlobalBuf,inputBuffers->singleInputGlobalElts*batchSize,cudaHandles->stream);
-    CUDA_ERR("getOutput",cudaPeekAtLastError());
-    if(numMetaFeatures > 0) {
-      customCudaCopyToHalf((const float*)buffers->inputMetaBufFloat,(half*)buffers->inputMetaBuf,inputBuffers->singleInputMetaElts*batchSize,cudaHandles->stream);
-      CUDA_ERR("getOutput",cudaPeekAtLastError());
+    // Keep casts inside graph capture. The outer host transfers are not captured.
+    if(fp16) {
+      auto convert = [&](const DeviceTensor& src, const DeviceTensor& dst, TensorSize shape) {
+        customCudaCopyToHalf(src.floats(),static_cast<half*>(dst.buf),shape.row*batchSize,stream);
+        CUDA_ERR("getOutput",cudaPeekAtLastError());
+      };
+      convert(buffers->inputFloat,buffers->input,inputBuffers->spatialShape);
+      convert(buffers->globalFloat,buffers->global,inputBuffers->globalShape);
+      if(numMetaFeatures > 0)
+        convert(buffers->metaFloat,buffers->meta,inputBuffers->metaShape);
     }
-  }
 
-  gpuHandle->model->apply(
-    gpuHandle->cudaHandles.get(),
-    scratch,
-    batchSize,
-    gpuHandle->requireExactNNLen,
-
-    buffers->inputBuf,
-    buffers->inputGlobalBuf,
-    buffers->inputMetaBuf,
-
-    buffers->policyPassBuf,
-    buffers->policyBuf,
-
-    buffers->valueBuf,
-    buffers->scoreValueBuf,
-    buffers->ownershipBuf,
-
-    buffers->workspaceBuf,
-    buffers->workspaceBytes
-  );
+    gpuHandle->model->apply(
+      cudaHandles,scratch,batchSize,gpuHandle->requireExactNNLen,
+      buffers->input.buf,buffers->global.buf,buffers->meta.buf,
+      buffers->policyPass.floats(),buffers->policy.floats(),
+      buffers->value.floats(),buffers->score.floats(),buffers->ownership.buf,
+      buffers->workspace.buf,buffers->workspace.bytes
+    );
   };
+  runForwardMaybeGraph(gpuHandle,batchSize,stream,runDeviceForward);
 
-  runForwardMaybeGraph(gpuHandle, batchSize, stream, runDeviceForward);
-
-  CUDA_ERR("getOutput",cudaMemcpyAsync(inputBuffers->policyPassResults, buffers->policyPassBuf, inputBuffers->singlePolicyPassResultBytes*batchSize, cudaMemcpyDeviceToHost, stream));
-  CUDA_ERR("getOutput",cudaMemcpyAsync(inputBuffers->policyResults, buffers->policyBuf, inputBuffers->singlePolicyResultBytes*batchSize, cudaMemcpyDeviceToHost, stream));
-  CUDA_ERR("getOutput",cudaMemcpyAsync(inputBuffers->valueResults, buffers->valueBuf, inputBuffers->singleValueResultBytes*batchSize, cudaMemcpyDeviceToHost, stream));
-  CUDA_ERR("getOutput",cudaMemcpyAsync(inputBuffers->scoreValueResults, buffers->scoreValueBuf, inputBuffers->singleScoreValueResultBytes*batchSize, cudaMemcpyDeviceToHost, stream));
-  CUDA_ERR("getOutput",cudaMemcpyAsync(inputBuffers->ownershipResults, buffers->ownershipBuf, inputBuffers->singleOwnershipResultBytes*batchSize, cudaMemcpyDeviceToHost, stream));
+  auto download = [&](float* host, const DeviceTensor& src, TensorSize size) {
+    assert(size.bytes() == src.bytes);
+    CUDA_ERR("getOutput",cudaMemcpyAsync(host,src.buf,size.rowBytes()*batchSize,cudaMemcpyDeviceToHost,stream));
+  };
+  download(inputBuffers->policyPassResults.get(),buffers->policyPass,inputBuffers->passShape);
+  download(inputBuffers->policyResults.get(),buffers->policy,inputBuffers->policyShape);
+  download(inputBuffers->valueResults.get(),buffers->value,inputBuffers->valueShape);
+  download(inputBuffers->scoreValueResults.get(),buffers->score,inputBuffers->scoreShape);
+  download(inputBuffers->ownershipResults.get(),buffers->ownership,inputBuffers->ownerShape);
   CUDA_ERR("getOutput",cudaStreamSynchronize(stream));
 
   assert(outputs.size() == batchSize);
 
-  float policyProbsTmp[NNPos::MAX_NN_POLICY_SIZE];
-
-  for(int row = 0; row < batchSize; row++) {
-    NNOutput* output = outputs[row];
-    assert(output->nnXLen == nnXLen);
-    assert(output->nnYLen == nnYLen);
-    float policyOptimism = (float)inputBufs[row]->policyOptimism;
-
-    const float* policyPassSrcBuf = inputBuffers->policyPassResults + row * numPolicyChannels;
-    const float* policySrcBuf = inputBuffers->policyResults + row * numPolicyChannels * nnXLen * nnYLen;
-    float* policyProbs = output->policyProbs;
-
-    // These are in logits, the client does the postprocessing to turn them into
-    // policy probabilities and white game outcome probabilities
-    // Also we don't fill in the nnHash here either
-    // Handle version >= 12 policy optimism
-    if(numPolicyChannels == 2 || (numPolicyChannels == 4 && modelVersion >= 16)) {
-      if(gpuHandle->usingNHWC) {
-        for(int i = 0; i<nnXLen*nnYLen; i++) {
-          float p = policySrcBuf[i*numPolicyChannels];
-          float pOpt = policySrcBuf[i*numPolicyChannels+1];
-          policyProbsTmp[i] = p + (pOpt-p) * policyOptimism;
-        }
-        SymmetryHelpers::copyOutputsWithSymmetry(policyProbsTmp, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-        policyProbs[nnXLen*nnYLen] = policyPassSrcBuf[0] + (policyPassSrcBuf[1] - policyPassSrcBuf[0]) * policyOptimism;
-      }
-      else {
-        for(int i = 0; i<nnXLen*nnYLen; i++) {
-          float p = policySrcBuf[i];
-          float pOpt = policySrcBuf[i+nnXLen*nnYLen];
-          policyProbsTmp[i] = p + (pOpt-p) * policyOptimism;
-        }
-        SymmetryHelpers::copyOutputsWithSymmetry(policyProbsTmp, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-        policyProbs[nnXLen*nnYLen] = policyPassSrcBuf[0] + (policyPassSrcBuf[1] - policyPassSrcBuf[0]) * policyOptimism;
-      }
-    }
-    else {
-      assert(numPolicyChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(policySrcBuf, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[nnXLen*nnYLen] = policyPassSrcBuf[0];
-    }
-
-    int numValueChannels = gpuHandle->model->numValueChannels;
-    assert(numValueChannels == 3);
-    output->whiteWinProb = inputBuffers->valueResults[row * numValueChannels];
-    output->whiteLossProb = inputBuffers->valueResults[row * numValueChannels + 1];
-    output->whiteNoResultProb = inputBuffers->valueResults[row * numValueChannels + 2];
-
-    //As above, these are NOT actually from white's perspective, but rather the player to move.
-    //As usual the client does the postprocessing.
-    if(output->whiteOwnerMap != NULL) {
-      const float* ownershipSrcBuf = inputBuffers->ownershipResults + row * nnXLen * nnYLen;
-      assert(gpuHandle->model->numOwnershipChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(ownershipSrcBuf, output->whiteOwnerMap, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-    }
-
-    if(modelVersion >= 9) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 6);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = inputBuffers->scoreValueResults[row * numScoreValueChannels + 2];
-      output->varTimeLeft = inputBuffers->scoreValueResults[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = inputBuffers->scoreValueResults[row * numScoreValueChannels + 4];
-      output->shorttermScoreError = inputBuffers->scoreValueResults[row * numScoreValueChannels + 5];
-    }
-    else if(modelVersion >= 8) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 4);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = inputBuffers->scoreValueResults[row * numScoreValueChannels + 2];
-      output->varTimeLeft = inputBuffers->scoreValueResults[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else if(modelVersion >= 4) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 2);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else if(modelVersion >= 3) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 1);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      //Version 3 neural nets don't have any second moment output, implicitly already folding it in, so we just use the mean squared
-      output->whiteScoreMeanSq = output->whiteScoreMean * output->whiteScoreMean;
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
-
+  // Decode host results.
+  assert(gpuHandle->model->numOwnershipChannels == 1);
+  NNOutputBatch::Heads heads{
+    inputBuffers->policyResults.get(),inputBuffers->policyPassResults.get(),inputBuffers->valueResults.get(),
+    inputBuffers->scoreValueResults.get(),inputBuffers->ownershipResults.get()
+  };
+  NNOutputBatch::decode(
+    heads,modelVersion,numPolicyChannels,gpuHandle->model->numValueChannels,gpuHandle->model->numScoreValueChannels,
+    gpuHandle->usingNHWC ? NNOutputBatch::Layout::NHWC : NNOutputBatch::Layout::NCHW,
+    nnXLen,nnYLen,batchSize,inputBufs,outputs
+  );
 }
 
 //TESTING ----------------------------------------------------------------------------------
 
 
-bool NeuralNet::testEvaluateConv(
-  const ConvLayerDesc* desc,
-  int desiredBatchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  vector<float>& outputBuffer
-) {
-  //If this build was compiled without FP16 kernel support, the half kernels are empty stubs.
+// All layer checks use a fresh handle and own their allocations even on errors.
+static std::unique_ptr<CudaHandles> layerTestHandles(bool useFP16) {
   testAssert(!useFP16 || customCudaFp16KernelsCompiled());
   (void)cudaDeviceSynchronize();
-  CudaHandles* cudaHandles = CudaHandles::cudaHandlesTesting();
+  return std::unique_ptr<CudaHandles>(CudaHandles::cudaHandlesTesting());
+}
 
-  size_t numInputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->inChannels;
-  size_t numOutputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->outChannels;
-  if(numInputFloats != inputBuffer.size())
-    throw StringError("testEvaluateConv: unexpected input buffer size");
-
-  void* deviceInput;
-  void* deviceOutput;
-  CudaUtils::mallocAndCopyToDevice("deviceInput", inputBuffer.data(), numInputFloats, deviceInput, useFP16);
-  CudaUtils::mallocOnDevice("deviceOutput", numOutputFloats, deviceOutput, useFP16);
-
-  int maxBatchSize = desiredBatchSize;
-
-  CudnnManager* manager = new CudnnManager("manager",maxBatchSize,nnXLen,nnYLen);
-  ConvLayer* convLayer = new ConvLayer(cudaHandles,manager,desc,useFP16,useNHWC);
-
-  size_t workspaceBytes =
-    convLayer->requiredWorkspaceBytes(cudaHandles,desiredBatchSize);
-  void* deviceWorkspace;
-  CUDA_ERR("deviceWorkspace",cudaMalloc(&deviceWorkspace, workspaceBytes));
-
-
-  ScratchBuffers* scratch = new ScratchBuffers(desiredBatchSize, nnXLen, nnYLen, useFP16);
-
-  bool accumulate = false;
-  convLayer->apply(
-    cudaHandles,
-    scratch,
-    desiredBatchSize,
-    accumulate,
-    deviceInput,
-    deviceOutput,
-    deviceWorkspace,
-    workspaceBytes
-  );
-
-  outputBuffer.resize(numOutputFloats);
-  CudaUtils::expensiveCopyFromDevice("copyResultsToHost", outputBuffer.data(), numOutputFloats, deviceOutput, useFP16);
-
-  (void)cudaFree(deviceWorkspace);
-
-  delete convLayer;
-  delete manager;
-  (void)cudaFree(deviceInput);
-  (void)cudaFree(deviceOutput);
-  delete scratch;
-  delete cudaHandles;
-
+static bool readLayerResult(vector<float>& result, size_t count, const OwnedDeviceBuf& device, bool useFP16) {
+  result.resize(count);
+  CudaUtils::expensiveCopyFromDevice("copyResultsToHost",result.data(),count,device.buf,useFP16);
   return true;
 }
 
+bool NeuralNet::testEvaluateConv(
+  const ConvLayerDesc* desc, int batchSize, int nnXLen, int nnYLen, bool useFP16, bool useNHWC,
+  const vector<float>& inputBuffer, vector<float>& outputBuffer
+) {
+  auto handles = layerTestHandles(useFP16);
+  const size_t area = (size_t)batchSize * nnXLen * nnYLen;
+  const size_t count = area * desc->outChannels;
+  StringError::raiseIf(inputBuffer.size() != area * desc->inChannels, "testEvaluateConv: unexpected input buffer size");
+
+  OwnedDeviceBuf input, output;
+  CudaUtils::mallocAndCopyToDevice("deviceInput",inputBuffer.data(),inputBuffer.size(),input.buf,useFP16);
+  CudaUtils::mallocOnDevice("deviceOutput",count,output.buf,useFP16);
+  CudnnManager manager("manager",batchSize,nnXLen,nnYLen);
+  ConvLayer layer(handles.get(),&manager,desc,useFP16,useNHWC);
+  DeviceTensor workspace;
+  workspace.allocate(layer.requiredWorkspaceBytes(handles.get(),batchSize));
+  ScratchBuffers scratch(batchSize,nnXLen,nnYLen,useFP16);
+  layer.apply(handles.get(),&scratch,batchSize,/*accumulate=*/false,input.buf,output.buf,workspace.buf,workspace.bytes);
+  return readLayerResult(outputBuffer,count,output,useFP16);
+}
 
 bool NeuralNet::testEvaluateBatchNorm(
-  const BatchNormLayerDesc* desc,
-  int desiredBatchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  const vector<float>& maskBuffer,
-  vector<float>& outputBuffer
+  const BatchNormLayerDesc* desc, int batchSize, int nnXLen, int nnYLen, bool useFP16, bool useNHWC,
+  const vector<float>& inputBuffer, const vector<float>& maskBuffer, vector<float>& outputBuffer
 ) {
-  //If this build was compiled without FP16 kernel support, the half kernels are empty stubs.
-  testAssert(!useFP16 || customCudaFp16KernelsCompiled());
-  (void)cudaDeviceSynchronize();
-  CudaHandles* cudaHandles = CudaHandles::cudaHandlesTesting();
+  auto handles = layerTestHandles(useFP16);
+  const size_t area = (size_t)batchSize * nnXLen * nnYLen;
+  const size_t count = area * desc->numChannels;
+  StringError::raiseIf(inputBuffer.size() != count, "testEvaluateBatchNorm: unexpected input buffer size");
+  StringError::raiseIf(maskBuffer.size() != area, "testEvaluateBatchNorm: unexpected mask buffer size");
 
-  size_t numInputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->numChannels;
-  size_t numMaskFloats = (size_t)desiredBatchSize * nnXLen * nnYLen;
-  size_t numOutputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->numChannels;
-  if(numInputFloats != inputBuffer.size())
-    throw StringError("testEvaluateBatchNorm: unexpected input buffer size");
-  if(numMaskFloats != maskBuffer.size())
-    throw StringError("testEvaluateBatchNorm: unexpected mask buffer size");
-
-  ActivationLayerDesc actDesc;
-  actDesc.activation = ACTIVATION_IDENTITY;
-
-  void* deviceInput;
-  void* deviceMask;
-  void* deviceOutput;
-  CudaUtils::mallocAndCopyToDevice("deviceInput", inputBuffer.data(), numInputFloats, deviceInput, useFP16);
-  CudaUtils::mallocAndCopyToDevice("deviceMask", maskBuffer.data(), numMaskFloats, deviceMask, useFP16);
-  CudaUtils::mallocOnDevice("deviceOutput", numOutputFloats, deviceOutput, useFP16);
-
-  BatchNormLayer* batchNormLayer = new BatchNormLayer(cudaHandles,desc,&actDesc,nnXLen,nnYLen,useFP16,useNHWC);
-
-  batchNormLayer->apply(
-    cudaHandles,
-    desiredBatchSize,
-    deviceInput,
-    deviceMask,
-    deviceOutput
-  );
-
-  outputBuffer.resize(numOutputFloats);
-  CudaUtils::expensiveCopyFromDevice("copyResultsToHost", outputBuffer.data(), numOutputFloats, deviceOutput, useFP16);
-
-  delete batchNormLayer;
-
-  (void)cudaFree(deviceInput);
-  (void)cudaFree(deviceMask);
-  (void)cudaFree(deviceOutput);
-  delete cudaHandles;
-
-  return true;
+  ActivationLayerDesc act;
+  act.activation = ACTIVATION_IDENTITY;
+  OwnedDeviceBuf input, mask, output;
+  CudaUtils::mallocAndCopyToDevice("deviceInput",inputBuffer.data(),count,input.buf,useFP16);
+  CudaUtils::mallocAndCopyToDevice("deviceMask",maskBuffer.data(),area,mask.buf,useFP16);
+  CudaUtils::mallocOnDevice("deviceOutput",count,output.buf,useFP16);
+  BatchNormLayer layer(handles.get(),desc,&act,nnXLen,nnYLen,useFP16,useNHWC);
+  layer.apply(handles.get(),batchSize,input.buf,mask.buf,output.buf);
+  return readLayerResult(outputBuffer,count,output,useFP16);
 }
 
-
-bool NeuralNet::testEvaluateResidualBlock(
-  const ResidualBlockDesc* desc,
-  int desiredBatchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  const vector<float>& maskBuffer,
-  vector<float>& outputBuffer
+template<typename Layer, typename Desc>
+static bool evaluateTestBlock(
+  const Desc* desc, int batchSize, int nnXLen, int nnYLen, bool useFP16, bool useNHWC,
+  const std::vector<float>& inputBuffer, const std::vector<float>& maskBuffer, std::vector<float>& outputBuffer
 ) {
-  //If this build was compiled without FP16 kernel support, the half kernels are empty stubs.
-  testAssert(!useFP16 || customCudaFp16KernelsCompiled());
-  (void)cudaDeviceSynchronize();
-  CudaHandles* cudaHandles = CudaHandles::cudaHandlesTesting();
+  auto handles = layerTestHandles(useFP16);
+  constexpr bool pooling = std::is_same_v<Layer,GlobalPoolingResidualBlock>;
+  const string name = pooling ? "testEvaluateGlobalPoolingResidualBlock" : "testEvaluateResidualBlock";
+  const size_t area = (size_t)batchSize * nnXLen * nnYLen;
+  const size_t count = area * desc->preBN.numChannels;
+  if(count != inputBuffer.size())
+    throw StringError(name + ": unexpected input buffer size");
+  if(area != maskBuffer.size())
+    throw StringError(name + ": unexpected mask buffer size");
+  // The trunk is updated in place. A mismatched output would overrun it.
+  if(desc->finalConv.outChannels != desc->preBN.numChannels)
+    throw StringError(name + ": mismatched output channels");
 
-  size_t numInputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->preBN.numChannels;
-  size_t numMaskFloats = (size_t)desiredBatchSize * nnXLen * nnYLen;
-  size_t numOutputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->finalConv.outChannels;
-  if(numInputFloats != inputBuffer.size())
-    throw StringError("testEvaluateResidualBlock: unexpected input buffer size");
-  if(numMaskFloats != maskBuffer.size())
-    throw StringError("testEvaluateResidualBlock: unexpected mask buffer size");
+  ScratchBuffers scratch(batchSize,nnXLen,nnYLen,useFP16);
+  OwnedDeviceBuf input, mask, temp;
+  CudaUtils::mallocAndCopyToDevice("deviceInput",inputBuffer.data(),count,input.buf,useFP16);
+  CudaUtils::mallocAndCopyToDevice("deviceMask",maskBuffer.data(),area,mask.buf,useFP16);
+  CudaUtils::mallocOnDevice("deviceScratch",count,temp.buf,useFP16);
+  DeviceTensor maskFloat, maskSum;
+  float* sum = nullptr;
+  if constexpr(pooling) {
+    // In FP32 mode the mask helper aliases its first output to the input.
+    if(useFP16)
+      maskFloat.allocate(area * sizeof(float));
+    maskSum.allocate((size_t)batchSize * sizeof(float));
+    float* converted = maskFloat.floats();
+    sum = maskSum.floats();
+    fillMaskFloatBufAndMaskSumBuf(handles.get(),mask.buf,converted,sum,useFP16,batchSize,nnXLen,nnYLen);
+  }
 
-  ScratchBuffers* scratch = new ScratchBuffers(desiredBatchSize, nnXLen, nnYLen, useFP16);
-
-  void* deviceInput;
-  void* deviceMask;
-  void* deviceScratch;
-  CudaUtils::mallocAndCopyToDevice("deviceInput", inputBuffer.data(), numInputFloats, deviceInput, useFP16);
-  CudaUtils::mallocAndCopyToDevice("deviceMask", maskBuffer.data(), numMaskFloats, deviceMask, useFP16);
-  CudaUtils::mallocOnDevice("deviceScratch", numInputFloats, deviceScratch, useFP16);
-
-  int maxBatchSize = desiredBatchSize;
-
-  CudnnManager* manager = new CudnnManager("manager",maxBatchSize,nnXLen,nnYLen);
-  ResidualBlock* residualBlock = new ResidualBlock(cudaHandles,manager,desc,nnXLen,nnYLen,useFP16,useNHWC);
-
-  size_t workspaceBytes =
-    residualBlock->requiredWorkspaceBytes(cudaHandles,desiredBatchSize);
-  void* deviceWorkspace;
-  CUDA_ERR("deviceWorkspace",cudaMalloc(&deviceWorkspace, workspaceBytes));
-
-  residualBlock->apply(
-    cudaHandles,
-    scratch,
-    desiredBatchSize,
-    deviceInput,
-    deviceScratch,
-    deviceMask,
-    deviceWorkspace,
-    workspaceBytes
-  );
-
-  outputBuffer.resize(numOutputFloats);
-  CudaUtils::expensiveCopyFromDevice("copyResultsToHost", outputBuffer.data(), numOutputFloats, deviceInput, useFP16);
-
-  (void)cudaFree(deviceWorkspace);
-
-  delete residualBlock;
-  delete manager;
-  (void)cudaFree(deviceInput);
-  (void)cudaFree(deviceMask);
-  (void)cudaFree(deviceScratch);
-  delete scratch;
-  delete cudaHandles;
-
-  return true;
+  CudnnManager manager("manager",batchSize,nnXLen,nnYLen);
+  Layer layer(handles.get(),&manager,desc,nnXLen,nnYLen,useFP16,useNHWC);
+  DeviceTensor workspace;
+  workspace.allocate(layer.requiredWorkspaceBytes(handles.get(),batchSize));
+  if constexpr(pooling)
+    layer.apply(handles.get(),&scratch,batchSize,input.buf,temp.buf,mask.buf,sum,workspace.buf,workspace.bytes);
+  else
+    layer.apply(handles.get(),&scratch,batchSize,input.buf,temp.buf,mask.buf,workspace.buf,workspace.bytes);
+  return readLayerResult(outputBuffer,count,input,useFP16);
 }
 
-bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
-  const GlobalPoolingResidualBlockDesc* desc,
-  int desiredBatchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  const vector<float>& maskBuffer,
-  vector<float>& outputBuffer
-) {
-  //If this build was compiled without FP16 kernel support, the half kernels are empty stubs.
-  testAssert(!useFP16 || customCudaFp16KernelsCompiled());
-  (void)cudaDeviceSynchronize();
-  CudaHandles* cudaHandles = CudaHandles::cudaHandlesTesting();
+#include "../neuralnet/blocktests.inc"
 
-  size_t numInputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->preBN.numChannels;
-  size_t numMaskFloats = (size_t)desiredBatchSize * nnXLen * nnYLen;
-  size_t numMaskSumFloats = (size_t)desiredBatchSize;
-  size_t numOutputFloats = (size_t)desiredBatchSize * nnXLen * nnYLen * desc->finalConv.outChannels;
-
-  if(numInputFloats != inputBuffer.size())
-    throw StringError("testEvaluateGlobalPoolingResidualBlock: unexpected input buffer size");
-  if(numMaskFloats != maskBuffer.size())
-    throw StringError("testEvaluateGlobalPoolingResidualBlock: unexpected mask buffer size");
-
-  ScratchBuffers* scratch = new ScratchBuffers(desiredBatchSize, nnXLen, nnYLen, useFP16);
-
-  void* deviceInput;
-  void* deviceMask;
-  float* deviceMaskFloatOrig;
-  float* deviceMaskFloat;
-  float* deviceMaskSum;
-  void* deviceScratch;
-
-  CudaUtils::mallocAndCopyToDevice("deviceInput", inputBuffer.data(), numInputFloats, deviceInput, useFP16);
-  CudaUtils::mallocAndCopyToDevice("deviceMask", maskBuffer.data(), numMaskFloats, deviceMask, useFP16);
-  CUDA_ERR("deviceMaskFloat",cudaMalloc(reinterpret_cast<void**>(&deviceMaskFloat), numMaskFloats * sizeof(float)));
-  CUDA_ERR("deviceMaskSum",cudaMalloc(reinterpret_cast<void**>(&deviceMaskSum), numMaskSumFloats * sizeof(float)));
-  deviceMaskFloatOrig = deviceMaskFloat;
-  CudaUtils::mallocOnDevice("deviceScratch", numInputFloats, deviceScratch, useFP16);
-
-  fillMaskFloatBufAndMaskSumBuf(cudaHandles,deviceMask, deviceMaskFloat, deviceMaskSum, useFP16, desiredBatchSize, nnXLen, nnYLen);
-
-  int maxBatchSize = desiredBatchSize;
-
-  CudnnManager* manager = new CudnnManager("manager",maxBatchSize,nnXLen,nnYLen);
-  GlobalPoolingResidualBlock* residualBlock = new GlobalPoolingResidualBlock(
-    cudaHandles,manager,desc,nnXLen,nnYLen,useFP16,useNHWC
-  );
-
-  size_t workspaceBytes =
-    residualBlock->requiredWorkspaceBytes(
-      cudaHandles,desiredBatchSize
-    );
-
-  void* deviceWorkspace;
-  CUDA_ERR("deviceWorkspace",cudaMalloc(&deviceWorkspace, workspaceBytes));
-
-  residualBlock->apply(
-    cudaHandles,
-    scratch,
-    desiredBatchSize,
-    deviceInput,
-    deviceScratch,
-    deviceMask,
-    deviceMaskSum,
-    deviceWorkspace,
-    workspaceBytes
-  );
-
-  outputBuffer.resize(numOutputFloats);
-  CudaUtils::expensiveCopyFromDevice("copyResultsToHost", outputBuffer.data(), numOutputFloats, deviceInput, useFP16);
-
-  (void)cudaFree(deviceWorkspace);
-
-  delete residualBlock;
-  delete manager;
-
-  (void)cudaFree(deviceInput);
-  (void)cudaFree(deviceMask);
-  (void)cudaFree(deviceMaskFloatOrig);
-  (void)cudaFree(deviceMaskSum);
-  (void)cudaFree(deviceScratch);
-  delete scratch;
-  delete cudaHandles;
-
-  return true;
-}
+#include "../neuralnet/backenddefaults.inc"

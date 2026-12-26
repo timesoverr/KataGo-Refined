@@ -10,9 +10,7 @@ using namespace std;
 static const double ELO_PER_LOG_GAMMA = 173.717792761;
 
 static double logOnePlusExpX(double x) {
-  if(x >= 50)
-    return 50;
-  return log(1+exp(x));
+  return x >= 50 ? 50 : log(1+exp(x));
 }
 
 static double logOnePlusExpXSecondDerivative(double x) {

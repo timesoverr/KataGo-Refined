@@ -8,37 +8,37 @@ struct SearchNode;
 
 struct AnalysisData {
   //Utilities and scores should all be from white's perspective
-  Loc move;
-  int64_t numVisits;
-  double playSelectionValue; //Similar units to visits, but might have LCB adjustments
-  double lcb; //In units of utility
-  double radius; //In units of utility
-  double utility; //From -1 to 1 or -1.25 to -1.25 or other similar bounds, depending on score utility
-  double resultUtility; //Utility from winloss result
-  double scoreUtility; //Utility from score. Summing with resultUtility gives utility.
-  double winLossValue; //From -1 to 1
-  double noResultValue; //From 0 to 1
-  double policyPrior; //From 0 to 1
-  double scoreMean; //In units of points
-  double scoreStdev; //In units of points
-  double lead; //In units of points
-  double ess; //Effective sample size of the child's values taking into account weighting. Can be smaller than visits due to lopsided weights.
+  Loc move = Board::NULL_LOC;
+  int64_t numVisits = 0;
+  double playSelectionValue = 0.0; //Similar units to visits, but might have LCB adjustments
+  double lcb = 0.0; //In units of utility
+  double radius = 0.0; //In units of utility
+  double utility = 0.0; //From -1 to 1 or -1.25 to -1.25 or other similar bounds, depending on score utility
+  double resultUtility = 0.0; //Utility from winloss result
+  double scoreUtility = 0.0; //Utility from score. Summing with resultUtility gives utility.
+  double winLossValue = 0.0; //From -1 to 1
+  double noResultValue = 0.0; //From 0 to 1
+  double policyPrior = 0.0; //From 0 to 1
+  double scoreMean = 0.0; //In units of points
+  double scoreStdev = 0.0; //In units of points
+  double lead = 0.0; //In units of points
+  double ess = 0.0; //Effective sample size of the child's values taking into account weighting. Can be smaller than visits due to lopsided weights.
               //Can also be larger than numVisits if the child was also searched via other paths.
-  double weightFactor; //Due to child value weighting
-  double weightSum; //Internal value that is used instead of visits for everything
-  double weightSqSum; //Sum of squares
-  double utilitySqAvg;
-  double scoreMeanSqAvg;
-  int64_t childVisits; //Visits of the underlying child node
-  double childWeightSum; //Weight sum of the underlying child node
-  int order; //Preference order of the moves, 0 is best
-  Loc isSymmetryOf; //If not Board::NULL_LOC, this move is a duplicate analysis data reflected from isSymmetryOf
-  int symmetry; //The symmetry applied to isSymmetryOf to get move, or 0.
-  std::vector<Loc> pv;
-  std::vector<int64_t> pvVisits;
-  std::vector<int64_t> pvEdgeVisits;
+  double weightFactor = 0.0; //Due to child value weighting
+  double weightSum = 0.0; //Internal value that is used instead of visits for everything
+  double weightSqSum = 0.0; //Sum of squares
+  double utilitySqAvg = 0.0;
+  double scoreMeanSqAvg = 0.0;
+  int64_t childVisits = 0; //Visits of the underlying child node
+  double childWeightSum = 0.0; //Weight sum of the underlying child node
+  int order = 0; //Preference order of the moves, 0 is best
+  Loc isSymmetryOf = Board::NULL_LOC; //If not Board::NULL_LOC, this move is a duplicate analysis data reflected from isSymmetryOf
+  int symmetry = 0; //The symmetry applied to isSymmetryOf to get move, or 0.
+  std::vector<Loc> pv{};
+  std::vector<int64_t> pvVisits{};
+  std::vector<int64_t> pvEdgeVisits{};
 
-  const SearchNode* node; //ONLY valid so long as search is not cleared
+  const SearchNode* node = nullptr; //ONLY valid so long as search is not cleared
 
   AnalysisData();
   AnalysisData(const AnalysisData& other);
@@ -49,6 +49,11 @@ struct AnalysisData {
   AnalysisData& operator=(AnalysisData&& other) noexcept;
 
   bool pvContainsPass() const;
+  int getPVLenForDisplay(const Board& board, const BoardHistory& hist, Player pla, bool preventEncore) const;
+  void writeGTPPV(
+    std::ostream& out, const Board& board, const BoardHistory& hist, Player pla,
+    bool preventEncore, bool showVisits, bool showEdgeVisits
+  ) const;
   void writePV(std::ostream& out, const Board& board) const;
   void writePVVisits(std::ostream& out) const;
   void writePVEdgeVisits(std::ostream& out) const;

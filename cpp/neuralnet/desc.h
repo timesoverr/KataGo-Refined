@@ -13,6 +13,8 @@
 #include "../neuralnet/activations.h"
 #include "../neuralnet/tensorlimits.h"
 
+// Weight-bearing descriptors have explicit move operations. That also
+// deletes implicit copying, preventing accidental whole-network copies.
 struct ConvLayerDesc {
   std::string name;
   int convYSize;
@@ -26,15 +28,11 @@ struct ConvLayerDesc {
 
   ConvLayerDesc();
   ConvLayerDesc(std::istream& in, bool binaryFloats);
-  ConvLayerDesc(ConvLayerDesc&& other);
-
-  ConvLayerDesc(const ConvLayerDesc&) = delete;
-  ConvLayerDesc& operator=(const ConvLayerDesc&) = delete;
-
-  ConvLayerDesc& operator=(ConvLayerDesc&& other);
+  ConvLayerDesc(ConvLayerDesc&&) = default;
+  ConvLayerDesc& operator=(ConvLayerDesc&&) = default;
 
   double getSpatialConvDepth() const;
-  int64_t getNumParameters() const;
+  int64_t getNumParameters() const { return (int64_t)weights.size(); }
 
   void scaleOutputChannels(const std::vector<float>& scaling);
 
@@ -57,12 +55,8 @@ struct BatchNormLayerDesc {
 
   BatchNormLayerDesc();
   BatchNormLayerDesc(std::istream& in, bool binaryFloats);
-  BatchNormLayerDesc(BatchNormLayerDesc&& other);
-
-  BatchNormLayerDesc(const BatchNormLayerDesc&) = delete;
-  BatchNormLayerDesc& operator=(const BatchNormLayerDesc&) = delete;
-
-  BatchNormLayerDesc& operator=(BatchNormLayerDesc&& other);
+  BatchNormLayerDesc(BatchNormLayerDesc&&) = default;
+  BatchNormLayerDesc& operator=(BatchNormLayerDesc&&) = default;
 
   int64_t getNumParameters() const;
 
@@ -81,12 +75,8 @@ struct ActivationLayerDesc {
 
   ActivationLayerDesc();
   ActivationLayerDesc(std::istream& in, int modelVersion);
-  ActivationLayerDesc(ActivationLayerDesc&& other);
-
-  ActivationLayerDesc(const ActivationLayerDesc&) = delete;
-  ActivationLayerDesc& operator=(const ActivationLayerDesc&) = delete;
-
-  ActivationLayerDesc& operator=(ActivationLayerDesc&& other);
+  ActivationLayerDesc(ActivationLayerDesc&&) = default;
+  ActivationLayerDesc& operator=(ActivationLayerDesc&&) = default;
 
   void applyScale8ToReduceActivations();
 };
@@ -100,14 +90,10 @@ struct MatMulLayerDesc {
 
   MatMulLayerDesc();
   MatMulLayerDesc(std::istream& in, bool binaryFloats);
-  MatMulLayerDesc(MatMulLayerDesc&& other);
+  MatMulLayerDesc(MatMulLayerDesc&&) = default;
+  MatMulLayerDesc& operator=(MatMulLayerDesc&&) = default;
 
-  MatMulLayerDesc(const MatMulLayerDesc&) = delete;
-  MatMulLayerDesc& operator=(const MatMulLayerDesc&) = delete;
-
-  MatMulLayerDesc& operator=(MatMulLayerDesc&& other);
-
-  int64_t getNumParameters() const;
+  int64_t getNumParameters() const { return (int64_t)weights.size(); }
 
   void scaleOutputChannels(const std::vector<float>& scaling);
 
@@ -121,14 +107,10 @@ struct MatBiasLayerDesc {
 
   MatBiasLayerDesc();
   MatBiasLayerDesc(std::istream& in, bool binaryFloats);
-  MatBiasLayerDesc(MatBiasLayerDesc&& other);
+  MatBiasLayerDesc(MatBiasLayerDesc&&) = default;
+  MatBiasLayerDesc& operator=(MatBiasLayerDesc&&) = default;
 
-  MatBiasLayerDesc(const MatBiasLayerDesc&) = delete;
-  MatBiasLayerDesc& operator=(const MatBiasLayerDesc&) = delete;
-
-  MatBiasLayerDesc& operator=(MatBiasLayerDesc&& other);
-
-  int64_t getNumParameters() const;
+  int64_t getNumParameters() const { return (int64_t)weights.size(); }
 
   void applyScale8ToReduceActivations();
 
@@ -146,15 +128,11 @@ struct ResidualBlockDesc {
 
   ResidualBlockDesc();
   ResidualBlockDesc(std::istream& in, int modelVersion, bool binaryFloats);
-  ResidualBlockDesc(ResidualBlockDesc&& other);
-
-  ResidualBlockDesc(const ResidualBlockDesc&) = delete;
-  ResidualBlockDesc& operator=(const ResidualBlockDesc&) = delete;
-
-  ResidualBlockDesc& operator=(ResidualBlockDesc&& other);
+  ResidualBlockDesc(ResidualBlockDesc&&) = default;
+  ResidualBlockDesc& operator=(ResidualBlockDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
-  double getSpatialConvDepth() const;
+  double getSpatialConvDepth() const { return regularConv.getSpatialConvDepth() + finalConv.getSpatialConvDepth(); }
   int64_t getNumParameters() const;
 
   void transformToReduceActivations();
@@ -165,7 +143,7 @@ struct ResidualBlockDesc {
 
 struct GlobalPoolingResidualBlockDesc {
   std::string name;
-  int modelVersion;
+  int modelVersion = -1;
   BatchNormLayerDesc preBN;
   ActivationLayerDesc preActivation;
   ConvLayerDesc regularConv;
@@ -179,15 +157,11 @@ struct GlobalPoolingResidualBlockDesc {
 
   GlobalPoolingResidualBlockDesc();
   GlobalPoolingResidualBlockDesc(std::istream& in, int modelVersion, bool binaryFloats);
-  GlobalPoolingResidualBlockDesc(GlobalPoolingResidualBlockDesc&& other);
-
-  GlobalPoolingResidualBlockDesc(const GlobalPoolingResidualBlockDesc&) = delete;
-  GlobalPoolingResidualBlockDesc& operator=(const GlobalPoolingResidualBlockDesc&) = delete;
-
-  GlobalPoolingResidualBlockDesc& operator=(GlobalPoolingResidualBlockDesc&& other);
+  GlobalPoolingResidualBlockDesc(GlobalPoolingResidualBlockDesc&&) = default;
+  GlobalPoolingResidualBlockDesc& operator=(GlobalPoolingResidualBlockDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
-  double getSpatialConvDepth() const;
+  double getSpatialConvDepth() const { return regularConv.getSpatialConvDepth() + finalConv.getSpatialConvDepth(); }
   int64_t getNumParameters() const;
 
   void transformToReduceActivations();
@@ -198,7 +172,7 @@ struct GlobalPoolingResidualBlockDesc {
 
 struct NestedBottleneckResidualBlockDesc {
   std::string name;
-  int numBlocks;
+  int numBlocks = 0;
 
   BatchNormLayerDesc preBN;
   ActivationLayerDesc preActivation;
@@ -212,12 +186,8 @@ struct NestedBottleneckResidualBlockDesc {
 
   NestedBottleneckResidualBlockDesc();
   NestedBottleneckResidualBlockDesc(std::istream& in, int modelVersion, bool binaryFloats);
-  NestedBottleneckResidualBlockDesc(NestedBottleneckResidualBlockDesc&& other);
-
-  NestedBottleneckResidualBlockDesc(const NestedBottleneckResidualBlockDesc&) = delete;
-  NestedBottleneckResidualBlockDesc& operator=(const NestedBottleneckResidualBlockDesc&) = delete;
-
-  NestedBottleneckResidualBlockDesc& operator=(NestedBottleneckResidualBlockDesc&& other);
+  NestedBottleneckResidualBlockDesc(NestedBottleneckResidualBlockDesc&&) = default;
+  NestedBottleneckResidualBlockDesc& operator=(NestedBottleneckResidualBlockDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
   double getSpatialConvDepth() const;
@@ -247,14 +217,10 @@ struct RMSNormLayerDesc {
 
   RMSNormLayerDesc();
   RMSNormLayerDesc(std::istream& in, bool binaryFloats);
-  RMSNormLayerDesc(RMSNormLayerDesc&& other);
+  RMSNormLayerDesc(RMSNormLayerDesc&&) = default;
+  RMSNormLayerDesc& operator=(RMSNormLayerDesc&&) = default;
 
-  RMSNormLayerDesc(const RMSNormLayerDesc&) = delete;
-  RMSNormLayerDesc& operator=(const RMSNormLayerDesc&) = delete;
-
-  RMSNormLayerDesc& operator=(RMSNormLayerDesc&& other);
-
-  int64_t getNumParameters() const;
+  int64_t getNumParameters() const { return (int64_t)gamma.size() + (int64_t)beta.size(); }
   void releaseWeights();
 };
 
@@ -267,25 +233,21 @@ struct TransformerRMSNormDesc {
 
   TransformerRMSNormDesc();
   TransformerRMSNormDesc(std::istream& in, bool binaryFloats);
-  TransformerRMSNormDesc(TransformerRMSNormDesc&& other);
+  TransformerRMSNormDesc(TransformerRMSNormDesc&&) = default;
+  TransformerRMSNormDesc& operator=(TransformerRMSNormDesc&&) = default;
 
-  TransformerRMSNormDesc(const TransformerRMSNormDesc&) = delete;
-  TransformerRMSNormDesc& operator=(const TransformerRMSNormDesc&) = delete;
-
-  TransformerRMSNormDesc& operator=(TransformerRMSNormDesc&& other);
-
-  int64_t getNumParameters() const;
+  int64_t getNumParameters() const { return (int64_t)weight.size(); }
   void releaseWeights();
 };
 
 struct TransformerAttentionDesc {
   std::string name;
-  int numHeads;
-  int numKVHeads;
-  int qHeadDim;
-  int vHeadDim;
-  bool useRope;
-  bool learnableRope;
+  int numHeads = 0;
+  int numKVHeads = 0;
+  int qHeadDim = 0;
+  int vHeadDim = 0;
+  bool useRope = false;
+  bool learnableRope = false;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc qProj;
@@ -294,21 +256,17 @@ struct TransformerAttentionDesc {
   MatMulLayerDesc outProj;
 
   // For learnable RoPE: (numKVHeads, numPairs, 2) flattened
-  int ropeNumKVHeads;
-  int ropeNumPairs;
+  int ropeNumKVHeads = 0;
+  int ropeNumPairs = 0;
   std::vector<float> ropeFreqs;
 
   // For non-learnable RoPE
-  float ropeTheta;
+  float ropeTheta = 0.0f;
 
   TransformerAttentionDesc();
   TransformerAttentionDesc(std::istream& in, bool binaryFloats);
-  TransformerAttentionDesc(TransformerAttentionDesc&& other);
-
-  TransformerAttentionDesc(const TransformerAttentionDesc&) = delete;
-  TransformerAttentionDesc& operator=(const TransformerAttentionDesc&) = delete;
-
-  TransformerAttentionDesc& operator=(TransformerAttentionDesc&& other);
+  TransformerAttentionDesc(TransformerAttentionDesc&&) = default;
+  TransformerAttentionDesc& operator=(TransformerAttentionDesc&&) = default;
 
   int64_t getNumParameters() const;
   void releaseWeights();
@@ -323,9 +281,9 @@ struct TransformerAttentionDesc {
 
 struct TransformerFFNDesc {
   std::string name;
-  int numChannels;
-  int ffnChannels;
-  bool useSwiGLU;
+  int numChannels = 0;
+  int ffnChannels = 0;
+  bool useSwiGLU = false;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc linear1;
@@ -334,12 +292,8 @@ struct TransformerFFNDesc {
 
   TransformerFFNDesc();
   TransformerFFNDesc(std::istream& in, bool binaryFloats);
-  TransformerFFNDesc(TransformerFFNDesc&& other);
-
-  TransformerFFNDesc(const TransformerFFNDesc&) = delete;
-  TransformerFFNDesc& operator=(const TransformerFFNDesc&) = delete;
-
-  TransformerFFNDesc& operator=(TransformerFFNDesc&& other);
+  TransformerFFNDesc(TransformerFFNDesc&&) = default;
+  TransformerFFNDesc& operator=(TransformerFFNDesc&&) = default;
 
   int64_t getNumParameters() const;
   void releaseWeights();
@@ -358,14 +312,10 @@ struct SGFMetadataEncoderDesc {
   MatMulLayerDesc mul3;
 
   SGFMetadataEncoderDesc();
-  ~SGFMetadataEncoderDesc();
+  ~SGFMetadataEncoderDesc() = default;
   SGFMetadataEncoderDesc(std::istream& in, int modelVersion, int metaEncoderVersion, bool binaryFloats);
-  SGFMetadataEncoderDesc(SGFMetadataEncoderDesc&& other);
-
-  SGFMetadataEncoderDesc(const SGFMetadataEncoderDesc&) = delete;
-  SGFMetadataEncoderDesc& operator=(const SGFMetadataEncoderDesc&) = delete;
-
-  SGFMetadataEncoderDesc& operator=(SGFMetadataEncoderDesc&& other);
+  SGFMetadataEncoderDesc(SGFMetadataEncoderDesc&&) = default;
+  SGFMetadataEncoderDesc& operator=(SGFMetadataEncoderDesc&&) = default;
 
   int64_t getNumParameters() const;
   void releaseWeights();
@@ -380,15 +330,15 @@ constexpr int TRANSFORMER_FFN_BLOCK_KIND = 5;
 
 struct TrunkDesc {
   std::string name;
-  int modelVersion;
-  int numBlocks;
-  int trunkNumChannels;
-  int midNumChannels;      // Currently every plain residual block must have the same number of mid conv channels
-  int regularNumChannels;  // Currently every gpool residual block must have the same number of regular conv hannels
-  int gpoolNumChannels;    // Currently every gpooling residual block must have the same number of gpooling conv channels
+  int modelVersion = -1;
+  int numBlocks = 0;
+  int trunkNumChannels = 0;
+  int midNumChannels = 0;      // Currently every plain residual block must have the same number of mid conv channels
+  int regularNumChannels = 0;  // Currently every gpool residual block must have the same number of regular conv hannels
+  int gpoolNumChannels = 0;    // Currently every gpooling residual block must have the same number of gpooling conv channels
 
-  int metaEncoderVersion;
-  int trunkNormKind;  // TRUNK_NORM_KIND_*
+  int metaEncoderVersion = 0;
+  int trunkNormKind = TRUNK_NORM_KIND_STANDARD;  // TRUNK_NORM_KIND_*
 
   ConvLayerDesc initialConv;
   MatMulLayerDesc initialMatMul;
@@ -399,14 +349,10 @@ struct TrunkDesc {
   ActivationLayerDesc trunkTipActivation;
 
   TrunkDesc();
-  ~TrunkDesc();
+  ~TrunkDesc() = default;
   TrunkDesc(std::istream& in, int modelVersion, bool binaryFloats, int metaEncoderVersion);
-  TrunkDesc(TrunkDesc&& other);
-
-  TrunkDesc(const TrunkDesc&) = delete;
-  TrunkDesc& operator=(const TrunkDesc&) = delete;
-
-  TrunkDesc& operator=(TrunkDesc&& other);
+  TrunkDesc(TrunkDesc&&) = default;
+  TrunkDesc& operator=(TrunkDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
   double getSpatialConvDepth() const;
@@ -424,7 +370,7 @@ struct TrunkDesc {
 struct PolicyHeadDesc {
   std::string name;
   int modelVersion;
-  int policyOutChannels;
+  int policyOutChannels = 0;
   ConvLayerDesc p1Conv;
   ConvLayerDesc g1Conv;
   BatchNormLayerDesc g1BN;
@@ -439,14 +385,10 @@ struct PolicyHeadDesc {
   MatMulLayerDesc gpoolToPassMul2;
 
   PolicyHeadDesc();
-  ~PolicyHeadDesc();
+  ~PolicyHeadDesc() = default;
   PolicyHeadDesc(std::istream& in, int modelVersion, bool binaryFloats);
-  PolicyHeadDesc(PolicyHeadDesc&& other);
-
-  PolicyHeadDesc(const PolicyHeadDesc&) = delete;
-  PolicyHeadDesc& operator=(const PolicyHeadDesc&) = delete;
-
-  PolicyHeadDesc& operator=(PolicyHeadDesc&& other);
+  PolicyHeadDesc(PolicyHeadDesc&&) = default;
+  PolicyHeadDesc& operator=(PolicyHeadDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
   int64_t getNumParameters() const;
@@ -473,14 +415,10 @@ struct ValueHeadDesc {
   ConvLayerDesc vOwnershipConv;
 
   ValueHeadDesc();
-  ~ValueHeadDesc();
+  ~ValueHeadDesc() = default;
   ValueHeadDesc(std::istream& in, int modelVersion, bool binaryFloats);
-  ValueHeadDesc(ValueHeadDesc&& other);
-
-  ValueHeadDesc(const ValueHeadDesc&) = delete;
-  ValueHeadDesc& operator=(const ValueHeadDesc&) = delete;
-
-  ValueHeadDesc& operator=(ValueHeadDesc&& other);
+  ValueHeadDesc(ValueHeadDesc&&) = default;
+  ValueHeadDesc& operator=(ValueHeadDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
   int64_t getNumParameters() const;
@@ -492,43 +430,43 @@ struct ValueHeadDesc {
 };
 
 struct ModelPostProcessParams {
-  double tdScoreMultiplier;
-  double scoreMeanMultiplier;
-  double scoreStdevMultiplier;
-  double leadMultiplier;
-  double varianceTimeMultiplier;
-  double shorttermValueErrorMultiplier;
-  double shorttermScoreErrorMultiplier;
+  double tdScoreMultiplier = 20.0;
+  double scoreMeanMultiplier = 20.0;
+  double scoreStdevMultiplier = 20.0;
+  double leadMultiplier = 20.0;
+  double varianceTimeMultiplier = 40.0;
+  double shorttermValueErrorMultiplier = 0.25;
+  double shorttermScoreErrorMultiplier = 30.0;
 
-  float outputScaleMultiplier;
+  float outputScaleMultiplier = 1.0f;
 
   ModelPostProcessParams();
-  ~ModelPostProcessParams();
+  ~ModelPostProcessParams() = default;
 };
 
 struct ModelDesc {
   std::string name;
   std::string sha256;
-  int modelVersion;
-  int numInputChannels;
-  int numInputGlobalChannels;
-  int numInputMetaChannels;
-  int numPolicyChannels;
-  int numValueChannels;
-  int numScoreValueChannels;
-  int numOwnershipChannels;
+  int modelVersion = -1;
+  int numInputChannels = 0;
+  int numInputGlobalChannels = 0;
+  int numInputMetaChannels = 0;
+  int numPolicyChannels = 0;
+  int numValueChannels = 0;
+  int numScoreValueChannels = 0;
+  int numOwnershipChannels = 0;
 
-  int metaEncoderVersion;
+  int metaEncoderVersion = 0;
 
   //True if the model expects its pass-alive area input features to be computed as if
   //multi-stone suicide were always legal, regardless of the actual suicide rule.
-  bool preferPassAliveUnderSuicideRules;
+  bool preferPassAliveUnderSuicideRules = false;
 
   //True if the model expects territory scoring with TaxRule NONE (both for adjudication and for its
   //territory input features) to exclude empty points adjacent to chains in atari, per rules version 3.
-  bool preferExcludeTerritoryAdjacentToAtari;
+  bool preferExcludeTerritoryAdjacentToAtari = false;
 
-  ModelPostProcessParams postProcessParams;
+  ModelPostProcessParams postProcessParams{};
 
   TrunkDesc trunk;
   PolicyHeadDesc policyHead;
@@ -538,24 +476,20 @@ struct ModelDesc {
   //Set (present = true) only for a desc reconstructed from a .onnx file, which has no layer
   //structure to walk; the summary getters below then report these values instead.
   struct ArchSummary {
-    bool present;
-    double trunkSpatialConvDepth;
-    int64_t numParameters;
-    bool hasAnyTransformerBlocks;
-    bool hasAnyNestedBottleneckBlocks;
+    bool present = false;
+    double trunkSpatialConvDepth = 0.0;
+    int64_t numParameters = 0;
+    bool hasAnyTransformerBlocks = false;
+    bool hasAnyNestedBottleneckBlocks = false;
     ArchSummary();
   };
-  ArchSummary archSummary;
+  ArchSummary archSummary{};
 
   ModelDesc();
-  ~ModelDesc();
+  ~ModelDesc() = default;
   ModelDesc(std::istream& in, const std::string& sha256, bool binaryFloats);
-  ModelDesc(ModelDesc&& other);
-
-  ModelDesc(const ModelDesc&) = delete;
-  ModelDesc& operator=(const ModelDesc&) = delete;
-
-  ModelDesc& operator=(ModelDesc&& other);
+  ModelDesc(ModelDesc&&) = default;
+  ModelDesc& operator=(ModelDesc&&) = default;
 
   void iterConvLayers(const std::function<void(const ConvLayerDesc& dest)>& f) const;
   int maxConvChannels(int convXSize, int convYSize) const;

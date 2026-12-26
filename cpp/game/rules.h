@@ -60,7 +60,7 @@ struct Rules {
   bool equalsIgnoringKomi(const Rules& other) const;
   bool gameResultWillBeInteger() const;
 
-  static Rules getTrompTaylorish();
+  static Rules getTrompTaylorish() { return Rules(); }
   static Rules getSimpleTerritory();
 
   static std::set<std::string> koRuleStrings();
@@ -89,12 +89,12 @@ struct Rules {
   std::string toString() const;
   std::string toStringNoKomi() const;
   std::string toStringNoKomiMaybeNice() const;
-  std::string toJsonString() const;
-  std::string toJsonStringNoKomi() const;
-  std::string toJsonStringNoKomiMaybeOmitStuff() const;
-  nlohmann::json toJson() const;
-  nlohmann::json toJsonNoKomi() const;
-  nlohmann::json toJsonNoKomiMaybeOmitStuff() const;
+  std::string toJsonString() const { return toJsonHelper(false,false).dump(); }
+  std::string toJsonStringNoKomi() const { return toJsonHelper(true,false).dump(); }
+  std::string toJsonStringNoKomiMaybeOmitStuff() const { return toJsonHelper(true,true).dump(); }
+  nlohmann::json toJson() const { return toJsonHelper(false,false); }
+  nlohmann::json toJsonNoKomi() const { return toJsonHelper(true,false); }
+  nlohmann::json toJsonNoKomiMaybeOmitStuff() const { return toJsonHelper(true,true); }
 
   static const Hash128 ZOBRIST_KO_RULE_HASH[4];
   static const Hash128 ZOBRIST_SCORING_RULE_HASH[2];

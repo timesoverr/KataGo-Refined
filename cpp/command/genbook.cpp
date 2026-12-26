@@ -20,21 +20,11 @@
 #include "../external/nlohmann_json/json.hpp"
 
 #include <chrono>
-#include <csignal>
+#include "../command/stopsignals.h"
 
 //------------------------
 #include "../core/using.h"
 //------------------------
-
-static std::atomic<bool> sigReceived(false);
-static std::atomic<bool> shouldStop(false);
-static void signalHandler(int signal)
-{
-  if(signal == SIGINT || signal == SIGTERM) {
-    sigReceived.store(true);
-    shouldStop.store(true);
-  }
-}
 
 static double getMaxPolicy(float policyProbs[NNPos::MAX_NN_POLICY_SIZE]) {
   double maxPolicy = 0.0;
@@ -44,48 +34,10 @@ static double getMaxPolicy(float policyProbs[NNPos::MAX_NN_POLICY_SIZE]) {
   return maxPolicy;
 }
 
-// The book parameters that a preexisting book must share with the config, as (name, (config value, book value)).
-static std::vector<std::pair<string,std::pair<double,double>>> compareBookParams(const BookParams& c, const BookParams& b) {
-  return {
-    {"errorFactor", {c.errorFactor, b.errorFactor}},
-    {"costPerMove", {c.costPerMove, b.costPerMove}},
-    {"costPerUCBWinLossLoss", {c.costPerUCBWinLossLoss, b.costPerUCBWinLossLoss}},
-    {"costPerUCBWinLossLossPow3", {c.costPerUCBWinLossLossPow3, b.costPerUCBWinLossLossPow3}},
-    {"costPerUCBWinLossLossPow7", {c.costPerUCBWinLossLossPow7, b.costPerUCBWinLossLossPow7}},
-    {"costPerUCBScoreLoss", {c.costPerUCBScoreLoss, b.costPerUCBScoreLoss}},
-    {"costPerLogPolicy", {c.costPerLogPolicy, b.costPerLogPolicy}},
-    {"costPerMovesExpanded", {c.costPerMovesExpanded, b.costPerMovesExpanded}},
-    {"costPerSquaredMovesExpanded", {c.costPerSquaredMovesExpanded, b.costPerSquaredMovesExpanded}},
-    {"costWhenPassFavored", {c.costWhenPassFavored, b.costWhenPassFavored}},
-    {"bonusPerWinLossError", {c.bonusPerWinLossError, b.bonusPerWinLossError}},
-    {"bonusPerScoreError", {c.bonusPerScoreError, b.bonusPerScoreError}},
-    {"bonusPerSharpScoreDiscrepancy", {c.bonusPerSharpScoreDiscrepancy, b.bonusPerSharpScoreDiscrepancy}},
-    {"bonusPerExcessUnexpandedPolicy", {c.bonusPerExcessUnexpandedPolicy, b.bonusPerExcessUnexpandedPolicy}},
-    {"bonusPerUnexpandedBestWinLoss", {c.bonusPerUnexpandedBestWinLoss, b.bonusPerUnexpandedBestWinLoss}},
-    {"bonusForWLPV1", {c.bonusForWLPV1, b.bonusForWLPV1}},
-    {"bonusForWLPV2", {c.bonusForWLPV2, b.bonusForWLPV2}},
-    {"bonusForWLPVFinalProp", {c.bonusForWLPVFinalProp, b.bonusForWLPVFinalProp}},
-    {"bonusForBiggestWLCost", {c.bonusForBiggestWLCost, b.bonusForBiggestWLCost}},
-    {"bonusBehindInVisitsScale", {c.bonusBehindInVisitsScale, b.bonusBehindInVisitsScale}},
-    {"scoreLossCap", {c.scoreLossCap, b.scoreLossCap}},
-    {"earlyBookCostReductionFactor", {c.earlyBookCostReductionFactor, b.earlyBookCostReductionFactor}},
-    {"earlyBookCostReductionLambda", {c.earlyBookCostReductionLambda, b.earlyBookCostReductionLambda}},
-    {"utilityPerScore", {c.utilityPerScore, b.utilityPerScore}},
-    {"policyBoostSoftUtilityScale", {c.policyBoostSoftUtilityScale, b.policyBoostSoftUtilityScale}},
-    {"utilityPerPolicyForSorting", {c.utilityPerPolicyForSorting, b.utilityPerPolicyForSorting}},
-    {"adjustedVisitsWLScale", {c.adjustedVisitsWLScale, b.adjustedVisitsWLScale}},
-    {"maxVisitsForReExpansion", {c.maxVisitsForReExpansion, b.maxVisitsForReExpansion}},
-    {"visitsScale", {c.visitsScale, b.visitsScale}},
-    {"visitsScaleLeaves", {c.visitsScaleLeaves, b.visitsScaleLeaves}},
-    {"sharpScoreOutlierCap", {c.sharpScoreOutlierCap, b.sharpScoreOutlierCap}},
-  };
-}
-
 static std::map<string,string> parseKeyValLines(const string& s) {
   std::map<string,string> ret;
   for(const string& line: Global::split(s, '\n')) {
-    size_t pos = line.find(" = ");
-    if(pos != string::npos)
+    if(size_t pos = line.find(" = "); pos != string::npos)
       ret[line.substr(0,pos)] = line.substr(pos+3);
   }
   return ret;
@@ -118,8 +70,8 @@ static void logConfigDifferencesFromBookCfg(ConfigParser& cfg, const string& boo
     return;
   }
   std::set<string> ignored;
-  for(const auto& d: compareBookParams(BookParams(), BookParams()))
-    ignored.insert(d.first);
+  for(const auto& d: BookParams().compareWithBook(BookParams()))
+    ignored.insert(d.key);
   for(const char* key: {
       "bonusFileScale", "numGameThreads", "numToExpandPerIteration", "logSearchInfo", "logDir", "logFile",
       "logAllGTPCommunication", "logToStderr", "rulesLabel", "rulesLink", "minTreeVisitsToRecord", "maxDepthToRecord",
@@ -164,8 +116,7 @@ static std::map<string,string> parseReevalHeader(const string& line) {
   if(!Global::isPrefix(line, "# bookreeval "))
     return ret;
   for(const string& piece: Global::split(Global::trim(line.substr(13)), ' ')) {
-    size_t pos = piece.find('=');
-    if(pos != string::npos)
+    if(size_t pos = piece.find('='); pos != string::npos)
       ret[piece.substr(0,pos)] = piece.substr(pos+1);
   }
   return ret;
@@ -374,8 +325,7 @@ static void maybeParseBonusFile(
           BoardHistory hist(sgfHist.initialBoard, sgfHist.initialPla, rules, sgfHist.initialEncorePhase, bookHistoryModes);
           Board board = hist.initialBoard;
           for(size_t i = 0; i<sgfHist.moveHistory.size(); i++) {
-            bool suc = hist.makeBoardMoveTolerant(board, sgfHist.moveHistory[i].loc, sgfHist.moveHistory[i].pla);
-            if(!suc)
+            if(!hist.makeBoardMoveTolerant(board, sgfHist.moveHistory[i].loc, sgfHist.moveHistory[i].pla))
               return;
           }
 
@@ -463,9 +413,7 @@ static void maybeParseBonusFile(
       throw StringError("Board size in config does not match the board size of the bonus file");
     vector<Move> placements;
     sgf->getPlacements(placements,boardSizeX,boardSizeY);
-    bool suc = bonusInitialBoard.setStonesFailIfNoLibs(placements);
-    if(!suc)
-      throw StringError("Invalid placements in sgf");
+    StringError::raiseIf(!bonusInitialBoard.setStonesFailIfNoLibs(placements), "Invalid placements in sgf");
     bonusInitialPla = sgf->getFirstPlayerColor();
   }
 }
@@ -544,27 +492,13 @@ int MainCmds::genbook(const vector<string>& args) {
   int reevalPriorNumSearchThreads;
   bool anyReevalSubOptionSet;
 
-  try {
+  {
     KataGoCommandLine cmd("Generate opening book");
     cmd.addConfigFileArg("","",true);
     cmd.addModelFileArg();
     cmd.addHumanModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> htmlDirArg("","html-dir","HTML directory to export to, at the end of -num-iters",false,string(),"DIR");
-    TCLAP::ValueArg<string> bookFileArg("","book-file","Book file to write to or continue expanding",true,string(),"FILE");
-    TCLAP::ValueArg<string> traceBookFileArg("","trace-book-file","Other book file we should copy all the lines from",false,string(),"FILE");
-    TCLAP::ValueArg<string> traceSgfFileArg("","trace-sgf-file","Other sgf file we should copy all the lines from",false,string(),"FILE");
-    TCLAP::ValueArg<string> logFileArg("","log-file","Log file to write to",true,string(),"DIR");
-    TCLAP::MultiArg<string> bonusFileArg("","bonus-file","SGF of bonuses marked",false,"DIR");
-    TCLAP::MultiArg<string> hashBonusFileArg("","hash-bonus-file","File of bookhashes and bonuses, one hash per line",false,"DIR");
-    TCLAP::ValueArg<int> numIterationsArg("","num-iters","Number of iterations to expand book",true,0,"N");
-    TCLAP::ValueArg<int> saveEveryIterationsArg("","save-every","Number of iterations per save to book file, required if -num-iters is greater than 0",false,0,"N");
-    TCLAP::ValueArg<double> traceBookMinVisitsArg("","trace-book-min-visits","Require >= this many visits for copying from traceBookFile",false,0.0,"N");
-    TCLAP::SwitchArg allowChangingBookParamsArg("","allow-changing-book-params","Allow changing book params");
-    TCLAP::SwitchArg htmlDevModeArg("","html-dev-mode","Denser debug output for html");
-    TCLAP::ValueArg<double> htmlMinVisitsArg("","html-min-visits","Require >= this many visits to export a position to html",false,0.0,"N");
-    TCLAP::ValueArg<int> numBookThreadsArg("","num-book-threads","Use this many threads to parallelize book operations",false,1,"N");
     TCLAP::ValueArg<string> reevalOutDirArg(
       "","reeval-out-dir",
       "Instead of expanding the book, redo with the given model the search of every existing node over the moves not "
@@ -586,20 +520,20 @@ int MainCmds::genbook(const vector<string>& args) {
       "larger search at their parent get more than maxVisitsForLeaves.",
       false,0,"N"
     );
-    cmd.add(htmlDirArg);
-    cmd.add(bookFileArg);
-    cmd.add(traceBookFileArg);
-    cmd.add(traceSgfFileArg);
-    cmd.add(logFileArg);
-    cmd.add(bonusFileArg);
-    cmd.add(hashBonusFileArg);
-    cmd.add(numIterationsArg);
-    cmd.add(saveEveryIterationsArg);
-    cmd.add(traceBookMinVisitsArg);
-    cmd.add(allowChangingBookParamsArg);
-    cmd.add(htmlDevModeArg);
-    cmd.add(htmlMinVisitsArg);
-    cmd.add(numBookThreadsArg);
+    cmd.bindValue(htmlDir, "html-dir","HTML directory to export to, at the end of -num-iters",false,string(),"DIR");
+    cmd.bindValue(bookFile, "book-file","Book file to write to or continue expanding",true,string(),"FILE");
+    cmd.bindValue(traceBookFile, "trace-book-file","Other book file we should copy all the lines from",false,string(),"FILE");
+    cmd.bindValue(traceSgfFile, "trace-sgf-file","Other sgf file we should copy all the lines from",false,string(),"FILE");
+    cmd.bindValue(logFile, "log-file","Log file to write to",true,string(),"DIR");
+    cmd.bindStrings(bonusFiles, "bonus-file","SGF of bonuses marked",false,"DIR");
+    cmd.bindStrings(hashBonusFiles, "hash-bonus-file","File of bookhashes and bonuses, one hash per line",false,"DIR");
+    cmd.bindValue(numIterations, "num-iters","Number of iterations to expand book",true,0,"N");
+    cmd.bindValue(saveEveryIterations, "save-every","Number of iterations per save to book file, required if -num-iters is greater than 0",false,0,"N");
+    cmd.bindValue(traceBookMinVisits, "trace-book-min-visits","Require >= this many visits for copying from traceBookFile",false,0.0,"N");
+    cmd.bindSwitch(allowChangingBookParams, "allow-changing-book-params","Allow changing book params");
+    cmd.bindSwitch(htmlDevMode, "html-dev-mode","Denser debug output for html");
+    cmd.bindValue(htmlMinVisits, "html-min-visits","Require >= this many visits to export a position to html",false,0.0,"N");
+    cmd.bindValue(numBookThreads, "num-book-threads","Use this many threads to parallelize book operations",false,1,"N");
     cmd.add(reevalOutDirArg);
     cmd.add(reevalChunkSizeArg);
     cmd.add(reevalChunkStartArg);
@@ -612,20 +546,6 @@ int MainCmds::genbook(const vector<string>& args) {
     overrideConfigArgs = cmd.getOverrideConfigArgs();
     modelFile = cmd.getModelFile();
     humanModelFile = cmd.getHumanModelFile();
-    htmlDir = htmlDirArg.getValue();
-    bookFile = bookFileArg.getValue();
-    traceBookFile = traceBookFileArg.getValue();
-    traceSgfFile = traceSgfFileArg.getValue();
-    logFile = logFileArg.getValue();
-    bonusFiles = bonusFileArg.getValue();
-    hashBonusFiles = hashBonusFileArg.getValue();
-    numIterations = numIterationsArg.getValue();
-    saveEveryIterations = saveEveryIterationsArg.getValue();
-    traceBookMinVisits = traceBookMinVisitsArg.getValue();
-    allowChangingBookParams = allowChangingBookParamsArg.getValue();
-    htmlDevMode = htmlDevModeArg.getValue();
-    htmlMinVisits = htmlMinVisitsArg.getValue();
-    numBookThreads = numBookThreadsArg.getValue();
     reevalOutDir = reevalOutDirArg.getValue();
     reevalChunkSize = reevalChunkSizeArg.getValue();
     reevalChunkStart = reevalChunkStartArg.getValue();
@@ -633,10 +553,6 @@ int MainCmds::genbook(const vector<string>& args) {
     reevalPriorNumSearchThreads = reevalPriorNumSearchThreadsArg.getValue();
     anyReevalSubOptionSet =
       reevalChunkSizeArg.isSet() || reevalChunkStartArg.isSet() || reevalChunkEndArg.isSet() || reevalPriorNumSearchThreadsArg.isSet();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
   if(numIterations < 0) {
     cerr << "Error: -num-iters must be at least 0" << endl;
@@ -674,13 +590,11 @@ int MainCmds::genbook(const vector<string>& args) {
   }
 
   Rand rand;
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.addFile(logFile);
   KataGoCommandLine::logCommandLine(logger, args);
 
-  const bool loadKomiFromCfg = true;
-  Rules rules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
+  Rules rules = Setup::loadSingleRules(cfg,/*loadKomiFromCfg=*/true);
 
   const bool hasHumanModel = humanModelFile != "";
   //Not const - the history mode params are forced below to match the book.
@@ -690,9 +604,9 @@ int MainCmds::genbook(const vector<string>& args) {
   const int boardSizeY = cfg.getInt("boardSizeY",2,Board::MAX_LEN);
   const int repBound = cfg.getInt("repBound",3,1000);
 
-  const double bonusFileScale = cfg.contains("bonusFileScale") ? cfg.getDouble("bonusFileScale",0.0,1000000.0) : 1.0;
+  const double bonusFileScale = cfg.getDoubleOr("bonusFileScale",0.0,1000000.0,1.0);
 
-  const double randomizeParamsStdev = cfg.contains("randomizeParamsStdev") ? cfg.getDouble("randomizeParamsStdev",0.0,2.0) : 0.0;
+  const double randomizeParamsStdev = cfg.getDoubleOr("randomizeParamsStdev",0.0,2.0,0.0);
 
   const bool logSearchInfo = cfg.getBool("logSearchInfo");
   const string rulesLabel = cfg.getString("rulesLabel");
@@ -701,7 +615,7 @@ int MainCmds::genbook(const vector<string>& args) {
   const int64_t minTreeVisitsToRecord =
     cfg.contains("minTreeVisitsToRecord") ? cfg.getInt64("minTreeVisitsToRecord", (int64_t)1, (int64_t)1 << 50) : params.maxVisits;
   const int maxDepthToRecord =
-    cfg.contains("maxDepthToRecord") ? cfg.getInt("maxDepthToRecord", 1, 100) : 1;
+    cfg.getIntOr("maxDepthToRecord", 1, 100,1);
   const int64_t maxVisitsForLeaves =
     cfg.contains("maxVisitsForLeaves") ? cfg.getInt64("maxVisitsForLeaves", (int64_t)1, (int64_t)1 << 50) : (params.maxVisits+1) / 2;
 
@@ -733,28 +647,19 @@ int MainCmds::genbook(const vector<string>& args) {
     );
   }
 
-  const double wideRootNoiseBookExplore = cfg.contains("wideRootNoiseBookExplore") ? cfg.getDouble("wideRootNoiseBookExplore",0.0,5.0) : params.wideRootNoise;
-  const double cpuctExplorationLogBookExplore = cfg.contains("cpuctExplorationLogBookExplore") ? cfg.getDouble("cpuctExplorationLogBookExplore",0.0,10.0) : params.cpuctExplorationLog;
+  const double wideRootNoiseBookExplore = cfg.getDoubleOr("wideRootNoiseBookExplore",0.0,5.0,params.wideRootNoise);
+  const double cpuctExplorationLogBookExplore = cfg.getDoubleOr("cpuctExplorationLogBookExplore",0.0,10.0,params.cpuctExplorationLog);
   NNEvaluator* nnEval;
   NNEvaluator* humanEval = NULL;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = numGameThreads * params.numThreads;
-    const bool defaultRequireExactNNLen = true;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-      boardSizeX,boardSizeY,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    const Setup::LocalModelSetup models{
+      cfg,logger,rand,numGameThreads * params.numThreads,Setup::SETUP_FOR_ANALYSIS,boardSizeX,boardSizeY,true
+    };
+    nnEval = models.load(modelFile);
     logger.write("Loaded neural net");
     if(humanModelFile != "") {
-      humanEval = Setup::initializeNNEvaluator(
-        humanModelFile,humanModelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-        boardSizeX,boardSizeY,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_ANALYSIS
-      );
+      humanEval = models.load(humanModelFile);
       logger.write("Loaded human SL net with nnXLen " + Global::intToString(humanEval->getNNXLen()) + " nnYLen " + Global::intToString(humanEval->getNNYLen()));
     }
   }
@@ -842,23 +747,23 @@ int MainCmds::genbook(const vector<string>& args) {
       // book's cost parameters, except that the move history leading to each node follows its lowest-cost parent,
       // so the cost parameters may differ from the config and the book keeps its own, which is what was used to
       // choose those parents. The search settings come from the config, so check them against the book's config.
-      for(const auto& d: compareBookParams(cfgParams, book->getParams())) {
-        if(d.second.first != d.second.second)
+      for(const auto& d: cfgParams.compareWithBook(book->getParams())) {
+        if(d.configValue != d.bookValue)
           logger.write(
-            "Note: book parameter " + d.first + " is " + Global::doubleToString(d.second.second) + " in the book and " +
-            Global::doubleToString(d.second.first) + " in this config; keeping the book's value"
+            "Note: book parameter " + d.key + " is " + Global::doubleToString(d.bookValue) + " in the book and " +
+            Global::doubleToString(d.configValue) + " in this config; keeping the book's value"
           );
       }
       logConfigDifferencesFromBookCfg(cfg, bookFile + ".cfg", bookFile + ".overrides.txt", logger);
     }
     else if(!allowChangingBookParams) {
-      for(const auto& d: compareBookParams(cfgParams, book->getParams())) {
-        if(d.second.first != d.second.second) {
+      for(const auto& d: cfgParams.compareWithBook(book->getParams())) {
+        if(d.configValue != d.bookValue) {
           string msg =
-            "Book parameters do not match: " + d.first + " is " + Global::doubleToString(d.second.first) +
-            " in this config but " + Global::doubleToString(d.second.second) + " in the book. " +
+            "Book parameters do not match: " + d.key + " is " + Global::doubleToString(d.configValue) +
+            " in this config but " + Global::doubleToString(d.bookValue) + " in the book. " +
             "Use -allow-changing-book-params to replace the book's parameters with the config's.";
-          if(d.first == "visitsScale" || d.first == "visitsScaleLeaves")
+          if(d.key == "visitsScale" || d.key == "visitsScaleLeaves")
             msg += " If not set in the config, visitsScale defaults to (maxVisits+1)/2 and visitsScaleLeaves to maxVisitsForLeaves.";
           throw StringError(msg);
         }
@@ -894,15 +799,13 @@ int MainCmds::genbook(const vector<string>& args) {
     KataGoCommandLine::writeOverrideConfigArgsFile(bookFile + ".overrides.txt", overrideConfigArgs);
   }
 
-  if(traceBookFile.size() > 0 && traceSgfFile.size() > 0)
-    throw StringError("Cannot trace book and sgf at the same time");
+  StringError::raiseIf(traceBookFile.size() > 0 && traceSgfFile.size() > 0, "Cannot trace book and sgf at the same time");
 
   MutexPool mutexPool(1 << 17);
 
   Book* traceBook = NULL;
   if(traceBookFile.size() > 0) {
-    if(numIterations > 0)
-      throw StringError("Cannot specify iterations and trace book at the same time");
+    StringError::raiseIf(numIterations > 0, "Cannot specify iterations and trace book at the same time");
     traceBook = Book::loadFromFile(traceBookFile);
     traceBook->recomputeEverythingMultiThreaded(mutexPool, numBookThreads);
     logger.write("Loaded trace book with " + Global::uint64ToString(traceBook->size()) + " nodes from " + traceBookFile);
@@ -917,8 +820,7 @@ int MainCmds::genbook(const vector<string>& args) {
 
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
+  installStopSignals();
 
   const PrintTreeOptions options;
   const Player perspective = P_WHITE;
@@ -1090,7 +992,6 @@ int MainCmds::genbook(const vector<string>& args) {
     nodeValues.visits = (double)remainingSearchValues.visits;
   };
 
-
   // Perform a short search and update thisValuesNotInBook for a node. The search uses at most maxVisitsCap visits
   // (and at most maxVisits). This is maxVisitsForLeaves, except for leaves whose earlier values came from a larger
   // search, which get as many visits as that search gave them.
@@ -1101,8 +1002,7 @@ int MainCmds::genbook(const vector<string>& args) {
     {
       std::lock_guard<std::mutex> lock(bookMutex);
       std::vector<Loc> moveHistory;
-      bool suc = node.getBoardHistoryReachingHere(hist,moveHistory);
-      if(!suc) {
+      if(!node.getBoardHistoryReachingHere(hist,moveHistory)) {
         logger.write("WARNING: Failed to get board history reaching node when trying to export to trace book, probably there is some bug");
         logger.write("or else some hash collision or something else is wrong.");
         logger.write("BookHash of node unable to expand: " + node.hash().toString());
@@ -1188,10 +1088,8 @@ int MainCmds::genbook(const vector<string>& args) {
 
       Loc moveLoc = move.loc;
       Player movePla = move.pla;
-      if(movePla != pla)
-        throw StringError("Target board history to add player got out of sync");
-      if(movePla != node.pla())
-        throw StringError("Target board history to add player got out of sync with node");
+      StringError::raiseIf(movePla != pla, "Target board history to add player got out of sync");
+      StringError::raiseIf(movePla != node.pla(), "Target board history to add player got out of sync with node");
       if(movePla != hist.presumedNextMovePla)
         throw StringError("Target board history to add player got out of sync with hist");
 
@@ -1309,9 +1207,8 @@ int MainCmds::genbook(const vector<string>& args) {
 
     vector<Loc> locs;
     vector<double> playSelectionValues;
-    const double scaleMaxToAtLeast = 0.0;
     const bool allowDirectPolicyMoves = false;
-    bool suc = search->getPlaySelectionValues(*searchNode, locs, playSelectionValues, NULL, scaleMaxToAtLeast, allowDirectPolicyMoves);
+    bool suc = search->getPlaySelectionValues(*searchNode, locs, playSelectionValues, NULL, /*scaleMaxToAtLeast=*/0.0, allowDirectPolicyMoves);
     // Possible if this was a terminal node
     if(!suc)
       return false;
@@ -1330,8 +1227,7 @@ int MainCmds::genbook(const vector<string>& args) {
     ConstSearchNodeChildrenReference children = searchNode->getChildren();
     int numChildren = children.iterateAndCountChildren();
 
-    const NNOutput* nnOutput = searchNode->getNNOutput();
-    if(numChildren <= 0 || nnOutput == nullptr)
+    if(const NNOutput* nnOutput = searchNode->getNNOutput(); numChildren <= 0 || nnOutput == nullptr)
       return false;
 
     // Use full symmetry for the policy for nodes we record for the book
@@ -1534,9 +1430,8 @@ int MainCmds::genbook(const vector<string>& args) {
     bool foundNewMoves;
     bool isReExpansion;
     {
-      const bool allowReExpansion = true;
       std::lock_guard<std::mutex> lock(bookMutex);
-      foundNewMoves = findNewMovesAlreadyLocked(hist,constNode,allowReExpansion,avoidMoveUntilByLoc,isReExpansion);
+      foundNewMoves = findNewMovesAlreadyLocked(hist,constNode,/*allowReExpansion=*/true,avoidMoveUntilByLoc,isReExpansion);
     }
     if(!foundNewMoves) {
       std::lock_guard<std::mutex> lock(bookMutex);
@@ -1827,11 +1722,7 @@ int MainCmds::genbook(const vector<string>& args) {
         }
       };
 
-      vector<std::thread> threads;
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++)
-        threads.push_back(std::thread(reevalLoop, gameThreadIdx));
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++)
-        threads[gameThreadIdx].join();
+      Parallel::runThreads(numGameThreads,reevalLoop);
 
       if(nodeFailed.load(std::memory_order_acquire))
         throw StringError(failureMessage);
@@ -1868,8 +1759,7 @@ int MainCmds::genbook(const vector<string>& args) {
     for(int i = 0; i<numGameThreads; i++)
       delete searches[i];
     delete nnEval;
-    if(humanEval != NULL)
-      delete humanEval;
+    delete humanEval;
     delete book;
     ScoreValue::freeTables();
     logger.write("DONE");
@@ -1895,11 +1785,9 @@ int MainCmds::genbook(const vector<string>& args) {
           BoardHistory hist;
           std::vector<Loc> moveHistory;
           suc = node.getBoardHistoryReachingHere(hist, moveHistory);
-          if(!suc)
-            throw StringError("Failed to get board history reaching node in book, book may be corrupted");
+          StringError::raiseIf(!suc, "Failed to get board history reaching node in book, book may be corrupted");
           addVariationToBookWithoutUpdate(gameThreadIdx, hist, nodesHashesToUpdate);
-          int64_t currentVariationsAdded = variationsAdded.fetch_add(1) + 1;
-          if(currentVariationsAdded % 400 == 0) {
+          if(int64_t currentVariationsAdded = variationsAdded.fetch_add(1) + 1; currentVariationsAdded % 400 == 0) {
             logger.write(
               "Tracing book, currentVariationsAdded " +
               Global::int64ToString(currentVariationsAdded) + "/" + Global::uint64ToString(allNodes.size())
@@ -1910,14 +1798,7 @@ int MainCmds::genbook(const vector<string>& args) {
 
       for(SymBookNode node: allNodes)
         positionsToTrace.forcePush(node);
-      vector<std::thread> threads;
-      threads.reserve(numGameThreads);
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++) {
-        threads.emplace_back(loopAddingVariations, gameThreadIdx);
-      }
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++) {
-        threads[gameThreadIdx].join();
-      }
+      Parallel::runThreads(numGameThreads,loopAddingVariations);
       int64_t currentVariationsAdded = variationsAdded.load();
       logger.write(
         "Tracing book, currentVariationsAdded " +
@@ -1960,8 +1841,7 @@ int MainCmds::genbook(const vector<string>& args) {
           if(shouldStop.load(std::memory_order_acquire))
             return;
           BookHash hash;
-          bool suc = hashesToUpdate.tryPop(hash);
-          if(!suc)
+          if(!hashesToUpdate.tryPop(hash))
             return;
           SymBookNode node;
           {
@@ -1972,8 +1852,7 @@ int MainCmds::genbook(const vector<string>& args) {
           }
           Search* search = searches[gameThreadIdx];
           searchAndUpdateNodeThisValues(search, node, maxVisitsForLeaves);
-          int64_t currentHashesUpdated = hashesUpdated.fetch_add(1) + 1;
-          if(currentHashesUpdated % 100 == 0) {
+          if(int64_t currentHashesUpdated = hashesUpdated.fetch_add(1) + 1; currentHashesUpdated % 100 == 0) {
             logger.write(
               "Updating book, currentHashesUpdated " +
               Global::int64ToString(currentHashesUpdated) + "/" + Global::uint64ToString(nodesHashesToUpdate.size())
@@ -1984,14 +1863,7 @@ int MainCmds::genbook(const vector<string>& args) {
 
       for(BookHash hash: nodesHashesToUpdate)
         hashesToUpdate.forcePush(hash);
-      vector<std::thread> threads;
-      threads.reserve(numGameThreads);
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++) {
-        threads.emplace_back(loopUpdatingHashes, gameThreadIdx);
-      }
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++) {
-        threads[gameThreadIdx].join();
-      }
+      Parallel::runThreads(numGameThreads,loopUpdatingHashes);
       int64_t currentHashesUpdated = hashesUpdated.load();
       logger.write(
         "Tracing book, currentHashesUpdated " +
@@ -2057,21 +1929,13 @@ int MainCmds::genbook(const vector<string>& args) {
           if(shouldStop.load(std::memory_order_acquire))
             return;
           SymBookNode node;
-          bool suc = positionsToSearch.tryPop(node);
-          if(!suc)
+          if(!positionsToSearch.tryPop(node))
             return;
           expandNode(gameThreadIdx, node, newAndChangedNodes);
         }
       };
 
-      vector<std::thread> threads;
-      threads.reserve(numGameThreads);
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++) {
-        threads.emplace_back(loopExpandingNodes, gameThreadIdx);
-      }
-      for(int gameThreadIdx = 0; gameThreadIdx<numGameThreads; gameThreadIdx++) {
-        threads[gameThreadIdx].join();
-      }
+      Parallel::runThreads(numGameThreads,loopExpandingNodes);
 
       book->recomputeMultiThreaded(newAndChangedNodes, mutexPool, numBookThreads);
       if(shouldStop.load(std::memory_order_acquire))
@@ -2099,8 +1963,7 @@ int MainCmds::genbook(const vector<string>& args) {
   for(int i = 0; i<numGameThreads; i++)
     delete searches[i];
   delete nnEval;
-  if(humanEval != NULL)
-    delete humanEval;
+  delete humanEval;
   delete book;
   delete traceBook;
   ScoreValue::freeTables();
@@ -2118,44 +1981,28 @@ int MainCmds::writebook(const vector<string>& args) {
   string bonusFile;
   bool htmlDevMode;
   double htmlMinVisits;
-  try {
+  {
     KataGoCommandLine cmd("Generate opening book");
     cmd.addConfigFileArg("","",false);
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> htmlDirArg("","html-dir","HTML directory to export to, at the end of -num-iters",true,string(),"DIR");
-    TCLAP::ValueArg<string> bookFileArg("","book-file","Book file to write to or continue expanding",true,string(),"FILE");
-    TCLAP::ValueArg<string> bonusFileArg("","bonus-file","SGF of bonuses marked",false,string(),"DIR");
-    TCLAP::SwitchArg htmlDevModeArg("","html-dev-mode","Denser debug output for html");
-    TCLAP::ValueArg<double> htmlMinVisitsArg("","html-min-visits","Require >= this many visits to export a position to html",false,0.0,"N");
-    cmd.add(htmlDirArg);
-    cmd.add(bookFileArg);
-    cmd.add(bonusFileArg);
-    cmd.add(htmlDevModeArg);
-    cmd.add(htmlMinVisitsArg);
+    cmd.bindValue(htmlDir, "html-dir","HTML directory to export to, at the end of -num-iters",true,string(),"DIR");
+    cmd.bindValue(bookFile, "book-file","Book file to write to or continue expanding",true,string(),"FILE");
+    cmd.bindValue(bonusFile, "bonus-file","SGF of bonuses marked",false,string(),"DIR");
+    cmd.bindSwitch(htmlDevMode, "html-dev-mode","Denser debug output for html");
+    cmd.bindValue(htmlMinVisits, "html-min-visits","Require >= this many visits to export a position to html",false,0.0,"N");
 
     cmd.parseArgs(args);
 
     cmd.getConfigAllowEmpty(cfg);
-    htmlDir = htmlDirArg.getValue();
-    bookFile = bookFileArg.getValue();
-    bonusFile = bonusFileArg.getValue();
-    htmlDevMode = htmlDevModeArg.getValue();
-    htmlMinVisits = htmlMinVisitsArg.getValue();
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
-
 
   Rand rand;
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
   const string rulesLabel = cfg.getString("rulesLabel");
   const string rulesLink = cfg.getString("rulesLink");
-  const double bonusFileScale = cfg.contains("bonusFileScale") ? cfg.getDouble("bonusFileScale",0.0,1000000.0) : 1.0;
+  const double bonusFileScale = cfg.getDoubleOr("bonusFileScale",0.0,1000000.0,1.0);
   const SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
 
   const int64_t maxVisitsForLeaves =
@@ -2163,8 +2010,7 @@ int MainCmds::writebook(const vector<string>& args) {
 
   BookParams cfgParams = BookParams::loadFromCfg(cfg, params.maxVisits, maxVisitsForLeaves);
 
-  const bool loadKomiFromCfg = true;
-  Rules rules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
+  Rules rules = Setup::loadSingleRules(cfg,/*loadKomiFromCfg=*/true);
   const int boardSizeX = cfg.getInt("boardSizeX",2,Board::MAX_LEN);
   const int boardSizeY = cfg.getInt("boardSizeY",2,Board::MAX_LEN);
   const int repBound = cfg.getInt("repBound",3,1000);
@@ -2223,26 +2069,18 @@ int MainCmds::checkbook(const vector<string>& args) {
   ScoreValue::initTables();
 
   string bookFile;
-  try {
+  {
     KataGoCommandLine cmd("Check integrity of opening book");
 
-    TCLAP::ValueArg<string> bookFileArg("","book-file","Book file to write to or continue expanding",true,string(),"FILE");
-    cmd.add(bookFileArg);
+    cmd.bindValue(bookFile, "book-file","Book file to write to or continue expanding",true,string(),"FILE");
 
     cmd.parseArgs(args);
 
-    bookFile = bookFileArg.getValue();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   Rand rand;
   const bool logToStdout = true;
-  const bool logToStderr = false;
-  const bool logTime = false;
-  Logger logger(nullptr, logToStdout, logToStderr, logTime);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, /*logTime=*/false);
 
   Book* book;
   {
@@ -2335,72 +2173,37 @@ int MainCmds::booktoposes(const vector<string>& args) {
   double policySurpriseWeight;
   double valueSurpriseWeight;
   double minWeight;
-  try {
+  {
     KataGoCommandLine cmd("Dump startposes out of book");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
 
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> outDirArg("","out-dir","Directory to write poses",true,string(),"DIR");
-    TCLAP::ValueArg<string> bookFileArg("","book-file","Book file to write to or continue expanding",true,string(),"FILE");
-    TCLAP::ValueArg<int> numThreadsArg("","num-threads","Number of threads to use for processing",false,1,"N");
-    TCLAP::ValueArg<int> includeDepthArg("","include-depth","Include positions up to this depth",false,-1,"DEPTH");
-    TCLAP::ValueArg<double> includeVisitsArg("","include-visits","Include positions this many visits or more",false,1e300,"VISITS");
-    TCLAP::ValueArg<int> maxDepthArg("","max-depth","Only include positions up to this depth",false,100000000,"DEPTH");
-    TCLAP::ValueArg<double> minVisitsArg("","min-visits","Only include positions with this many visits or more",false,-1.0,"VISITS");
-    TCLAP::SwitchArg enableHintsArg("","enable-hints","Hint the top book move");
-    TCLAP::ValueArg<double> constantWeightArg("","constant-weight","How much weight to give each position as a fixed baseline",false,0.0,"FLOAT");
-    TCLAP::ValueArg<double> depthWeightArg("","depth-weight","How much extra weight to give based on depth",false,0.0,"FLOAT");
-    TCLAP::ValueArg<double> depthWeightScaleArg("","depth-weight-scale","Depth scale over which depth weight decays by a factor of e",false,1.0,"FLOAT");
-    TCLAP::ValueArg<double> policySurpriseWeightArg("","policy-surprise-weight","How much weight to give each position per logit of policy surprise",false,0.0,"FLOAT");
-    TCLAP::ValueArg<double> valueSurpriseWeightArg("","value-surprise-weight","How much weight to give each position per logit of value surprise",false,0.0,"FLOAT");
-    TCLAP::ValueArg<double> minWeightArg("","min-weight","Only finally include positions with this much weight",false,0.0,"FLOAT");
-
-    cmd.add(outDirArg);
-    cmd.add(bookFileArg);
-    cmd.add(numThreadsArg);
-    cmd.add(includeDepthArg);
-    cmd.add(includeVisitsArg);
-    cmd.add(maxDepthArg);
-    cmd.add(minVisitsArg);
-    cmd.add(enableHintsArg);
-    cmd.add(constantWeightArg);
-    cmd.add(depthWeightArg);
-    cmd.add(depthWeightScaleArg);
-    cmd.add(policySurpriseWeightArg);
-    cmd.add(valueSurpriseWeightArg);
-    cmd.add(minWeightArg);
+    cmd.bindValue(outDir, "out-dir","Directory to write poses",true,string(),"DIR");
+    cmd.bindValue(bookFile, "book-file","Book file to write to or continue expanding",true,string(),"FILE");
+    cmd.bindValue(numThreads, "num-threads","Number of threads to use for processing",false,1,"N");
+    cmd.bindValue(includeDepth, "include-depth","Include positions up to this depth",false,-1,"DEPTH");
+    cmd.bindValue(includeVisits, "include-visits","Include positions this many visits or more",false,1e300,"VISITS");
+    cmd.bindValue(maxDepth, "max-depth","Only include positions up to this depth",false,100000000,"DEPTH");
+    cmd.bindValue(minVisits, "min-visits","Only include positions with this many visits or more",false,-1.0,"VISITS");
+    cmd.bindSwitch(enableHints, "enable-hints","Hint the top book move");
+    cmd.bindValue(constantWeight, "constant-weight","How much weight to give each position as a fixed baseline",false,0.0,"FLOAT");
+    cmd.bindValue(depthWeight, "depth-weight","How much extra weight to give based on depth",false,0.0,"FLOAT");
+    cmd.bindValue(depthWeightScale, "depth-weight-scale","Depth scale over which depth weight decays by a factor of e",false,1.0,"FLOAT");
+    cmd.bindValue(policySurpriseWeight, "policy-surprise-weight","How much weight to give each position per logit of policy surprise",false,0.0,"FLOAT");
+    cmd.bindValue(valueSurpriseWeight, "value-surprise-weight","How much weight to give each position per logit of value surprise",false,0.0,"FLOAT");
+    cmd.bindValue(minWeight, "min-weight","Only finally include positions with this much weight",false,0.0,"FLOAT");
 
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
-    outDir = outDirArg.getValue();
-    bookFile = bookFileArg.getValue();
-    numThreads = numThreadsArg.getValue();
-    includeDepth = includeDepthArg.getValue();
-    includeVisits = includeVisitsArg.getValue();
-    maxDepth = maxDepthArg.getValue();
-    minVisits = minVisitsArg.getValue();
-    enableHints = enableHintsArg.getValue();
-    constantWeight = constantWeightArg.getValue();
-    depthWeight = depthWeightArg.getValue();
-    depthWeightScale = depthWeightScaleArg.getValue();
-    policySurpriseWeight = policySurpriseWeightArg.getValue();
-    valueSurpriseWeight = valueSurpriseWeightArg.getValue();
-    minWeight = minWeightArg.getValue();
 
     cmd.getConfig(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   const bool logToStdout = true;
-  const bool logToStderr = false;
-  const bool logTime = false;
-  Logger logger(nullptr, logToStdout, logToStderr, logTime);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, /*logTime=*/false);
 
   Book* book;
   {
@@ -2412,15 +2215,9 @@ int MainCmds::booktoposes(const vector<string>& args) {
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    int expectedConcurrentEvals = numThreads;
-    bool defaultRequireExactNNLen = true;
-    bool disableFP16 = false;
-    string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      book->initialBoard.x_size,book->initialBoard.y_size,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_GTP
-    );
+    nnEval = Setup::LocalModelSetup{
+      cfg,logger,seedRand,numThreads,Setup::SETUP_FOR_GTP,book->initialBoard.x_size,book->initialBoard.y_size,true
+    }.load(modelFile);
   }
   logger.write("Loaded neural net");
 
@@ -2498,8 +2295,7 @@ int MainCmds::booktoposes(const vector<string>& args) {
       Player pla = node.pla();
       BoardHistory hist;
       std::vector<Loc> moveHistory;
-      bool suc = node.getBoardHistoryReachingHere(hist,moveHistory);
-      if(!suc) {
+      if(!node.getBoardHistoryReachingHere(hist,moveHistory)) {
         logger.write("WARNING: Failed to get board history reaching node, probably there is some bug");
         logger.write("or else some hash collision or something else is wrong.");
         logger.write("BookHash of node unable to expand: " + node.hash().toString());
@@ -2560,9 +2356,8 @@ int MainCmds::booktoposes(const vector<string>& args) {
         nnInputParams.symmetry = sym;
         NNResultBuf buf;
         bool skipCache = true; //Always ignore cache so that we use the desired symmetry
-        bool includeOwnerMap = false;
         if(policySurpriseWeight > 0 || valueSurpriseWeight > 0)
-          nnEval->evaluate(board,hist,pla,nnInputParams,buf,skipCache,includeOwnerMap);
+          nnEval->evaluate(board,hist,pla,nnInputParams,buf,skipCache,/*includeOwnerMap=*/false);
 
         if(policySurpriseWeight > 0) {
           if(bestMove != Board::NULL_LOC) {
@@ -2618,15 +2413,7 @@ int MainCmds::booktoposes(const vector<string>& args) {
     }
   };
 
-  vector<std::thread> threads;
-  threads.reserve(numThreads);
-  for(int threadIdx = 0; threadIdx<numThreads; threadIdx++) {
-    threads.emplace_back(processPoses, threadIdx);
-  }
-  for(int threadIdx = 0; threadIdx<numThreads; threadIdx++) {
-    threads[threadIdx].join();
-  }
-  threads.clear();
+  Parallel::runThreads(numThreads,processPoses);
 
   posWriter.flushAndStop();
 
@@ -2651,34 +2438,20 @@ int MainCmds::comparebooks(const vector<string>& args) {
   string bookFile2;
   double winLossThreshold;
   double scoreThreshold;
-  try {
+  {
     KataGoCommandLine cmd("Compare two books and find positions with significant value differences");
 
-    TCLAP::ValueArg<string> bookFile1Arg("","book1","First book file to compare",true,string(),"FILE");
-    TCLAP::ValueArg<string> bookFile2Arg("","book2","Second book file to compare",true,string(),"FILE");
-    TCLAP::ValueArg<double> winLossThresholdArg("","winloss-threshold","Minimum winLossValue difference to report",false,0.1,"THRESHOLD");
-    TCLAP::ValueArg<double> scoreThresholdArg("","score-threshold","Minimum scoreMean difference to report",false,1.0,"THRESHOLD");
-    cmd.add(bookFile1Arg);
-    cmd.add(bookFile2Arg);
-    cmd.add(winLossThresholdArg);
-    cmd.add(scoreThresholdArg);
+    cmd.bindValue(bookFile1, "book1","First book file to compare",true,string(),"FILE");
+    cmd.bindValue(bookFile2, "book2","Second book file to compare",true,string(),"FILE");
+    cmd.bindValue(winLossThreshold, "winloss-threshold","Minimum winLossValue difference to report",false,0.1,"THRESHOLD");
+    cmd.bindValue(scoreThreshold, "score-threshold","Minimum scoreMean difference to report",false,1.0,"THRESHOLD");
 
     cmd.parseArgs(args);
 
-    bookFile1 = bookFile1Arg.getValue();
-    bookFile2 = bookFile2Arg.getValue();
-    winLossThreshold = winLossThresholdArg.getValue();
-    scoreThreshold = scoreThresholdArg.getValue();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   const bool logToStdout = false;
-  const bool logToStderr = true;
-  const bool logTime = false;
-  Logger logger(nullptr, logToStdout, logToStderr, logTime);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/true, /*logTime=*/false);
 
   Book* book1;
   Book* book2;
@@ -2713,7 +2486,6 @@ int MainCmds::comparebooks(const vector<string>& args) {
   if(book1->size() > book2->size()) {
     std::swap(book1,book2);
   }
-
 
   // CSV header
   cout << "hash,winLossDelta,scoreDelta,winLoss1,winLoss2,score1,score2,moveDepth,moveHistory" << endl;
@@ -2797,41 +2569,20 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
   double discretizationIncrement;
   int numThreads;
 
-  try {
+  {
     KataGoCommandLine cmd("Find points where book values depend on few leaves");
 
-    TCLAP::ValueArg<string> bookFileArg("","book-file","Book file to analyze",true,string(),"FILE");
-    TCLAP::ValueArg<string> outputJsonlFileArg("","output-jsonl","Output JSONL file path",true,string(),"FILE");
-    TCLAP::ValueArg<double> maxDepthArg("","max-depth","Maximum depth from root to analyze",true,0.0,"N");
-    TCLAP::ValueArg<double> minVisitsArg("","min-visits","Min visits for nodes to analyze",true,0.0,"N");
-    TCLAP::ValueArg<double> addWLChangeToDepthFactorArg("","add-wlchange-to-depth-factor","Count a change of this much WL (double for two-sided mistakes) as this much depth",true,0.0,"N");
-    TCLAP::ValueArg<double> winLossDeltaArg("","winloss-delta","Winloss delta to analyze",true,0.0,"DELTA");
-    TCLAP::ValueArg<double> discretizationIncrementArg("","discretization-increment","Discretization increment for thresholds",true,0.0,"INCREMENT");
-    TCLAP::ValueArg<int> numThreadsArg("","num-threads","Number of threads to use",false,1,"N");
-
-    cmd.add(bookFileArg);
-    cmd.add(outputJsonlFileArg);
-    cmd.add(maxDepthArg);
-    cmd.add(minVisitsArg);
-    cmd.add(addWLChangeToDepthFactorArg);
-    cmd.add(winLossDeltaArg);
-    cmd.add(discretizationIncrementArg);
-    cmd.add(numThreadsArg);
+    cmd.bindValue(bookFile, "book-file","Book file to analyze",true,string(),"FILE");
+    cmd.bindValue(outputJsonlFile, "output-jsonl","Output JSONL file path",true,string(),"FILE");
+    cmd.bindValue(maxDepth, "max-depth","Maximum depth from root to analyze",true,0.0,"N");
+    cmd.bindValue(minVisits, "min-visits","Min visits for nodes to analyze",true,0.0,"N");
+    cmd.bindValue(addWLChangeToDepthFactor, "add-wlchange-to-depth-factor","Count a change of this much WL (double for two-sided mistakes) as this much depth",true,0.0,"N");
+    cmd.bindValue(winLossDelta, "winloss-delta","Winloss delta to analyze",true,0.0,"DELTA");
+    cmd.bindValue(discretizationIncrement, "discretization-increment","Discretization increment for thresholds",true,0.0,"INCREMENT");
+    cmd.bindValue(numThreads, "num-threads","Number of threads to use",false,1,"N");
 
     cmd.parseArgs(args);
 
-    bookFile = bookFileArg.getValue();
-    outputJsonlFile = outputJsonlFileArg.getValue();
-    maxDepth = maxDepthArg.getValue();
-    minVisits = minVisitsArg.getValue();
-    addWLChangeToDepthFactor = addWLChangeToDepthFactorArg.getValue();
-    winLossDelta = winLossDeltaArg.getValue();
-    discretizationIncrement = discretizationIncrementArg.getValue();
-    numThreads = numThreadsArg.getValue();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
   if(!(discretizationIncrement > 0.0) || !std::isfinite(discretizationIncrement)) {
     cerr << "Error: -discretization-increment must be greater than 0" << endl;
@@ -2839,9 +2590,7 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
   }
 
   const bool logToStdout = true;
-  const bool logToStderr = false;
-  const bool logTime = false;
-  Logger logger(nullptr, logToStdout, logToStderr, logTime);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, /*logTime=*/false);
 
   MutexPool mutexPool(1 << 17);
 
@@ -2966,8 +2715,7 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
   std::atomic<int64_t> entriesWritten(0);
 
   // Processes a whole group
-  auto processGroup = [&](int threadIdx, size_t groupIdx) {
-    (void)threadIdx;
+  auto processGroup = [&](int /*threadIdx*/, size_t groupIdx) {
 
     const ThresholdGroup& group = allGroups[groupIdx];
 
@@ -3042,8 +2790,7 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
 
       BoardHistory hist;
       std::vector<Loc> moveHistory;
-      bool suc = optimizedNode.getBoardHistoryReachingHere(hist, moveHistory);
-      if(!suc)
+      if(!optimizedNode.getBoardHistoryReachingHere(hist, moveHistory))
         throw StringError("Failed to get board history reaching node in book, book may be corrupted");
 
       nlohmann::json jsonEntry;
@@ -3083,8 +2830,7 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
         SymBookNode optimizedNodeToChange = nodesToOptimize[i + 1];
         BoardHistory histToChange;
         std::vector<Loc> moveHistoryToChange;
-        bool suc2 = optimizedNodeToChange.getBoardHistoryReachingHere(histToChange, moveHistoryToChange);
-        if(!suc2)
+        if(!optimizedNodeToChange.getBoardHistoryReachingHere(histToChange, moveHistoryToChange))
           throw StringError("Failed to get board history reaching node in book, book may be corrupted");
 
         std::vector<std::string> moveHistoryToChangeStrings;
@@ -3125,8 +2871,7 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
           SymBookNode optimizedNodeToChange = nodesToOptimize[i + 1];
           BoardHistory histToChange;
           std::vector<Loc> moveHistoryToChange;
-          bool suc2 = optimizedNodeToChange.getBoardHistoryReachingHere(histToChange, moveHistoryToChange);
-          if(!suc2)
+          if(!optimizedNodeToChange.getBoardHistoryReachingHere(histToChange, moveHistoryToChange))
             throw StringError("Failed to get board history reaching node in book, book may be corrupted");
 
           for(Loc move : moveHistoryToChange)
@@ -3137,8 +2882,7 @@ int MainCmds::findbookbottlenecks(const vector<string>& args) {
         logger.write(out.str());
       }
 
-      int64_t currentEntries = entriesWritten.fetch_add(1) + 1;
-      if(currentEntries % 100 == 0) {
+      if(int64_t currentEntries = entriesWritten.fetch_add(1) + 1; currentEntries % 100 == 0) {
         logger.write("Entries written: " + Global::int64ToString(currentEntries));
       }
     }
@@ -3165,35 +2909,19 @@ int MainCmds::mergebookreeval(const vector<string>& args) {
   string outputBookFile;
   int numThreads;
   bool reportOnly;
-  try {
+  {
     KataGoCommandLine cmd(
       "Apply the results of genbook -reeval-out-dir to a book: replace every node's own values and the raw policy of "
       "every book move, recompute the book, and save it to a new file"
     );
-    TCLAP::ValueArg<string> bookFileArg("","book-file","Book that was re-evaluated",true,string(),"FILE");
-    TCLAP::ValueArg<string> reevalDirArg("","reeval-dir","Directory of chunk files written by genbook -reeval-out-dir",true,string(),"DIR");
-    TCLAP::ValueArg<string> outputBookFileArg("","output-book-file","Book file to write, must differ from -book-file",false,string(),"FILE");
-    TCLAP::ValueArg<int> numThreadsArg("","num-threads","Number of threads for loading and recomputing the book",false,1,"N");
-    TCLAP::SwitchArg reportOnlyArg(
-      "","report-only",
+    cmd.bindValue(bookFile, "book-file","Book that was re-evaluated",true,string(),"FILE");
+    cmd.bindValue(reevalDir, "reeval-dir","Directory of chunk files written by genbook -reeval-out-dir",true,string(),"DIR");
+    cmd.bindValue(outputBookFile, "output-book-file","Book file to write, must differ from -book-file",false,string(),"FILE");
+    cmd.bindValue(numThreads, "num-threads","Number of threads for loading and recomputing the book",false,1,"N");
+    cmd.bindSwitch(reportOnly, "report-only",
       "Only compare the chunk files present so far against the book's current values and report the differences, "
-      "without requiring all nodes to be covered and without saving"
-    );
-    cmd.add(bookFileArg);
-    cmd.add(reevalDirArg);
-    cmd.add(outputBookFileArg);
-    cmd.add(numThreadsArg);
-    cmd.add(reportOnlyArg);
+      "without requiring all nodes to be covered and without saving");
     cmd.parseArgs(args);
-    bookFile = bookFileArg.getValue();
-    reevalDir = reevalDirArg.getValue();
-    outputBookFile = outputBookFileArg.getValue();
-    numThreads = numThreadsArg.getValue();
-    reportOnly = reportOnlyArg.getValue();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
   if(!reportOnly && outputBookFile == "") {
     cerr << "Error: -output-book-file is required unless -report-only is given" << endl;
@@ -3205,9 +2933,7 @@ int MainCmds::mergebookreeval(const vector<string>& args) {
   }
 
   const bool logToStdout = true;
-  const bool logToStderr = false;
-  const bool logTime = true;
-  Logger logger(nullptr, logToStdout, logToStderr, logTime);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, /*logTime=*/true);
 
   logger.write("Loading book");
   Book* book = Book::loadFromFile(bookFile, numThreads);

@@ -1,3 +1,4 @@
+#include <tuple>
 #include "../neuralnet/sgfmetadata.h"
 
 #include "../core/test.h"
@@ -7,36 +8,16 @@
 //------------------------
 
 bool SGFMetadata::operator==(const SGFMetadata& other) const {
-  return (
-    initialized == other.initialized &&
-    inverseBRank == other.inverseBRank &&
-    inverseWRank == other.inverseWRank &&
-    bIsUnranked == other.bIsUnranked &&
-    wIsUnranked == other.wIsUnranked &&
-    bRankIsUnknown == other.bRankIsUnknown &&
-    wRankIsUnknown == other.wRankIsUnknown &&
-    bIsHuman == other.bIsHuman &&
-    wIsHuman == other.wIsHuman &&
-    gameIsUnrated == other.gameIsUnrated &&
-    gameRatednessIsUnknown == other.gameRatednessIsUnknown &&
-
-    tcIsUnknown == other.tcIsUnknown &&
-    tcIsNone == other.tcIsNone &&
-    tcIsAbsolute == other.tcIsAbsolute &&
-    tcIsSimple == other.tcIsSimple &&
-    tcIsByoYomi == other.tcIsByoYomi &&
-    tcIsCanadian == other.tcIsCanadian &&
-    tcIsFischer == other.tcIsFischer &&
-
-    mainTimeSeconds == other.mainTimeSeconds &&
-    periodTimeSeconds == other.periodTimeSeconds &&
-    byoYomiPeriods == other.byoYomiPeriods &&
-    canadianMoves == other.canadianMoves &&
-
-    gameDate == other.gameDate &&
-
-    source == other.source
-  );
+  auto fields = [](const SGFMetadata& data) {
+    return std::tie(
+      data.initialized,data.inverseBRank,data.inverseWRank,data.bIsUnranked,data.wIsUnranked,
+      data.bRankIsUnknown,data.wRankIsUnknown,data.bIsHuman,data.wIsHuman,data.gameIsUnrated,
+      data.gameRatednessIsUnknown,data.tcIsUnknown,data.tcIsNone,data.tcIsAbsolute,data.tcIsSimple,
+      data.tcIsByoYomi,data.tcIsCanadian,data.tcIsFischer,data.mainTimeSeconds,data.periodTimeSeconds,
+      data.byoYomiPeriods,data.canadianMoves,data.gameDate,data.source
+    );
+  };
+  return fields(*this) == fields(other);
 }
 bool SGFMetadata::operator!=(const SGFMetadata& other) const {
   return !(*this == other);
@@ -228,10 +209,7 @@ static SGFMetadata makeBasicRankProfile(int inverseRankBlack, int inverseRankWhi
   ret.mainTimeSeconds = 1200;
   ret.periodTimeSeconds = 30;
   ret.byoYomiPeriods = 5;
-  if(preAZ)
-    ret.gameDate = SimpleDate(2016,9,1);
-  else
-    ret.gameDate = SimpleDate(2020,3,1);
+  ret.gameDate = preAZ ? SimpleDate(2016,9,1) : SimpleDate(2020,3,1);
   ret.source = SGFMetadata::SOURCE_KGS;
   return ret;
 }
@@ -289,48 +267,28 @@ SGFMetadata SGFMetadata::getProfile(const string& humanSLProfileName) {
       preAZ = true;
     }
 
-    auto getInverseRank = [](const string& rankStr) {
-      if(rankStr == "9d") return 1;
-      if(rankStr == "8d") return 2;
-      if(rankStr == "7d") return 3;
-      if(rankStr == "6d") return 4;
-      if(rankStr == "5d") return 5;
-      if(rankStr == "4d") return 6;
-      if(rankStr == "3d") return 7;
-      if(rankStr == "2d") return 8;
-      if(rankStr == "1d") return 9;
-      if(rankStr == "1k") return 10;
-      if(rankStr == "2k") return 11;
-      if(rankStr == "3k") return 12;
-      if(rankStr == "4k") return 13;
-      if(rankStr == "5k") return 14;
-      if(rankStr == "6k") return 15;
-      if(rankStr == "7k") return 16;
-      if(rankStr == "8k") return 17;
-      if(rankStr == "9k") return 18;
-      if(rankStr == "10k") return 19;
-      if(rankStr == "11k") return 20;
-      if(rankStr == "12k") return 21;
-      if(rankStr == "13k") return 22;
-      if(rankStr == "14k") return 23;
-      if(rankStr == "15k") return 24;
-      if(rankStr == "16k") return 25;
-      if(rankStr == "17k") return 26;
-      if(rankStr == "18k") return 27;
-      if(rankStr == "19k") return 28;
-      if(rankStr == "20k") return 29;
+    auto getInverseRank = [](const string& value) {
+      // Accept exactly 1d..9d and 1k..20k, with no leading zero or sign.
+      if(value.size() == 2 && value[0] >= '1' && value[0] <= '9') {
+        const int rank = value[0] - '0';
+        if(value[1] == 'd') return 10-rank;
+        if(value[1] == 'k') return 9+rank;
+      }
+      if(value.size() == 3 && value[2] == 'k') {
+        if(value[0] == '1' && value[1] >= '0' && value[1] <= '9')
+          return 19 + (value[1]-'0');
+        if(value == "20k") return 29;
+      }
       return -1;
     };
 
-    int inverseRank = getInverseRank(ranksStr);
-    if(inverseRank != -1)
+    if(int inverseRank = getInverseRank(ranksStr); inverseRank != -1)
       return makeBasicRankProfile(inverseRank,inverseRank,preAZ);
 
     std::vector<std::string> pieces = Global::split(ranksStr,'_');
     if(pieces.size() == 2) {
       int inverseRankBlack = getInverseRank(pieces[0]);
-      int inverseRankWhite = getInverseRank(pieces[1]);
-      if(inverseRankBlack != -1 && inverseRankWhite != -1) {
+      if(int inverseRankWhite = getInverseRank(pieces[1]); inverseRankBlack != -1 && inverseRankWhite != -1) {
         return makeBasicRankProfile(inverseRankBlack,inverseRankWhite,preAZ);
       }
     }

@@ -38,9 +38,6 @@ struct NumpyBuffer {
   //This is so that users can preallocate one buffer at the start and still write it
   //if there were not as many rows as expected ("partial batch").
   uint64_t prepareHeaderWithNumRows(int64_t numWriteableRows);
-
-private:
-  NumpyBuffer(const std::vector<int64_t>& shp, const char* dt);
 };
 
 //Simple class for writing zip-compressed data.

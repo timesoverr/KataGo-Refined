@@ -45,7 +45,7 @@ int MainCmds::benchmarknn(const vector<string>& args) {
   bool jsonOut;
   vector<int> boardSizes;
 
-  try {
+  {
     KataGoCommandLine cmd(
       "Benchmark raw neural net forward throughput, without search. Uses numNNServerThreadsPerModel "
       "and per-thread GPU assignment from the config. Timing includes host-device transfers and "
@@ -53,67 +53,38 @@ int MainCmds::benchmarknn(const vector<string>& args) {
     );
     cmd.addConfigFileArg(KataGoCommandLine::defaultGtpConfigFileName(),"gtp_example.cfg");
     cmd.addModelFileArg();
-    TCLAP::ValueArg<int> iterationsArg(
-      "","iterations","Number of timed forward passes per NN server thread (default 200)",
-      false,200,"N"
-    );
-    TCLAP::ValueArg<int> warmupArg(
-      "","warmup","Untimed forward passes per NN server thread before timing (default 20)",
-      false,20,"N"
-    );
-    TCLAP::ValueArg<int> batchSizeArg(
-      "","batch-size","Batch size per NN server thread (default: nnMaxBatchSize from config, or 16)",
-      false,-1,"N"
-    );
-    TCLAP::ValueArg<string> boardSizesArg(
-      "","boardsize",
+    cmd.bindValue(numIterations, "iterations","Number of timed forward passes per NN server thread (default 200)",
+      false,200,"N");
+    cmd.bindValue(numWarmups, "warmup","Untimed forward passes per NN server thread before timing (default 20)",
+      false,20,"N");
+    cmd.bindValue(batchSizeOverride, "batch-size","Batch size per NN server thread (default: nnMaxBatchSize from config, or 16)",
+      false,-1,"N");
+    cmd.bindValue(boardSizesStr, "boardsize",
       "Board size, or comma-separated sizes cycled across the rows of each batch, e.g. 19 or 9,13,19 "
       "(default 19). The NN buffer size is the largest listed size.",
-      false,"19","SIZES"
-    );
-    TCLAP::SwitchArg requireExactNNLenArg(
-      "","require-exact-nnlen",
-      "Run with requireExactNNLen (backend may skip mask handling). Needs a single board size."
-    );
-    TCLAP::SwitchArg jsonArg("","json","Print results as JSON",false);
-    cmd.add(iterationsArg);
-    cmd.add(warmupArg);
-    cmd.add(batchSizeArg);
-    cmd.add(boardSizesArg);
-    cmd.add(requireExactNNLenArg);
-    cmd.add(jsonArg);
+      false,"19","SIZES");
+    cmd.bindSwitch(requireExactNNLen, "require-exact-nnlen",
+      "Run with requireExactNNLen (backend may skip mask handling). Needs a single board size.");
+    cmd.bindSwitch(jsonOut, "json","Print results as JSON",false);
     cmd.setShortUsageArgLimit();
     cmd.addOverrideConfigArg();
 
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
-    numIterations = iterationsArg.getValue();
-    numWarmups = warmupArg.getValue();
-    batchSizeOverride = batchSizeArg.getValue();
-    boardSizesStr = boardSizesArg.getValue();
-    requireExactNNLen = requireExactNNLenArg.getValue();
-    jsonOut = jsonArg.getValue();
     cmd.getConfig(cfg);
 
-    if(numIterations <= 0)
-      throw StringError("benchmarknn: iterations must be positive");
-    if(numWarmups < 0)
-      throw StringError("benchmarknn: warmup must be nonnegative");
+    StringError::raiseIf(numIterations <= 0, "benchmarknn: iterations must be positive");
+    StringError::raiseIf(numWarmups < 0, "benchmarknn: warmup must be nonnegative");
     for(const string& piece : Global::split(boardSizesStr,',')) {
       int bSize = Global::stringToInt(Global::trim(piece));
       if(bSize < 2 || bSize > Board::MAX_LEN)
         throw StringError("benchmarknn: invalid board size " + piece);
       boardSizes.push_back(bSize);
     }
-    if(boardSizes.size() <= 0)
-      throw StringError("benchmarknn: no board sizes specified");
+    StringError::raiseIf(boardSizes.size() <= 0, "benchmarknn: no board sizes specified");
     if(requireExactNNLen && boardSizes.size() > 1)
       throw StringError("benchmarknn: require-exact-nnlen needs a single board size");
-  }
-  catch(TCLAP::ArgException& e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   // With -json, stdout must stay machine-readable, so route logs (including backend fallback
@@ -130,8 +101,7 @@ int MainCmds::benchmarknn(const vector<string>& args) {
   const string expectedSha256 = "";
   const int maxBatchSize =
     batchSizeOverride > 0 ? batchSizeOverride :
-    cfg.contains("nnMaxBatchSize") ? cfg.getInt("nnMaxBatchSize",1,65535) :
-    16;
+    cfg.getIntOr("nnMaxBatchSize",1,65535,16);
   const int expectedConcurrentEvals = maxBatchSize;
   const bool disableFP16 = false;
 

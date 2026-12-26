@@ -89,15 +89,15 @@ class SelfplayManager {
   struct ModelData {
     std::string modelName;
     NNEvaluator* nnEval;
-    int64_t gameStartedCount;
+    int64_t gameStartedCount = 0;
     // Counted at game-finish in the data write loop (lock-free), read cross-thread for logging.
-    std::atomic<int64_t> gamesFinishedCount;
-    std::atomic<int64_t> movesPlayedCount;
+    std::atomic<int64_t> gamesFinishedCount{0};
+    std::atomic<int64_t> movesPlayedCount{0};
     double lastReleaseTime;
     bool hasDataWriteLoop;
 
     ThreadSafeQueue<FinishedGameData*> finishedGameQueue;
-    int acquireCount;
+    int acquireCount = 0;
 
     TrainingDataWriter* tdataWriter;
     std::ofstream* sgfOut;
@@ -117,15 +117,18 @@ class SelfplayManager {
   const int64_t logGamesEvery;
   const bool autoCleanupAllButLatestIfUnused;
 
-  const ClockTimer timer;
+  const ClockTimer timer{};
 
-  mutable std::mutex managerMutex;
-  std::vector<ModelData*> modelDatas;
-  int numDataWriteLoopsActive;
-  std::condition_variable dataWriteLoopsAreDone;
+  mutable std::mutex managerMutex{};
+  std::vector<ModelData*> modelDatas{};
+  int numDataWriteLoopsActive = 0;
+  std::condition_variable dataWriteLoopsAreDone{};
 
-  uint64_t totalNumRowsProcessed;
+  uint64_t totalNumRowsProcessed = 0;
 
+  ModelData* findAlreadyLocked(const std::string& name) const;
+  ModelData* findAlreadyLocked(NNEvaluator* evaluator) const;
+  void loadModel(NNEvaluator* nnEval, TrainingDataWriter* writer, std::ofstream* out, bool startWriter);
   NNEvaluator* acquireModelAlreadyLocked(SelfplayManager::ModelData* foundData);
   void releaseAlreadyLocked(SelfplayManager::ModelData* foundData);
   void maybeAutoCleanupAlreadyLocked();

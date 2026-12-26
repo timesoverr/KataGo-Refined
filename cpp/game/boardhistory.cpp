@@ -24,7 +24,6 @@ static Hash128 getKoHashAfterMoveNonEncore(const Rules& rules, Hash128 posHashAf
 //     return posHashAfterMove ^ koRecapBlockHashAfterMove;
 // }
 
-
 BoardHistoryModes::BoardHistoryModes()
   :alwaysComputePassAliveUnderSuicideRules(false),
    excludeTerritoryAdjacentToAtari(false)
@@ -80,244 +79,19 @@ void BoardHistory::ScoringState::updateHandicapCountAfterMove(Loc moveLoc, Playe
   }
 }
 
-BoardHistory::BoardHistory()
-  :rules(),
-   moveHistory(),
-   preventEncoreHistory(),
-   koHashHistory(),
-   firstTurnIdxWithKoHistory(0),
-   initialBoard(),
-   initialPla(P_BLACK),
-   initialEncorePhase(0),
-   initialTurnNumber(0),
-   initialScoringState(),
-   assumeMultipleStartingBlackMovesAreHandicap(false),
-   overrideNumHandicapStones(-1),
-   modes(),
-   recentBoards(),
-   currentRecentBoardIdx(0),
-   presumedNextMovePla(P_BLACK),
-   consecutiveEndingPasses(0),
-   hashesBeforeBlackPass(),hashesBeforeWhitePass(),
-   encorePhase(0),
-   numTurnsThisPhase(0),
-   numApproxValidTurnsThisPhase(0),
-   numConsecValidTurnsThisGame(0),
-   koRecapBlockHash(),
-   koCapturesInEncore(),
-   scoringState(),
-   whiteHandicapBonusScore(0.0f),
-   isPastNormalPhaseEnd(false),
-   isGameFinished(false),winner(C_EMPTY),finalWhiteMinusBlackScore(0.0f),
-   isScored(false),isNoResult(false),isResignation(false)
-{
-  std::fill(wasEverOccupiedOrPlayed, wasEverOccupiedOrPlayed+Board::MAX_ARR_SIZE, false);
-  std::fill(superKoBanned, superKoBanned+Board::MAX_ARR_SIZE, false);
-  std::fill(koRecapBlocked, koRecapBlocked+Board::MAX_ARR_SIZE, false);
-}
-
-BoardHistory::~BoardHistory()
-{}
+// Copy boards, history vectors, and rule state together. New members follow
+// the same value semantics without four independent lists of assignments.
+BoardHistory::BoardHistory() = default;
+BoardHistory::~BoardHistory() = default;
+BoardHistory::BoardHistory(const BoardHistory&) = default;
+BoardHistory::BoardHistory(BoardHistory&&) noexcept = default;
+BoardHistory& BoardHistory::operator=(const BoardHistory&) = default;
+BoardHistory& BoardHistory::operator=(BoardHistory&&) noexcept = default;
 
 BoardHistory::BoardHistory(const Board& board, Player pla, const Rules& r, int ePhase, const BoardHistoryModes& modes_)
-  :rules(r),
-   moveHistory(),
-   preventEncoreHistory(),
-   koHashHistory(),
-   firstTurnIdxWithKoHistory(0),
-   initialBoard(),
-   initialPla(),
-   initialEncorePhase(0),
-   initialTurnNumber(0),
-   initialScoringState(),
-   assumeMultipleStartingBlackMovesAreHandicap(false),
-   overrideNumHandicapStones(-1),
-   modes(modes_),
-   recentBoards(),
-   currentRecentBoardIdx(0),
-   presumedNextMovePla(pla),
-   consecutiveEndingPasses(0),
-   hashesBeforeBlackPass(),hashesBeforeWhitePass(),
-   encorePhase(0),
-   numTurnsThisPhase(0),
-   numApproxValidTurnsThisPhase(0),
-   numConsecValidTurnsThisGame(0),
-   koRecapBlockHash(),
-   koCapturesInEncore(),
-   scoringState(),
-   whiteHandicapBonusScore(0.0f),
-   isPastNormalPhaseEnd(false),
-   isGameFinished(false),winner(C_EMPTY),finalWhiteMinusBlackScore(0.0f),
-   isScored(false),isNoResult(false),isResignation(false)
+  :modes(modes_)
 {
-  std::fill(wasEverOccupiedOrPlayed, wasEverOccupiedOrPlayed+Board::MAX_ARR_SIZE, false);
-  std::fill(superKoBanned, superKoBanned+Board::MAX_ARR_SIZE, false);
-  std::fill(koRecapBlocked, koRecapBlocked+Board::MAX_ARR_SIZE, false);
-
-  clear(board,pla,rules,ePhase);
-}
-
-BoardHistory::BoardHistory(const BoardHistory& other)
-  :rules(other.rules),
-   moveHistory(other.moveHistory),
-   preventEncoreHistory(other.preventEncoreHistory),
-   koHashHistory(other.koHashHistory),
-   firstTurnIdxWithKoHistory(other.firstTurnIdxWithKoHistory),
-   initialBoard(other.initialBoard),
-   initialPla(other.initialPla),
-   initialEncorePhase(other.initialEncorePhase),
-   initialTurnNumber(other.initialTurnNumber),
-   initialScoringState(other.initialScoringState),
-   assumeMultipleStartingBlackMovesAreHandicap(other.assumeMultipleStartingBlackMovesAreHandicap),
-   overrideNumHandicapStones(other.overrideNumHandicapStones),
-   modes(other.modes),
-   recentBoards(),
-   currentRecentBoardIdx(other.currentRecentBoardIdx),
-   presumedNextMovePla(other.presumedNextMovePla),
-   consecutiveEndingPasses(other.consecutiveEndingPasses),
-   hashesBeforeBlackPass(other.hashesBeforeBlackPass),hashesBeforeWhitePass(other.hashesBeforeWhitePass),
-   encorePhase(other.encorePhase),
-   numTurnsThisPhase(other.numTurnsThisPhase),
-   numApproxValidTurnsThisPhase(other.numApproxValidTurnsThisPhase),
-   numConsecValidTurnsThisGame(other.numConsecValidTurnsThisGame),
-   koRecapBlockHash(other.koRecapBlockHash),
-   koCapturesInEncore(other.koCapturesInEncore),
-   scoringState(other.scoringState),
-   whiteHandicapBonusScore(other.whiteHandicapBonusScore),
-   isPastNormalPhaseEnd(other.isPastNormalPhaseEnd),
-   isGameFinished(other.isGameFinished),winner(other.winner),finalWhiteMinusBlackScore(other.finalWhiteMinusBlackScore),
-   isScored(other.isScored),isNoResult(other.isNoResult),isResignation(other.isResignation)
-{
-  std::copy(other.recentBoards, other.recentBoards+NUM_RECENT_BOARDS, recentBoards);
-  std::copy(other.wasEverOccupiedOrPlayed, other.wasEverOccupiedOrPlayed+Board::MAX_ARR_SIZE, wasEverOccupiedOrPlayed);
-  std::copy(other.superKoBanned, other.superKoBanned+Board::MAX_ARR_SIZE, superKoBanned);
-  std::copy(other.koRecapBlocked, other.koRecapBlocked+Board::MAX_ARR_SIZE, koRecapBlocked);
-}
-
-
-BoardHistory& BoardHistory::operator=(const BoardHistory& other)
-{
-  if(this == &other)
-    return *this;
-  rules = other.rules;
-  moveHistory = other.moveHistory;
-  preventEncoreHistory = other.preventEncoreHistory;
-  koHashHistory = other.koHashHistory;
-  firstTurnIdxWithKoHistory = other.firstTurnIdxWithKoHistory;
-  initialBoard = other.initialBoard;
-  initialPla = other.initialPla;
-  initialEncorePhase = other.initialEncorePhase;
-  initialTurnNumber = other.initialTurnNumber;
-  initialScoringState = other.initialScoringState;
-  assumeMultipleStartingBlackMovesAreHandicap = other.assumeMultipleStartingBlackMovesAreHandicap;
-  overrideNumHandicapStones = other.overrideNumHandicapStones;
-  modes = other.modes;
-  std::copy(other.recentBoards, other.recentBoards+NUM_RECENT_BOARDS, recentBoards);
-  currentRecentBoardIdx = other.currentRecentBoardIdx;
-  presumedNextMovePla = other.presumedNextMovePla;
-  std::copy(other.wasEverOccupiedOrPlayed, other.wasEverOccupiedOrPlayed+Board::MAX_ARR_SIZE, wasEverOccupiedOrPlayed);
-  std::copy(other.superKoBanned, other.superKoBanned+Board::MAX_ARR_SIZE, superKoBanned);
-  consecutiveEndingPasses = other.consecutiveEndingPasses;
-  hashesBeforeBlackPass = other.hashesBeforeBlackPass;
-  hashesBeforeWhitePass = other.hashesBeforeWhitePass;
-  encorePhase = other.encorePhase;
-  numTurnsThisPhase = other.numTurnsThisPhase;
-  numApproxValidTurnsThisPhase = other.numApproxValidTurnsThisPhase;
-  numConsecValidTurnsThisGame = other.numConsecValidTurnsThisGame;
-  std::copy(other.koRecapBlocked, other.koRecapBlocked+Board::MAX_ARR_SIZE, koRecapBlocked);
-  koRecapBlockHash = other.koRecapBlockHash;
-  koCapturesInEncore = other.koCapturesInEncore;
-  scoringState = other.scoringState;
-  whiteHandicapBonusScore = other.whiteHandicapBonusScore;
-  isPastNormalPhaseEnd = other.isPastNormalPhaseEnd;
-  isGameFinished = other.isGameFinished;
-  winner = other.winner;
-  finalWhiteMinusBlackScore = other.finalWhiteMinusBlackScore;
-  isScored = other.isScored;
-  isNoResult = other.isNoResult;
-  isResignation = other.isResignation;
-
-  return *this;
-}
-
-BoardHistory::BoardHistory(BoardHistory&& other) noexcept
- :rules(other.rules),
-  moveHistory(std::move(other.moveHistory)),
-  preventEncoreHistory(std::move(other.preventEncoreHistory)),
-  koHashHistory(std::move(other.koHashHistory)),
-  firstTurnIdxWithKoHistory(other.firstTurnIdxWithKoHistory),
-  initialBoard(other.initialBoard),
-  initialPla(other.initialPla),
-  initialEncorePhase(other.initialEncorePhase),
-  initialTurnNumber(other.initialTurnNumber),
-  initialScoringState(other.initialScoringState),
-  assumeMultipleStartingBlackMovesAreHandicap(other.assumeMultipleStartingBlackMovesAreHandicap),
-  overrideNumHandicapStones(other.overrideNumHandicapStones),
-  modes(other.modes),
-  recentBoards(),
-  currentRecentBoardIdx(other.currentRecentBoardIdx),
-  presumedNextMovePla(other.presumedNextMovePla),
-  consecutiveEndingPasses(other.consecutiveEndingPasses),
-  hashesBeforeBlackPass(std::move(other.hashesBeforeBlackPass)),hashesBeforeWhitePass(std::move(other.hashesBeforeWhitePass)),
-  encorePhase(other.encorePhase),
-  numTurnsThisPhase(other.numTurnsThisPhase),
-  numApproxValidTurnsThisPhase(other.numApproxValidTurnsThisPhase),
-  numConsecValidTurnsThisGame(other.numConsecValidTurnsThisGame),
-  koRecapBlockHash(other.koRecapBlockHash),
-  koCapturesInEncore(std::move(other.koCapturesInEncore)),
-  scoringState(other.scoringState),
-  whiteHandicapBonusScore(other.whiteHandicapBonusScore),
-  isPastNormalPhaseEnd(other.isPastNormalPhaseEnd),
-  isGameFinished(other.isGameFinished),winner(other.winner),finalWhiteMinusBlackScore(other.finalWhiteMinusBlackScore),
-  isScored(other.isScored),isNoResult(other.isNoResult),isResignation(other.isResignation)
-{
-  std::copy(other.recentBoards, other.recentBoards+NUM_RECENT_BOARDS, recentBoards);
-  std::copy(other.wasEverOccupiedOrPlayed, other.wasEverOccupiedOrPlayed+Board::MAX_ARR_SIZE, wasEverOccupiedOrPlayed);
-  std::copy(other.superKoBanned, other.superKoBanned+Board::MAX_ARR_SIZE, superKoBanned);
-  std::copy(other.koRecapBlocked, other.koRecapBlocked+Board::MAX_ARR_SIZE, koRecapBlocked);
-}
-
-BoardHistory& BoardHistory::operator=(BoardHistory&& other) noexcept
-{
-  rules = other.rules;
-  moveHistory = std::move(other.moveHistory);
-  preventEncoreHistory = std::move(other.preventEncoreHistory);
-  koHashHistory = std::move(other.koHashHistory);
-  firstTurnIdxWithKoHistory = other.firstTurnIdxWithKoHistory;
-  initialBoard = other.initialBoard;
-  initialPla = other.initialPla;
-  initialEncorePhase = other.initialEncorePhase;
-  initialTurnNumber = other.initialTurnNumber;
-  initialScoringState = other.initialScoringState;
-  assumeMultipleStartingBlackMovesAreHandicap = other.assumeMultipleStartingBlackMovesAreHandicap;
-  overrideNumHandicapStones = other.overrideNumHandicapStones;
-  modes = other.modes;
-  std::copy(other.recentBoards, other.recentBoards+NUM_RECENT_BOARDS, recentBoards);
-  currentRecentBoardIdx = other.currentRecentBoardIdx;
-  presumedNextMovePla = other.presumedNextMovePla;
-  std::copy(other.wasEverOccupiedOrPlayed, other.wasEverOccupiedOrPlayed+Board::MAX_ARR_SIZE, wasEverOccupiedOrPlayed);
-  std::copy(other.superKoBanned, other.superKoBanned+Board::MAX_ARR_SIZE, superKoBanned);
-  consecutiveEndingPasses = other.consecutiveEndingPasses;
-  hashesBeforeBlackPass = std::move(other.hashesBeforeBlackPass);
-  hashesBeforeWhitePass = std::move(other.hashesBeforeWhitePass);
-  encorePhase = other.encorePhase;
-  numTurnsThisPhase = other.numTurnsThisPhase;
-  numApproxValidTurnsThisPhase = other.numApproxValidTurnsThisPhase;
-  numConsecValidTurnsThisGame = other.numConsecValidTurnsThisGame;
-  std::copy(other.koRecapBlocked, other.koRecapBlocked+Board::MAX_ARR_SIZE, koRecapBlocked);
-  koRecapBlockHash = other.koRecapBlockHash;
-  koCapturesInEncore = std::move(other.koCapturesInEncore);
-  scoringState = other.scoringState;
-  whiteHandicapBonusScore = other.whiteHandicapBonusScore;
-  isPastNormalPhaseEnd = other.isPastNormalPhaseEnd;
-  isGameFinished = other.isGameFinished;
-  winner = other.winner;
-  finalWhiteMinusBlackScore = other.finalWhiteMinusBlackScore;
-  isScored = other.isScored;
-  isNoResult = other.isNoResult;
-  isResignation = other.isResignation;
-
-  return *this;
+  clear(board,pla,r,ePhase);
 }
 
 void BoardHistory::clear(const Board& board, Player pla, const Rules& r, int ePhase) {
@@ -343,12 +117,9 @@ void BoardHistory::clear(const Board& board, Player pla, const Rules& r, int ePh
 
   presumedNextMovePla = pla;
 
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      wasEverOccupiedOrPlayed[loc] = (board.colors[loc] != C_EMPTY);
-    }
-  }
+  Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+    wasEverOccupiedOrPlayed[loc] = (board.colors[loc] != C_EMPTY);
+  });
 
   std::fill(superKoBanned, superKoBanned+Board::MAX_ARR_SIZE, false);
   consecutiveEndingPasses = 0;
@@ -384,15 +155,12 @@ void BoardHistory::clear(const Board& board, Player pla, const Rules& r, int ePh
     std::copy(board.colors, board.colors+Board::MAX_ARR_SIZE, scoringState.secondEncoreStartColors);
   int numBlackStones = 0;
   int numWhiteStones = 0;
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      if(board.colors[loc] == C_BLACK)
-        numBlackStones += 1;
-      else if(board.colors[loc] == C_WHITE)
-        numWhiteStones += 1;
-    }
-  }
+  Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+    if(board.colors[loc] == C_BLACK)
+      numBlackStones += 1;
+    else if(board.colors[loc] == C_WHITE)
+      numWhiteStones += 1;
+  });
   if(rules.scoringRule == Rules::SCORING_TERRITORY) {
     //Chill 1 point for every move played
     scoringState.whiteBonusScore += (float)(numBlackStones - numWhiteStones);
@@ -456,10 +224,6 @@ void BoardHistory::setOverrideNumHandicapStones(int n) {
 
 void BoardHistory::setModes(const BoardHistoryModes& modes_) {
   modes = modes_;
-}
-
-bool BoardHistory::suicideLegalForPassAlive() const {
-  return rules.multiStoneSuicideLegal || modes.alwaysComputePassAliveUnderSuicideRules;
 }
 
 int BoardHistory::numHandicapStonesOnBoard(const Board& b) {
@@ -536,13 +300,11 @@ void BoardHistory::printDebugInfo(ostream& out, const Board& board) const {
   assert(firstTurnIdxWithKoHistory + koHashHistory.size() == moveHistory.size() + 1);
 }
 
-
 const Board& BoardHistory::getRecentBoard(int numMovesAgo) const {
   assert(numMovesAgo >= 0 && numMovesAgo < NUM_RECENT_BOARDS);
   int idx = (currentRecentBoardIdx - numMovesAgo + NUM_RECENT_BOARDS) % NUM_RECENT_BOARDS;
   return recentBoards[idx];
 }
-
 
 void BoardHistory::setKomi(float newKomi) {
   float oldKomi = rules.komi;
@@ -552,7 +314,6 @@ void BoardHistory::setKomi(float newKomi) {
   if(isGameFinished && isScored)
     setFinalScoreAndWinner(finalWhiteMinusBlackScore - oldKomi + newKomi);
 }
-
 
 //If rootKoHashTable is provided, will take advantage of rootKoHashTable rather than search within the first
 //rootKoHashTable->size() moves of koHashHistory.
@@ -623,21 +384,18 @@ int BoardHistory::countAreaScoreWhiteMinusBlack(const Board& board, Color area[B
   int score = 0;
   if(rules.taxRule == Rules::TAX_NONE) {
     bool nonPassAliveStones = true;
-    bool safeBigTerritories = true;
-    bool unsafeBigTerritories = true;
     board.calculateArea(
       area,
-      nonPassAliveStones,safeBigTerritories,unsafeBigTerritories,suicideLegalForPassAlive()
+      nonPassAliveStones,/*safeBigTerritories=*/true,/*unsafeBigTerritories=*/true,suicideLegalForPassAlive()
     );
   }
   else if(rules.taxRule == Rules::TAX_SEKI || rules.taxRule == Rules::TAX_ALL) {
     bool keepTerritories = false;
-    bool keepStones = true;
     int whiteMinusBlackIndependentLifeRegionCount = 0;
     board.calculateIndependentLifeArea(
       area,whiteMinusBlackIndependentLifeRegionCount,
       keepTerritories,
-      keepStones,
+      /*keepStones=*/true,
       modes.excludeTerritoryAdjacentToAtari,
       suicideLegalForPassAlive()
     );
@@ -647,15 +405,12 @@ int BoardHistory::countAreaScoreWhiteMinusBlack(const Board& board, Color area[B
   else
     ASSERT_UNREACHABLE;
 
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      if(area[loc] == C_WHITE)
-        score += 1;
-      else if(area[loc] == C_BLACK)
-        score -= 1;
-    }
-  }
+  Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+    if(area[loc] == C_WHITE)
+      score += 1;
+    else if(area[loc] == C_BLACK)
+      score -= 1;
+  });
 
   return score;
 }
@@ -685,28 +440,25 @@ int BoardHistory::countTerritoryAreaScoreWhiteMinusBlack(const Board& board, Col
     suicideLegalForPassAlive()
   );
 
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      if(area[loc] == C_WHITE)
+  Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+    if(area[loc] == C_WHITE)
+      score += 1;
+    else if(area[loc] == C_BLACK)
+      score -= 1;
+    else {
+      //Checking encorePhase < 2 allows us to get the correct score if we directly end the game before the second
+      //encore such that we never actually fill secondEncoreStartColors. This matters for premature termination
+      //of the game like ending due to a move limit and such.
+      if(board.colors[loc] == C_WHITE && (encorePhase < 2 || scoringState.secondEncoreStartColors[loc] == C_WHITE)) {
         score += 1;
-      else if(area[loc] == C_BLACK)
+        area[loc] = C_WHITE;
+      }
+      if(board.colors[loc] == C_BLACK && (encorePhase < 2 || scoringState.secondEncoreStartColors[loc] == C_BLACK)) {
         score -= 1;
-      else {
-        //Checking encorePhase < 2 allows us to get the correct score if we directly end the game before the second
-        //encore such that we never actually fill secondEncoreStartColors. This matters for premature termination
-        //of the game like ending due to a move limit and such.
-        if(board.colors[loc] == C_WHITE && (encorePhase < 2 || scoringState.secondEncoreStartColors[loc] == C_WHITE)) {
-          score += 1;
-          area[loc] = C_WHITE;
-        }
-        if(board.colors[loc] == C_BLACK && (encorePhase < 2 || scoringState.secondEncoreStartColors[loc] == C_BLACK)) {
-          score -= 1;
-          area[loc] = C_BLACK;
-        }
+        area[loc] = C_BLACK;
       }
     }
-  }
+  });
   if(rules.taxRule == Rules::TAX_ALL)
     score -= 2 * whiteMinusBlackIndependentLifeRegionCount;
   return score;
@@ -762,11 +514,10 @@ void BoardHistory::endGameIfAllPassAlive(const Board& board) {
   int boardScore = 0;
   bool nonPassAliveStones = false;
   bool safeBigTerritories = false;
-  bool unsafeBigTerritories = false;
   Color area[Board::MAX_ARR_SIZE];
   board.calculateArea(
     area,
-    nonPassAliveStones, safeBigTerritories, unsafeBigTerritories, suicideLegalForPassAlive()
+    nonPassAliveStones, safeBigTerritories, /*unsafeBigTerritories=*/false, suicideLegalForPassAlive()
   );
 
   for(int y = 0; y<board.y_size; y++) {
@@ -822,13 +573,8 @@ bool BoardHistory::isLegal(const Board& board, Loc moveLoc, Player movePla) cons
 
   //Ko-moves in the encore that are recapture blocked are interpreted as pass-for-ko, so they are legal
   if(encorePhase > 0) {
-    if(moveLoc >= 0 && moveLoc < Board::MAX_ARR_SIZE && moveLoc != Board::PASS_LOC) {
-      if(board.colors[moveLoc] == getOpp(movePla) && koRecapBlocked[moveLoc] && board.getChainSize(moveLoc) == 1 && board.getNumLiberties(moveLoc) == 1)
-        return true;
-      Loc koCaptureLoc = board.getKoCaptureLoc(moveLoc,movePla);
-      if(koCaptureLoc != Board::NULL_LOC && koRecapBlocked[koCaptureLoc] && board.colors[koCaptureLoc] == getOpp(movePla))
-        return true;
-    }
+    if(isPassForKo(board,moveLoc,movePla))
+      return true;
   }
   else {
     //Only check ko bans during normal play.
@@ -854,10 +600,6 @@ bool BoardHistory::isPassForKo(const Board& board, Loc moveLoc, Player movePla) 
       return true;
   }
   return false;
-}
-
-int64_t BoardHistory::getCurrentTurnNumber() const {
-  return std::max((int64_t)0,initialTurnNumber + (int64_t)moveHistory.size());
 }
 
 //Return the number of consecutive game-ending passes there would be if a pass was made
@@ -937,9 +679,7 @@ bool BoardHistory::isLegalTolerant(const Board& board, Loc moveLoc, Player moveP
   if(movePla != P_BLACK && movePla != P_WHITE)
     return false;
   bool multiStoneSuicideLegal = true; // Tolerate suicide regardless of rules
-  if(!isPassForKo(board, moveLoc, movePla) && !board.isLegalIgnoringKo(moveLoc,movePla,multiStoneSuicideLegal))
-    return false;
-  return true;
+  return isPassForKo(board,moveLoc,movePla) || board.isLegalIgnoringKo(moveLoc,movePla,multiStoneSuicideLegal);
 }
 bool BoardHistory::makeBoardMoveTolerant(Board& board, Loc moveLoc, Player movePla) {
   // Allow either side to move during tolerant play, but still check that a player is specified
@@ -1062,13 +802,10 @@ void BoardHistory::makeBoardMoveAssumeLegal(Board& board, Loc moveLoc, Player mo
         board.clearSimpleKoLoc();
       }
       //Unmark all ko recap blocks not on stones
-      for(int y = 0; y<board.y_size; y++) {
-        for(int x = 0; x<board.x_size; x++) {
-          Loc loc = Location::getLoc(x,y,board.x_size);
-          if(board.colors[loc] == C_EMPTY && koRecapBlocked[loc])
-            setKoRecapBlocked(loc,false);
-        }
-      }
+      Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+        if(board.colors[loc] == C_EMPTY && koRecapBlocked[loc])
+          setKoRecapBlocked(loc,false);
+      });
     }
   }
 
@@ -1095,31 +832,27 @@ void BoardHistory::makeBoardMoveAssumeLegal(Board& board, Loc moveLoc, Player mo
   Player nextPla = getOpp(movePla);
   if(encorePhase <= 0 && rules.koRule != Rules::KO_SIMPLE) {
     assert(koRecapBlockHash == Hash128());
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        //Cannot be superko banned if it's not a pseudolegal move in the first place, or we would already ban the move under simple ko.
-        if(board.colors[loc] != C_EMPTY)
-          superKoBanned[loc] = false;
-        //Also cannot be superko banned if a stone was never there or played there before AND the move is not suicide, because that means
-        //the move results in a new stone there and if no stone was ever there in the past the it must be a new position.
-        else if(!wasEverOccupiedOrPlayed[loc] && !board.isSuicide(loc,nextPla))
-          superKoBanned[loc] = false;
-        else if(board.isIllegalSuicide(loc,nextPla,rules.multiStoneSuicideLegal) || loc == board.ko_loc)
-          superKoBanned[loc] = false;
-        else {
-          Hash128 posHashAfterMove = board.getPosHashAfterMove(loc,nextPla);
-          Hash128 koHashAfterMove = getKoHashAfterMoveNonEncore(rules, posHashAfterMove, getOpp(nextPla));
-          superKoBanned[loc] = koHashOccursInHistory(koHashAfterMove,rootKoHashTable);
-        }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+      //Cannot be superko banned if it's not a pseudolegal move in the first place, or we would already ban the move under simple ko.
+      if(board.colors[loc] != C_EMPTY)
+        superKoBanned[loc] = false;
+      //A stone on a never-occupied point guarantees a new position. Only a legal
+      //multi-stone suicide can remove that stone, so skip the neighbor scan when forbidden.
+      else if(!wasEverOccupiedOrPlayed[loc] && (!rules.multiStoneSuicideLegal || !board.isSuicide(loc,nextPla)))
+        superKoBanned[loc] = false;
+      else if(board.isIllegalSuicide(loc,nextPla,rules.multiStoneSuicideLegal) || loc == board.ko_loc)
+        superKoBanned[loc] = false;
+      else {
+        Hash128 posHashAfterMove = board.getPosHashAfterMove(loc,nextPla);
+        Hash128 koHashAfterMove = getKoHashAfterMoveNonEncore(rules, posHashAfterMove, getOpp(nextPla));
+        superKoBanned[loc] = koHashOccursInHistory(koHashAfterMove,rootKoHashTable);
       }
-    }
+    });
   }
   else if(encorePhase > 0) {
     //During the encore, only one capture of each ko in a given position by a given player
     std::fill(superKoBanned, superKoBanned+Board::MAX_ARR_SIZE, false);
-    for(size_t i = 0; i<koCapturesInEncore.size(); i++) {
-      const EncoreKoCapture& ekc = koCapturesInEncore[i];
+    for(const EncoreKoCapture& ekc: koCapturesInEncore) {
       if(ekc.posHashBeforeMove == board.pos_hash && ekc.movePla == nextPla)
         superKoBanned[ekc.moveLoc] = true;
     }
@@ -1194,7 +927,6 @@ void BoardHistory::makeBoardMoveAssumeLegal(Board& board, Loc moveLoc, Player mo
 
 }
 
-
 bool BoardHistory::hasBlackPassOrWhiteFirst() const {
   //First move was made by white this game, on an empty board.
   if(initialBoard.isEmpty() && moveHistory.size() > 0 && moveHistory[0].pla == P_WHITE)
@@ -1267,33 +999,23 @@ Hash128 BoardHistory::getSituationRulesAndKoHash(
   if(hist.encorePhase == 0) {
     if(board.ko_loc != Board::NULL_LOC)
       hash ^= Board::ZOBRIST_KO_LOC_HASH[board.ko_loc];
-    for(int y = 0; y<ySize; y++) {
-      for(int x = 0; x<xSize; x++) {
-        Loc loc = Location::getLoc(x,y,xSize);
-        if(hist.superKoBanned[loc] && loc != board.ko_loc)
-          hash ^= Board::ZOBRIST_KO_LOC_HASH[loc];
-      }
-    }
+    Location::forEachPoint(xSize,ySize,[&](int, int, Loc loc) {
+      if(hist.superKoBanned[loc] && loc != board.ko_loc)
+        hash ^= Board::ZOBRIST_KO_LOC_HASH[loc];
+    });
   }
   else {
-    for(int y = 0; y<ySize; y++) {
-      for(int x = 0; x<xSize; x++) {
-        Loc loc = Location::getLoc(x,y,xSize);
-        if(hist.superKoBanned[loc])
-          hash ^= Board::ZOBRIST_KO_LOC_HASH[loc];
-        if(hist.koRecapBlocked[loc])
-          hash ^= Board::ZOBRIST_KO_MARK_HASH[loc][P_BLACK] ^ Board::ZOBRIST_KO_MARK_HASH[loc][P_WHITE];
-      }
-    }
+    Location::forEachPoint(xSize,ySize,[&](int, int, Loc loc) {
+      if(hist.superKoBanned[loc])
+        hash ^= Board::ZOBRIST_KO_LOC_HASH[loc];
+      if(hist.koRecapBlocked[loc])
+        hash ^= Board::ZOBRIST_KO_MARK_HASH[loc][P_BLACK] ^ Board::ZOBRIST_KO_MARK_HASH[loc][P_WHITE];
+    });
     if(hist.encorePhase == 2) {
-      for(int y = 0; y<ySize; y++) {
-        for(int x = 0; x<xSize; x++) {
-          Loc loc = Location::getLoc(x,y,xSize);
-          Color c = hist.scoringState.secondEncoreStartColors[loc];
-          if(c != C_EMPTY)
-            hash ^= Board::ZOBRIST_SECOND_ENCORE_START_HASH[loc][c];
-        }
-      }
+      Location::forEachPoint(xSize,ySize,[&](int, int, Loc loc) {
+        if(Color c = hist.scoringState.secondEncoreStartColors[loc]; c != C_EMPTY)
+          hash ^= Board::ZOBRIST_SECOND_ENCORE_START_HASH[loc][c];
+      });
     }
   }
 
@@ -1331,8 +1053,6 @@ Hash128 BoardHistory::getSituationRulesAndKoHash(
   return hash;
 }
 
-
-
 KoHashTable::KoHashTable()
   :koHashHistorySortedByLowBits(),
    firstTurnIdxWithKoHistory(0)
@@ -1342,10 +1062,6 @@ KoHashTable::KoHashTable()
 }
 KoHashTable::~KoHashTable() {
   delete[] idxTable;
-}
-
-size_t KoHashTable::size() const {
-  return koHashHistorySortedByLowBits.size();
 }
 
 static bool koHashTableCmpFirstByLowBits(const Hash128& a, const Hash128& b) {

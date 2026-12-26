@@ -3,235 +3,81 @@
 
 using namespace std;
 
-void NeuralNet::globalInitialize() {
-  // Do nothing, calling this is okay even if there is no neural net
-  // as long as we don't attempt to actually load a net file and use one.
-}
-
-void NeuralNet::globalCleanup() {
-  // Do nothing, calling this is okay even if there is no neural net
-  // as long as we don't attempt to actually load a net file and use one.
-}
+// Global callbacks are valid even in builds without a neural network.
+void NeuralNet::globalInitialize() {}
+void NeuralNet::globalCleanup() {}
 
 ComputeContext* NeuralNet::createComputeContext(
-  const std::vector<int>& gpuIdxs,
-  Logger* logger,
-  int nnXLen,
-  int nnYLen,
-  const string& homeDataDirOverride,
-  enabled_t useFP16Mode,
-  const LoadedModel* loadedModel,
-  ConfigParser& cfg
+  const std::vector<int>&, Logger*, int, int, const string&, enabled_t, const LoadedModel*, ConfigParser&
 ) {
-  (void)gpuIdxs;
-  (void)logger;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)homeDataDirOverride;
-  (void)useFP16Mode;
-  (void)loadedModel;
-  (void)cfg;
   throw StringError("Dummy neural net backend: NeuralNet::createComputeContext unimplemented");
 }
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  (void)computeContext;
+void NeuralNet::freeComputeContext(ComputeContext*) {
   throw StringError("Dummy neural net backend: NeuralNet::freeComputeContext unimplemented");
 }
 
-LoadedModel* NeuralNet::loadModelFile(const string& file, const string& expectedSha256) {
-  (void)file;
-  (void)expectedSha256;
+LoadedModel* NeuralNet::loadModelFile(const string&, const string&) {
   throw StringError("Dummy neural net backend: NeuralNet::loadModelFile unimplemented");
 }
 
-void NeuralNet::freeLoadedModel(LoadedModel* loadedModel) {
-  (void)loadedModel;
+void NeuralNet::freeLoadedModel(LoadedModel*) {
   throw StringError("Dummy neural net backend: NeuralNet::freeLoadedModel unimplemented");
 }
 
-const ModelDesc& NeuralNet::getModelDesc(const LoadedModel* loadedModel) {
-  (void)loadedModel;
+const ModelDesc& NeuralNet::getModelDesc(const LoadedModel*) {
   throw StringError("Dummy neural net backend: NeuralNet::getModelDesc unimplemented");
 }
 
 ComputeHandle* NeuralNet::createComputeHandle(
-  ComputeContext* context,
-  const LoadedModel* loadedModel,
-  Logger* logger,
-  int maxBatchSize,
-  bool requireExactNNLen,
-  bool inputsUseNHWC,
-  int gpuIdxForThisThread,
-  int serverThreadIdx
+  ComputeContext*, const LoadedModel*, Logger*, int, bool, bool, int, int
 ) {
-  (void)context;
-  (void)loadedModel;
-  (void)logger;
-  (void)maxBatchSize;
-  (void)requireExactNNLen;
-  (void)inputsUseNHWC;
-  (void)gpuIdxForThisThread;
-  (void)serverThreadIdx;
   throw StringError("Dummy neural net backend: NeuralNet::createLocalGpuHandle unimplemented");
 }
 
 void NeuralNet::freeComputeHandle(ComputeHandle* gpuHandle) {
-  if(gpuHandle != NULL)
-    throw StringError("Dummy neural net backend: NeuralNet::freeLocalGpuHandle unimplemented");
+  StringError::raiseIf(gpuHandle != NULL, "Dummy neural net backend: NeuralNet::freeLocalGpuHandle unimplemented");
 }
 
-bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
-  (void)handle;
+bool NeuralNet::isUsingFP16(const ComputeHandle*) {
   return false;
 }
 
-bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
-  (void)handle;
-  (void)isWarmup;
+bool NeuralNet::setIsWarmup(const ComputeHandle*, bool) {
   return false;
 }
 
-NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) {
-  (void)handle;
+NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle*) {
   return WarmupConfig();
 }
 
 void NeuralNet::printDevices() {
 }
 
-std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
-  (void)cfg;
+std::string NeuralNet::getRuntimeBackendDetail(ConfigParser&) {
   return std::string();
 }
 
-NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
-  (void)cfg;
+NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser&) {
   return NeuralNet::BatchPolicy::Dynamic;
 }
 
-int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
-  (void)cfg;
+int NeuralNet::getNumEffectiveDevices(ConfigParser&, const std::vector<int>& gpuIdxByServerThread) {
   std::set<int> distinctDevices(gpuIdxByServerThread.begin(), gpuIdxByServerThread.end());
   return std::max(1, (int)distinctDevices.size());
 }
 
-InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
-  (void)loadedModel;
-  (void)maxBatchSize;
-  (void)nnXLen;
-  (void)nnYLen;
+InputBuffers* NeuralNet::createInputBuffers(const LoadedModel*, int, int, int) {
   throw StringError("Dummy neural net backend: NeuralNet::createInputBuffers unimplemented");
 }
 
 void NeuralNet::freeInputBuffers(InputBuffers* buffers) {
-  if(buffers != NULL)
-    throw StringError("Dummy neural net backend: NeuralNet::freeInputBuffers unimplemented");
+  StringError::raiseIf(buffers != NULL, "Dummy neural net backend: NeuralNet::freeInputBuffers unimplemented");
 }
 
 void NeuralNet::getOutput(
-  ComputeHandle* gpuHandle,
-  InputBuffers* inputBuffers,
-  int numBatchEltsFilled,
-  NNResultBuf** inputBufs,
-  vector<NNOutput*>& outputs
+  ComputeHandle*, InputBuffers*, int, NNResultBuf**, vector<NNOutput*>&
 ) {
-  (void)gpuHandle;
-  (void)inputBuffers;
-  (void)numBatchEltsFilled;
-  (void)inputBufs;
-  (void)outputs;
   throw StringError("Dummy neural net backend: NeuralNet::getOutput unimplemented");
 }
 
-
-
-bool NeuralNet::testEvaluateConv(
-  const ConvLayerDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  std::vector<float>& outputBuffer
-) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)outputBuffer;
-  return false;
-}
-
-//Mask should be in 'NHW' format (no "C" channel).
-bool NeuralNet::testEvaluateBatchNorm(
-  const BatchNormLayerDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer
-) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)maskBuffer;
-  (void)outputBuffer;
-  return false;
-}
-
-bool NeuralNet::testEvaluateResidualBlock(
-  const ResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer
-) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)maskBuffer;
-  (void)outputBuffer;
-  return false;
-}
-
-bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
-  const GlobalPoolingResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer
-) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)maskBuffer;
-  (void)outputBuffer;
-  return false;
-}
+#include "../neuralnet/unsupportedlayertests.inc"

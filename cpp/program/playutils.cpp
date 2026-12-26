@@ -16,9 +16,7 @@ static int getDefaultMaxExtraBlack(double sqrtBoardArea) {
     return 2;
   if(sqrtBoardArea <= 17.00001)
     return 3;
-  if(sqrtBoardArea <= 18.00001)
-    return 4;
-  return 5;
+  return sqrtBoardArea <= 18.00001 ? 4 : 5;
 }
 
 ExtraBlackAndKomi PlayUtils::chooseExtraBlackAndKomi(
@@ -75,10 +73,7 @@ static float roundKomiWithLinearProb(float komi, Rand& rand) {
     komi = lower;
   else {
     assert(upper > lower);
-    if(rand.nextDouble() < (komi - lower) / (upper - lower))
-      komi = upper;
-    else
-      komi = lower;
+    komi = rand.nextDouble() < (komi - lower) / (upper - lower) ? upper : lower;
   }
   return komi;
 }
@@ -214,8 +209,7 @@ Loc PlayUtils::getGameInitializationMove(
 
   //In practice, this should never happen, but in theory, a very badly-behaved net that rounds
   //all legal moves to zero could result in this. We still go ahead and fail, since this more likely some sort of bug.
-  if(playSelectionValues.size() <= 0)
-    throw StringError("getGameInitializationMove: playSelectionValues.size() <= 0");
+  StringError::raiseIf(playSelectionValues.size() <= 0, "getGameInitializationMove: playSelectionValues.size() <= 0");
 
   //With a tiny probability, choose a uniformly random move instead of a policy move, to also
   //add a bit more outlierish variety
@@ -294,9 +288,8 @@ void PlayUtils::playExtraBlack(
       bot->nnEvaluator->evaluate(board,hist,pla,nnInputParams,buf,false,false);
       std::shared_ptr<NNOutput> nnOutput = std::move(buf.result);
 
-      bool allowPass = false;
       Loc banMove = Board::NULL_LOC;
-      Loc loc = chooseRandomPolicyMove(nnOutput.get(), board, hist, pla, gameRand, temperature, allowPass, banMove);
+      Loc loc = chooseRandomPolicyMove(nnOutput.get(), board, hist, pla, gameRand, temperature, /*allowPass=*/false, banMove);
       if(loc == Board::NULL_LOC)
         break;
 
@@ -312,16 +305,12 @@ void PlayUtils::playExtraBlack(
 void PlayUtils::placeFixedHandicap(Board& board, int n) {
   int xSize = board.x_size;
   int ySize = board.y_size;
-  if(xSize < 7 || ySize < 7)
-    throw StringError("Board is too small for fixed handicap");
+  StringError::raiseIf(xSize < 7 || ySize < 7, "Board is too small for fixed handicap");
   if((xSize % 2 == 0 || ySize % 2 == 0) && n > 4)
     throw StringError("Fixed handicap > 4 is not allowed on boards with even dimensions");
-  if((xSize <= 7 || ySize <= 7) && n > 4)
-    throw StringError("Fixed handicap > 4 is not allowed on boards with size 7");
-  if(n < 2)
-    throw StringError("Fixed handicap < 2 is not allowed");
-  if(n > 9)
-    throw StringError("Fixed handicap > 9 is not allowed");
+  StringError::raiseIf((xSize <= 7 || ySize <= 7) && n > 4, "Fixed handicap > 4 is not allowed on boards with size 7");
+  StringError::raiseIf(n < 2, "Fixed handicap < 2 is not allowed");
+  StringError::raiseIf(n > 9, "Fixed handicap > 9 is not allowed");
 
   board = Board(xSize,ySize);
 
@@ -432,8 +421,7 @@ static std::pair<double,double> evalKomi(
   const OtherGameProperties& otherGameProps,
   float roundedClippedKomi
 ) {
-  auto iter = scoreWLCache.find(roundedClippedKomi);
-  if(iter != scoreWLCache.end())
+  if(auto iter = scoreWLCache.find(roundedClippedKomi); iter != scoreWLCache.end())
     return iter->second;
 
   float oldKomi = hist.rules.komi;
@@ -607,10 +595,7 @@ void PlayUtils::adjustKomiToEven(
   double newKomi = getNaiveEvenKomiHelper(scoreWLCache,botB,botW,board,hist,pla,numVisits,otherGameProps);
   double lower = floor(newKomi * 2.0) * 0.5;
   double upper = lower + 0.5;
-  if(rand.nextBool((newKomi - lower) / (upper - lower)))
-    newKomi = upper;
-  else
-    newKomi = lower;
+  newKomi = rand.nextBool((newKomi - lower) / (upper - lower)) ? upper : lower;
   hist.setKomi(PlayUtils::roundAndClipKomi(newKomi,board));
 }
 
@@ -627,8 +612,7 @@ float PlayUtils::computeLead(
   float oldKomi = hist.rules.komi;
   double naiveKomi = getNaiveEvenKomiHelper(scoreWLCache,botB,botW,board,hist,pla,numVisits,otherGameProps);
 
-  bool granularityIsCoarse = hist.rules.scoringRule == Rules::SCORING_AREA && !hist.rules.hasButton;
-  if(!granularityIsCoarse) {
+  if(!(hist.rules.scoringRule == Rules::SCORING_AREA && !hist.rules.hasButton)) {
     testAssert(hist.rules.komi == oldKomi);
     return (float)(oldKomi - naiveKomi);
   }
@@ -736,17 +720,15 @@ bool PlayUtils::isGameNearEndByOwnership(
   int blackCountUnsettled = 0;
   int whiteCountUnsettled = 0;
   int blackWhiteVeryDifferent = 0;
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      int pos = NNPos::xyToPos(x,y,nnXLen);
-      if(std::fabs(ownershipIfBlackFirst[pos]) < 0.9)
-        blackCountUnsettled += 1;
-      if(std::fabs(ownershipIfWhiteFirst[pos]) < 0.9)
-        whiteCountUnsettled += 1;
-      if(std::fabs(ownershipIfBlackFirst[pos] - ownershipIfWhiteFirst[pos]) > 1.0)
-        blackWhiteVeryDifferent += 1;
-    }
-  }
+  Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc) {
+    int pos = NNPos::xyToPos(x,y,nnXLen);
+    if(std::fabs(ownershipIfBlackFirst[pos]) < 0.9)
+      blackCountUnsettled += 1;
+    if(std::fabs(ownershipIfWhiteFirst[pos]) < 0.9)
+      whiteCountUnsettled += 1;
+    if(std::fabs(ownershipIfBlackFirst[pos] - ownershipIfWhiteFirst[pos]) > 1.0)
+      blackWhiteVeryDifferent += 1;
+  });
   //Each count must be less than 10% of the board plus 6 locations
   const double maxCount = 0.10 * (board.x_size * board.y_size) + 6.0;
   return
@@ -764,27 +746,21 @@ vector<bool> PlayUtils::computeAnticipatedStatusesSimple(
 
   //Treat all stones as alive under a no result
   if(hist.isGameFinished && hist.isNoResult) {
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(board.colors[loc] != C_EMPTY)
-          isAlive[loc] = true;
-      }
-    }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+      if(board.colors[loc] != C_EMPTY)
+        isAlive[loc] = true;
+    });
   }
   //Else use Tromp-taylorlike scoring, except recognizing pass-dead stones.
   else {
     Color area[Board::MAX_ARR_SIZE];
     BoardHistory histCopy = hist;
     histCopy.endAndScoreGameNow(board,area);
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(board.colors[loc] != C_EMPTY) {
-          isAlive[loc] = board.colors[loc] == area[loc];
-        }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+      if(board.colors[loc] != C_EMPTY) {
+        isAlive[loc] = board.colors[loc] == area[loc];
       }
-    }
+    });
   }
   return isAlive;
 }
@@ -799,11 +775,7 @@ vector<bool> PlayUtils::computeAnticipatedStatusesWithOwnership(
   vector<double>& ownershipsBuf
 ) {
   vector<bool> isAlive(Board::MAX_ARR_SIZE,false);
-  bool solved[Board::MAX_ARR_SIZE];
-  for(int i = 0; i<Board::MAX_ARR_SIZE; i++) {
-    isAlive[i] = false;
-    solved[i] = false;
-  }
+  bool solved[Board::MAX_ARR_SIZE]{};
 
   ownershipsBuf = computeOwnership(bot,board,hist,pla,numVisits);
   const vector<double>& ownerships = ownershipsBuf;
@@ -998,8 +970,7 @@ PlayUtils::BenchmarkResults PlayUtils::benchmarkSearchOnPositionsAndPrint(
   Board board;
   Player nextPla;
   BoardHistory hist;
-  const bool useBeganInEncorePhase = false;
-  sgf.setupInitialBoardAndHist(initialRules, board, nextPla, hist, Search::resolveHistoryModes(params, nnEval), useBeganInEncorePhase);
+  sgf.setupInitialBoardAndHist(initialRules, board, nextPla, hist, Search::resolveHistoryModes(params, nnEval), /*useBeganInEncorePhase=*/false);
 
   int moveNum = 0;
 
@@ -1008,8 +979,7 @@ PlayUtils::BenchmarkResults PlayUtils::benchmarkSearchOnPositionsAndPrint(
 
     int nextIdx = possiblePositionIdxs[i];
     while(moveNum < moves.size() && moveNum < nextIdx) {
-      bool suc = hist.makeBoardMoveTolerant(board,moves[moveNum].loc,moves[moveNum].pla);
-      if(!suc) {
+      if(!hist.makeBoardMoveTolerant(board,moves[moveNum].loc,moves[moveNum].pla)) {
         cerr << endl;
         cerr << board << endl;
         cerr << "SGF Illegal move " << (moveNum+1) << " for " << PlayerIO::colorToChar(moves[moveNum].pla) << ": " << Location::toString(moves[moveNum].loc,board) << endl;
@@ -1123,19 +1093,16 @@ Loc PlayUtils::maybeCleanupBeforePass(
     const Color* safeArea = bot->getSearch()->rootSafeArea;
     testAssert(safeArea != NULL);
     //Scan the board for any spot that is adjacent to an opponent group that is part of our pass-alive territory.
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc otherLoc = Location::getLoc(x,y,board.x_size);
-        if(moveLoc == Board::PASS_LOC &&
-           board.colors[otherLoc] == C_EMPTY &&
-           safeArea[otherLoc] == pla &&
-           board.isAdjacentToPla(otherLoc,getOpp(pla)) &&
-           hist.isLegal(board,otherLoc,pla)
-        ) {
-          moveLoc = otherLoc;
-        }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc otherLoc) {
+      if(moveLoc == Board::PASS_LOC &&
+         board.colors[otherLoc] == C_EMPTY &&
+         safeArea[otherLoc] == pla &&
+         board.isAdjacentToPla(otherLoc,getOpp(pla)) &&
+         hist.isLegal(board,otherLoc,pla)
+      ) {
+        moveLoc = otherLoc;
       }
-    }
+    });
   }
   return moveLoc;
 }
@@ -1192,22 +1159,18 @@ Loc PlayUtils::maybeFriendlyPass(
 
   //Delete all dead groups from board
   Board cleanBoard = board;
-  for(int y = 0; y<board.y_size; y++) {
-    for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      if(board.colors[loc] != C_EMPTY && !isAlive[loc])
-        cleanBoard.setStone(loc, C_EMPTY);
-    }
-  }
+  Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+    if(board.colors[loc] != C_EMPTY && !isAlive[loc])
+      cleanBoard.setStone(loc, C_EMPTY);
+  });
 
   //Now, check if naive floodfilling agrees that all highly-owned spots are surrounded (finished borders)
   Color area[Board::MAX_ARR_SIZE];
   {
     bool nonPassAliveStones = true;
     bool safeBigTerritories = true;
-    bool unsafeBigTerritories = true;
     bool isMultiStoneSuicideLegal = hist.suicideLegalForPassAlive();
-    cleanBoard.calculateArea(area, nonPassAliveStones, safeBigTerritories, unsafeBigTerritories, isMultiStoneSuicideLegal);
+    cleanBoard.calculateArea(area, nonPassAliveStones, safeBigTerritories, /*unsafeBigTerritories=*/true, isMultiStoneSuicideLegal);
   }
   const double highOwnershipThreshold = 0.75;
   int nnXLen = bot->nnXLen;

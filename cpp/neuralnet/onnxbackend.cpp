@@ -21,6 +21,7 @@
 #include "../core/timer.h"
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/nnoutputbatch.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/modelversion.h"
 #include "../neuralnet/onnxmodelbuilder.h"
@@ -125,9 +126,7 @@ struct LoadedModel {
       scale8Applied = const_cast<LoadedModel*>(this)->modelDesc.applyScale8ToReduceActivations();
   }
 
-  LoadedModel() = delete;
-  LoadedModel(const LoadedModel&) = delete;
-  LoadedModel& operator=(const LoadedModel&) = delete;
+  KATAGO_DISABLE_COPY(LoadedModel);
 };
 
 LoadedModel* NeuralNet::loadModelFile(const string& file, const string& expectedSha256) {
@@ -229,17 +228,15 @@ static std::vector<std::string> parseDeviceNames(const std::string& deviceType);
 static bool deviceListIncludesNpu(const std::string& deviceType);
 
 ComputeContext* NeuralNet::createComputeContext(
-  const std::vector<int>& gpuIdxs,
+  const std::vector<int>& /*gpuIdxs*/,
   Logger* logger,
   int nnXLen,
   int nnYLen,
-  const string& homeDataDirOverride,
+  const string& /*homeDataDirOverride*/,
   enabled_t useFP16Mode,
   const LoadedModel* loadedModel,
   ConfigParser& cfg
 ) {
-  (void)gpuIdxs;
-  (void)homeDataDirOverride;
   // Logged before any config check can throw, since provider behavior varies across ORT versions.
   if(logger != NULL)
     logger->write("ONNX backend: ONNX Runtime version " + Ort::GetVersionString());
@@ -263,10 +260,10 @@ ComputeContext* NeuralNet::createComputeContext(
   }
 
   // OpenVINO EP options.
-  ctx->openvinoDeviceType = cfg.contains("onnxOpenVINODeviceType") ? cfg.getString("onnxOpenVINODeviceType") : "GPU";
-  ctx->openvinoCacheDir = cfg.contains("onnxOpenVINOCacheDir") ? cfg.getString("onnxOpenVINOCacheDir") : "";
-  ctx->openvinoNumStreams = cfg.contains("onnxOpenVINONumStreams") ? cfg.getString("onnxOpenVINONumStreams") : "";
-  ctx->padBatchMode = cfg.contains("onnxPadBatch") ? cfg.getEnabled("onnxPadBatch") : enabled_t::Auto;
+  ctx->openvinoDeviceType = cfg.getStringOr("onnxOpenVINODeviceType","GPU");
+  ctx->openvinoCacheDir = cfg.getStringOr("onnxOpenVINOCacheDir","");
+  ctx->openvinoNumStreams = cfg.getStringOr("onnxOpenVINONumStreams","");
+  ctx->padBatchMode = cfg.getEnabledOr("onnxPadBatch",enabled_t::Auto);
 
   // Precision works as on other backends. Auto is the provider's default, which is FP16 for
   // OpenVINO and FP32 for every other provider. True is FP16, which only OpenVINO supports. False
@@ -321,12 +318,12 @@ ComputeContext* NeuralNet::createComputeContext(
 
   // Skip the scale8 FP16-range workaround. Default false, meaning the workaround is applied.
   // See the onnxSkipScale8 documentation in configs/gtp_example.cfg for the tradeoff.
-  ctx->skipScale8 = cfg.contains("onnxSkipScale8") ? cfg.getBool("onnxSkipScale8") : false;
+  ctx->skipScale8 = cfg.getBoolOr("onnxSkipScale8",false);
 
   // Must happen here rather than at compute-handle creation. See LoadedModel::scale8Resolved.
   loadedModel->maybeApplyScale8(ctx->skipScale8, cfg.contains("onnxSkipScale8"), logger);
 
-  ctx->startupCheck = cfg.contains("onnxStartupCheck") ? cfg.getBool("onnxStartupCheck") : true;
+  ctx->startupCheck = cfg.getBoolOr("onnxStartupCheck",true);
 
   // --- Per-thread device type assignment ---
   // Pre-parse onnxOpenVINODeviceTypeThread<N> keys so ComputeHandle can look up
@@ -379,10 +376,6 @@ ComputeContext* NeuralNet::createComputeContext(
   return ctx;
 }
 
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  delete computeContext;
-}
-
 //--------------------------------------------------------------
 // Helper: list the short device names an OpenVINO device_type string can run on, dropping
 // device index suffixes and the qualifier of a composite (AUTO/MULTI/HETERO) string.
@@ -396,8 +389,7 @@ static std::vector<std::string> parseDeviceNames(const std::string& deviceType) 
   std::string upper = Global::trim(Global::toUpper(deviceType));
 
   std::string devices = upper;
-  size_t colonPos = upper.find(':');
-  if(colonPos != std::string::npos) {
+  if(size_t colonPos = upper.find(':'); colonPos != std::string::npos) {
     std::string prefix = upper.substr(0, colonPos);
     if(prefix == "AUTO" || prefix == "MULTI" || prefix == "HETERO")
       devices = upper.substr(colonPos + 1);
@@ -406,8 +398,7 @@ static std::vector<std::string> parseDeviceNames(const std::string& deviceType) 
   std::vector<std::string> names;
   for(const std::string& piece : Global::split(devices, ',')) {
     std::string name = Global::trim(piece);
-    size_t dotPos = name.find('.');
-    if(dotPos != std::string::npos)
+    if(size_t dotPos = name.find('.'); dotPos != std::string::npos)
       name = name.substr(0, dotPos);
     if(!name.empty())
       names.push_back(name);
@@ -593,8 +584,7 @@ struct ComputeHandle {
 
     // Dump the ONNX model to a file when KATAGO_DUMP_ONNX is set (debug aid).
     {
-      const char* dumpPath = getenv("KATAGO_DUMP_ONNX");
-      if(dumpPath != nullptr && dumpPath[0] != '\0') {
+      if(const char* dumpPath = getenv("KATAGO_DUMP_ONNX"); dumpPath != nullptr && dumpPath[0] != '\0') {
         ofstream dumpFile(dumpPath, ios::binary);
         if(dumpFile.is_open()) {
           dumpFile.write(onnxBytes.data(), (streamsize)onnxBytes.size());
@@ -864,9 +854,7 @@ struct ComputeHandle {
     }
   }
 
-  ComputeHandle() = delete;
-  ComputeHandle(const ComputeHandle&) = delete;
-  ComputeHandle& operator=(const ComputeHandle&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandle);
 };
 
 //--------------------------------------------------------------
@@ -989,14 +977,11 @@ static vector<StartupCheckCase> makeStartupCheckCases(const ModelDesc& desc, int
     buf.symmetry = 0;
     buf.policyOptimism = 0.0;
 
-    for(int y = 0; y < spec.ySize; y++) {
-      for(int x = 0; x < spec.xSize; x++) {
-        Loc loc = Location::getLoc(x, y, spec.xSize);
-        if(hist.isLegal(board, loc, pla))
-          c.legalPolicyIdxs.push_back(NNPos::locToPos(loc, spec.xSize, nnXLen, nnYLen));
-        c.boardPosIdxs.push_back(NNPos::xyToPos(x, y, nnXLen));
-      }
-    }
+    Location::forEachPoint(spec.xSize,spec.ySize,[&](int x, int y, Loc loc) {
+      if(hist.isLegal(board, loc, pla))
+        c.legalPolicyIdxs.push_back(NNPos::locToPos(loc, spec.xSize, nnXLen, nnYLen));
+      c.boardPosIdxs.push_back(NNPos::xyToPos(x, y, nnXLen));
+    });
     c.legalPolicyIdxs.push_back(NNPos::getPassPos(nnXLen, nnYLen));
     cases.push_back(std::move(c));
   }
@@ -1104,8 +1089,7 @@ static void computeStartupCheckReference(
       NeuralNet::createInputBuffers(&loadedModel, (int)cases.size(), ctx->nnXLen, ctx->nnYLen));
     vector<StartupCheckOutput> outputs = evalStartupCheckCases(&reference, inputBuffers.get(), loadedModel, casePtrs);
     for(size_t i = 0; i < cases.size(); i++) {
-      if(!outputs[i].allFinite)
-        throw StringError("the neural net gave NaN or infinite values on the CPU");
+      StringError::raiseIf(!outputs[i].allFinite, "the neural net gave NaN or infinite values on the CPU");
       cases[i].reference = std::move(outputs[i]);
     }
     ctx->startupCheckCases = std::move(cases);
@@ -1283,41 +1267,13 @@ ComputeHandle* NeuralNet::createComputeHandle(
     " If you are sure that the results are fine, set onnxStartupCheck = false to skip this check.");
 }
 
-void NeuralNet::freeComputeHandle(ComputeHandle* computeHandle) {
-  delete computeHandle;
-}
-
 bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
   return handle->usingFP16;
 }
 
-bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
-  (void)handle;
-  (void)isWarmup;
-  return false;
-}
-
-NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) {
-  (void)handle;
-  return WarmupConfig();
-}
-
 //--------------------------------------------------------------
 
-struct InputBuffers {
-  int maxBatchSize;
-
-  size_t singleMaskElts;
-  size_t singleInputElts;
-  size_t singleInputGlobalElts;
-  size_t singleInputMetaElts;
-
-  size_t singlePolicyPassResultElts;
-  size_t singlePolicyResultElts;
-  size_t singleValueResultElts;
-  size_t singleScoreValueResultElts;
-  size_t singleOwnershipResultElts;
-
+struct InputBuffers : NNOutputBatch::Shape {
   vector<float> maskInput;
   vector<float> spatialInput;
   vector<float> globalInput;
@@ -1333,41 +1289,17 @@ struct InputBuffers {
       throw StringError(
         Global::strprintf("nnYLen (%d) is greater than NNPos::MAX_BOARD_LEN (%d)", nnYLen, NNPos::MAX_BOARD_LEN));
 
-    maxBatchSize = maxBatchSz;
-    singleMaskElts = (size_t)nnXLen * nnYLen;
-    singleInputElts = (size_t)m.numInputChannels * nnXLen * nnYLen;
-    singleInputGlobalElts = (size_t)m.numInputGlobalChannels;
-    singleInputMetaElts = (size_t)m.numInputMetaChannels;
-    singlePolicyPassResultElts = (size_t)m.numPolicyChannels;
-    singlePolicyResultElts = (size_t)m.numPolicyChannels * nnXLen * nnYLen;
-    singleValueResultElts = (size_t)m.numValueChannels;
-    singleScoreValueResultElts = (size_t)m.numScoreValueChannels;
-    singleOwnershipResultElts = (size_t)m.numOwnershipChannels * nnXLen * nnYLen;
+    initShape(m,maxBatchSz,nnXLen,nnYLen);
 
-    testAssert(NNModelVersion::getNumSpatialFeatures(m.modelVersion) == m.numInputChannels);
-    testAssert(NNModelVersion::getNumGlobalFeatures(m.modelVersion) == m.numInputGlobalChannels);
-    if(m.numInputMetaChannels > 0)
-      testAssert(SGFMetadata::METADATA_INPUT_NUM_CHANNELS == m.numInputMetaChannels);
-
-    maskInput.assign(singleMaskElts * maxBatchSize, 0.0f);
-    spatialInput.assign(singleInputElts * maxBatchSize, 0.0f);
-    globalInput.assign(singleInputGlobalElts * maxBatchSize, 0.0f);
-    if(singleInputMetaElts > 0)
-      metaInput.assign(singleInputMetaElts * maxBatchSize, 0.0f);
+    maskInput.assign(maskShape.total, 0.0f);
+    spatialInput.assign(spatialShape.total, 0.0f);
+    globalInput.assign(globalShape.total, 0.0f);
+    if(metaShape.row > 0)
+      metaInput.assign(metaShape.total, 0.0f);
   }
 
-  InputBuffers() = delete;
-  InputBuffers(const InputBuffers&) = delete;
-  InputBuffers& operator=(const InputBuffers&) = delete;
+  KATAGO_DISABLE_COPY(InputBuffers);
 };
-
-InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
-  return new InputBuffers(loadedModel, maxBatchSize, nnXLen, nnYLen);
-}
-
-void NeuralNet::freeInputBuffers(InputBuffers* inputBuffers) {
-  delete inputBuffers;
-}
 
 //--------------------------------------------------------------
 
@@ -1412,36 +1344,19 @@ void NeuralNet::getOutput(
 
   const int numSpatialFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
   const int numGlobalFeatures = NNModelVersion::getNumGlobalFeatures(modelVersion);
-  const int numMetaFeatures = (int)inputBuffers->singleInputMetaElts;
-  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->singleInputElts);
-  assert(numGlobalFeatures == inputBuffers->singleInputGlobalElts);
+  const int numMetaFeatures = (int)inputBuffers->metaShape.row;
+  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->spatialShape.row);
+  assert(numGlobalFeatures == inputBuffers->globalShape.row);
 
   // Fill host input buffers, mirroring the TensorRT backend exactly:
   //  - global / meta are straight copies (no symmetry)
   //  - spatial is symmetry-transformed (NCHW, useNHWC=false)
   //  - mask = channel 0 of the symmetry-transformed spatial input
-  for(int nIdx = 0; nIdx < batchSize; nIdx++) {
-    float* rowMaskInput = inputBuffers->maskInput.data() + inputBuffers->singleMaskElts * nIdx;
-    float* rowSpatialInput = inputBuffers->spatialInput.data() + inputBuffers->singleInputElts * nIdx;
-    float* rowGlobalInput = inputBuffers->globalInput.data() + inputBuffers->singleInputGlobalElts * nIdx;
-
-    const float* rowGlobal = inputBufs[nIdx]->rowGlobalBuf.data();
-    const float* rowSpatial = inputBufs[nIdx]->rowSpatialBuf.data();
-    std::copy(rowGlobal, rowGlobal + numGlobalFeatures, rowGlobalInput);
-    SymmetryHelpers::copyInputsWithSymmetry(
-      rowSpatial, rowSpatialInput, 1, nnYLen, nnXLen, numSpatialFeatures, false, inputBufs[nIdx]->symmetry);
-    std::copy(rowSpatialInput, rowSpatialInput + inputBuffers->singleMaskElts, rowMaskInput);
-
-    if(numMetaFeatures > 0) {
-      float* rowMetaInput = inputBuffers->metaInput.data() + inputBuffers->singleInputMetaElts * nIdx;
-      const float* rowMeta = inputBufs[nIdx]->rowMetaBuf.data();
-      testAssert(inputBufs[nIdx]->hasRowMeta);
-      std::copy(rowMeta, rowMeta + numMetaFeatures, rowMetaInput);
-    }
-    else {
-      testAssert(!inputBufs[nIdx]->hasRowMeta);
-    }
-  }
+  const NNOutputBatch::Features features{
+    inputBuffers->spatialInput.data(),inputBuffers->globalInput.data(),
+    inputBuffers->metaInput.data(),inputBuffers->maskInput.data()
+  };
+  NNOutputBatch::pack(*inputBuffers,features,inputBufs,batchSize,nnXLen,nnYLen,numSpatialFeatures,false);
 
   // Fill the padding rows with a copy of row 0 rather than leaving whatever the last call put
   // there (or zeros on the first call). Their outputs are discarded, so any valid position would
@@ -1450,18 +1365,18 @@ void NeuralNet::getOutput(
   // row should stay there. This just avoids relying on that for every op in every model version.
   for(int nIdx = batchSize; nIdx < runBatchSize; nIdx++) {
     std::copy(
-      inputBuffers->maskInput.data(), inputBuffers->maskInput.data() + inputBuffers->singleMaskElts,
-      inputBuffers->maskInput.data() + inputBuffers->singleMaskElts * nIdx);
+      inputBuffers->maskInput.data(), inputBuffers->maskInput.data() + inputBuffers->maskShape.row,
+      inputBuffers->maskInput.data() + inputBuffers->maskShape.row * nIdx);
     std::copy(
-      inputBuffers->spatialInput.data(), inputBuffers->spatialInput.data() + inputBuffers->singleInputElts,
-      inputBuffers->spatialInput.data() + inputBuffers->singleInputElts * nIdx);
+      inputBuffers->spatialInput.data(), inputBuffers->spatialInput.data() + inputBuffers->spatialShape.row,
+      inputBuffers->spatialInput.data() + inputBuffers->spatialShape.row * nIdx);
     std::copy(
-      inputBuffers->globalInput.data(), inputBuffers->globalInput.data() + inputBuffers->singleInputGlobalElts,
-      inputBuffers->globalInput.data() + inputBuffers->singleInputGlobalElts * nIdx);
+      inputBuffers->globalInput.data(), inputBuffers->globalInput.data() + inputBuffers->globalShape.row,
+      inputBuffers->globalInput.data() + inputBuffers->globalShape.row * nIdx);
     if(numMetaFeatures > 0)
       std::copy(
-        inputBuffers->metaInput.data(), inputBuffers->metaInput.data() + inputBuffers->singleInputMetaElts,
-        inputBuffers->metaInput.data() + inputBuffers->singleInputMetaElts * nIdx);
+        inputBuffers->metaInput.data(), inputBuffers->metaInput.data() + inputBuffers->metaShape.row,
+        inputBuffers->metaInput.data() + inputBuffers->metaShape.row * nIdx);
   }
 
   // Build Ort::Value views over the host buffers. These stay in CPU memory - the execution
@@ -1470,17 +1385,17 @@ void NeuralNet::getOutput(
 
   std::array<int64_t, 4> maskShape = {runBatchSize, 1, nnYLen, nnXLen};
   Ort::Value maskTensor = Ort::Value::CreateTensor<float>(
-    memInfo, inputBuffers->maskInput.data(), inputBuffers->singleMaskElts * runBatchSize,
+    memInfo, inputBuffers->maskInput.data(), inputBuffers->maskShape.row * runBatchSize,
     maskShape.data(), maskShape.size());
 
   std::array<int64_t, 4> spatialShape = {runBatchSize, numSpatialFeatures, nnYLen, nnXLen};
   Ort::Value spatialTensor = Ort::Value::CreateTensor<float>(
-    memInfo, inputBuffers->spatialInput.data(), inputBuffers->singleInputElts * runBatchSize,
+    memInfo, inputBuffers->spatialInput.data(), inputBuffers->spatialShape.row * runBatchSize,
     spatialShape.data(), spatialShape.size());
 
   std::array<int64_t, 4> globalShape = {runBatchSize, numGlobalFeatures, 1, 1};
   Ort::Value globalTensor = Ort::Value::CreateTensor<float>(
-    memInfo, inputBuffers->globalInput.data(), inputBuffers->singleInputGlobalElts * runBatchSize,
+    memInfo, inputBuffers->globalInput.data(), inputBuffers->globalShape.row * runBatchSize,
     globalShape.data(), globalShape.size());
 
   Ort::Value metaTensor(nullptr);
@@ -1488,7 +1403,7 @@ void NeuralNet::getOutput(
   if(numMetaFeatures > 0) {
     metaShape = {runBatchSize, numMetaFeatures, 1, 1};
     metaTensor = Ort::Value::CreateTensor<float>(
-      memInfo, inputBuffers->metaInput.data(), inputBuffers->singleInputMetaElts * runBatchSize,
+      memInfo, inputBuffers->metaInput.data(), inputBuffers->metaShape.row * runBatchSize,
       metaShape.data(), metaShape.size());
   }
 
@@ -1501,8 +1416,7 @@ void NeuralNet::getOutput(
   int metaIdx = -1;
   if(numMetaFeatures > 0) {
     metaIdx = findNameIndex(gpuHandle->inputNames, {"InputMeta"});
-    if(metaIdx < 0)
-      throw StringError("ONNX backend: model has metadata channels but the graph has no InputMeta input");
+    StringError::raiseIf(metaIdx < 0, "ONNX backend: model has metadata channels but the graph has no InputMeta input");
   }
 
   vector<Ort::Value> inputTensors;
@@ -1544,18 +1458,17 @@ void NeuralNet::getOutput(
   // bounds below.
   auto checkOutputSize = [&](int idx, size_t singleElts) {
     const size_t expected = singleElts * (size_t)runBatchSize;
-    const size_t actual = outputTensors[idx].GetTensorTypeAndShapeInfo().GetElementCount();
-    if(actual != expected)
+    if(const size_t actual = outputTensors[idx].GetTensorTypeAndShapeInfo().GetElementCount(); actual != expected)
       throw StringError(
         "ONNX backend: output " + gpuHandle->outputNames[idx] + " has " + Global::uint64ToString(actual) +
         " elements, expected " + Global::uint64ToString(expected) + " for batch size " +
         Global::intToString(runBatchSize));
   };
-  checkOutputSize(policyPassIdx, inputBuffers->singlePolicyPassResultElts);
-  checkOutputSize(policyIdx, inputBuffers->singlePolicyResultElts);
-  checkOutputSize(valueIdx, inputBuffers->singleValueResultElts);
-  checkOutputSize(scoreValueIdx, inputBuffers->singleScoreValueResultElts);
-  checkOutputSize(ownershipIdx, inputBuffers->singleOwnershipResultElts);
+  checkOutputSize(policyPassIdx, inputBuffers->passShape.row);
+  checkOutputSize(policyIdx, inputBuffers->policyShape.row);
+  checkOutputSize(valueIdx, inputBuffers->valueShape.row);
+  checkOutputSize(scoreValueIdx, inputBuffers->scoreShape.row);
+  checkOutputSize(ownershipIdx, inputBuffers->ownerShape.row);
 
   const float* policyPassData = outputTensors[policyPassIdx].GetTensorData<float>();
   const float* policyData = outputTensors[policyIdx].GetTensorData<float>();
@@ -1570,106 +1483,19 @@ void NeuralNet::getOutput(
   assert(ownershipData != nullptr);
   assert((int)outputs.size() == batchSize);
 
-  const int numPolicyChannels = (int)inputBuffers->singlePolicyPassResultElts;
-  assert(inputBuffers->singlePolicyResultElts == (size_t)numPolicyChannels * nnXLen * nnYLen);
-  const int numValueChannels = (int)inputBuffers->singleValueResultElts;
-  const int numScoreValueChannels = (int)inputBuffers->singleScoreValueResultElts;
+  const int numPolicyChannels = (int)inputBuffers->passShape.row;
+  assert(inputBuffers->policyShape.row == (size_t)numPolicyChannels * nnXLen * nnYLen);
+  const int numValueChannels = (int)inputBuffers->valueShape.row;
+  const int numScoreValueChannels = (int)inputBuffers->scoreShape.row;
 
-  // Per-row decode, reproducing the TensorRT backend's post-processing exactly.
-  // Outputs are raw logits, so the client applies softmax / tanh / etc.
-  float policyProbsTmp[NNPos::MAX_NN_POLICY_SIZE];
-
-  for(int row = 0; row < batchSize; row++) {
-    NNOutput* output = outputs[row];
-    assert(output->nnXLen == nnXLen);
-    assert(output->nnYLen == nnYLen);
-    float policyOptimism = (float)inputBufs[row]->policyOptimism;
-
-    // Policy: OutputPolicyPass is [N, numPolicyChannels, 1, 1] and OutputPolicy is [N, numPolicyChannels, H, W].
-    {
-      const float* policyPassSrcBuf = policyPassData + row * numPolicyChannels;
-      const float* policySrcBuf = policyData + row * numPolicyChannels * nnXLen * nnYLen;
-      float* policyProbs = output->policyProbs;
-
-      if(numPolicyChannels == 2 || (numPolicyChannels == 4 && modelVersion >= 16)) {
-        // NCHW: channel 0 = base logits, channel 1 = optimism logits.
-        for(int i = 0; i < nnXLen * nnYLen; i++) {
-          float p = policySrcBuf[i];
-          float pOpt = policySrcBuf[i + nnXLen * nnYLen];
-          policyProbsTmp[i] = p + (pOpt - p) * policyOptimism;
-        }
-        SymmetryHelpers::copyOutputsWithSymmetry(
-          policyProbsTmp, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-        policyProbs[nnXLen * nnYLen] =
-          policyPassSrcBuf[0] + (policyPassSrcBuf[1] - policyPassSrcBuf[0]) * policyOptimism;
-      }
-      else {
-        assert(numPolicyChannels == 1);
-        SymmetryHelpers::copyOutputsWithSymmetry(
-          policySrcBuf, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-        policyProbs[nnXLen * nnYLen] = policyPassSrcBuf[0];
-      }
-    }
-
-    // Value: [N, 3, 1, 1] raw categorical logits (win/loss/noresult).
-    {
-      assert(numValueChannels == 3);
-      output->whiteWinProb = valueData[row * numValueChannels];
-      output->whiteLossProb = valueData[row * numValueChannels + 1];
-      output->whiteNoResultProb = valueData[row * numValueChannels + 2];
-    }
-
-    // Ownership: [N, 1, H, W] raw, inverse-symmetried back to canonical orientation.
-    if(output->whiteOwnerMap != NULL) {
-      assert(inputBuffers->singleOwnershipResultElts == (size_t)nnXLen * nnYLen);
-      const float* ownershipSrcBuf = ownershipData + row * nnXLen * nnYLen;
-      SymmetryHelpers::copyOutputsWithSymmetry(
-        ownershipSrcBuf, output->whiteOwnerMap, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-    }
-
-    // ScoreValue: [N, numScoreValueChannels, 1, 1] raw, version-dependent channel interpretation.
-    {
-      if(modelVersion >= 9) {
-        assert(numScoreValueChannels == 6);
-        output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-        output->whiteScoreMeanSq = scoreValueData[row * numScoreValueChannels + 1];
-        output->whiteLead = scoreValueData[row * numScoreValueChannels + 2];
-        output->varTimeLeft = scoreValueData[row * numScoreValueChannels + 3];
-        output->shorttermWinlossError = scoreValueData[row * numScoreValueChannels + 4];
-        output->shorttermScoreError = scoreValueData[row * numScoreValueChannels + 5];
-      }
-      else if(modelVersion >= 8) {
-        assert(numScoreValueChannels == 4);
-        output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-        output->whiteScoreMeanSq = scoreValueData[row * numScoreValueChannels + 1];
-        output->whiteLead = scoreValueData[row * numScoreValueChannels + 2];
-        output->varTimeLeft = scoreValueData[row * numScoreValueChannels + 3];
-        output->shorttermWinlossError = 0;
-        output->shorttermScoreError = 0;
-      }
-      else if(modelVersion >= 4) {
-        assert(numScoreValueChannels == 2);
-        output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-        output->whiteScoreMeanSq = scoreValueData[row * numScoreValueChannels + 1];
-        output->whiteLead = output->whiteScoreMean;
-        output->varTimeLeft = 0;
-        output->shorttermWinlossError = 0;
-        output->shorttermScoreError = 0;
-      }
-      else if(modelVersion >= 3) {
-        assert(numScoreValueChannels == 1);
-        output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-        output->whiteScoreMeanSq = output->whiteScoreMean * output->whiteScoreMean;
-        output->whiteLead = output->whiteScoreMean;
-        output->varTimeLeft = 0;
-        output->shorttermWinlossError = 0;
-        output->shorttermScoreError = 0;
-      }
-      else {
-        ASSERT_UNREACHABLE;
-      }
-    }
-  }
+  // Decode host results.
+  assert(inputBuffers->ownerShape.row == (size_t)nnXLen * nnYLen);
+  NNOutputBatch::Heads heads{policyData,policyPassData,valueData,scoreValueData,ownershipData};
+  NNOutputBatch::decode(
+    heads,modelVersion,numPolicyChannels,numValueChannels,numScoreValueChannels,
+    NNOutputBatch::Layout::NCHW,
+    nnXLen,nnYLen,batchSize,inputBufs,outputs
+  );
 }
 
 // Device class to report for an OpenVINO device name. Any name other than the three device
@@ -1681,9 +1507,7 @@ static string reportedDeviceName(const string& name) {
     return "cpu";
   if(name == "GPU")
     return "gpu";
-  if(name == "NPU")
-    return "npu";
-  return "other";
+  return name == "NPU" ? "npu" : "other";
 }
 
 std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
@@ -1717,9 +1541,9 @@ std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
   // accelerator picked by device index.
   if(detail == "openvino") {
     string defaultDeviceType =
-      cfg.contains("onnxOpenVINODeviceType") ? cfg.getString("onnxOpenVINODeviceType") : "GPU";
+      cfg.getStringOr("onnxOpenVINODeviceType","GPU");
     int numThreads =
-      cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel", 1, 1024) : 1;
+      cfg.getIntOr("numNNServerThreadsPerModel", 1, 1024,1);
 
     // Sorted and deduplicated, so that the result depends only on which device classes are in use
     // and not on how threads were assigned to them.
@@ -1754,7 +1578,7 @@ int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>&
   // OpenVINO selects devices by device-type string, with the thread's gpu index only refining it
   // to a "GPU.1"-style suffix, mirroring createComputeHandle.
   string defaultDeviceType =
-    cfg.contains("onnxOpenVINODeviceType") ? cfg.getString("onnxOpenVINODeviceType") : "GPU";
+    cfg.getStringOr("onnxOpenVINODeviceType","GPU");
   std::set<string> distinctDevices;
   for(int t = 0; t < (int)gpuIdxByServerThread.size(); t++) {
     string key = "onnxOpenVINODeviceTypeThread" + Global::intToString(t);
@@ -1772,12 +1596,12 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   // FixedShape: padding a batch that did not need it costs some wasted rows, while failing to pad
   // one that did costs a recompile per evaluation.
   string provider = getRequiredProviderLowercase(cfg);
-  enabled_t padBatchMode = cfg.contains("onnxPadBatch") ? cfg.getEnabled("onnxPadBatch") : enabled_t::Auto;
+  enabled_t padBatchMode = cfg.getEnabledOr("onnxPadBatch",enabled_t::Auto);
 
   string defaultDeviceType =
-    cfg.contains("onnxOpenVINODeviceType") ? cfg.getString("onnxOpenVINODeviceType") : "GPU";
+    cfg.getStringOr("onnxOpenVINODeviceType","GPU");
   int numThreads =
-    cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel", 1, 1024) : 1;
+    cfg.getIntOr("numNNServerThreadsPerModel", 1, 1024,1);
 
   for(int t = 0; t < numThreads; t++) {
     string key = "onnxOpenVINODeviceTypeThread" + Global::intToString(t);
@@ -1817,32 +1641,8 @@ void NeuralNet::printDevices() {
 // false tells the test harness this configuration is unsupported rather than failing.
 // The TensorRT backend does the same.
 
-bool NeuralNet::testEvaluateConv(
-  const ConvLayerDesc*, int, int, int, bool, bool,
-  const std::vector<float>&, std::vector<float>&
-) {
-  return false;
-}
+#include "../neuralnet/unsupportedlayertests.inc"
 
-bool NeuralNet::testEvaluateBatchNorm(
-  const BatchNormLayerDesc*, int, int, int, bool, bool,
-  const std::vector<float>&, const std::vector<float>&, std::vector<float>&
-) {
-  return false;
-}
-
-bool NeuralNet::testEvaluateResidualBlock(
-  const ResidualBlockDesc*, int, int, int, bool, bool,
-  const std::vector<float>&, const std::vector<float>&, std::vector<float>&
-) {
-  return false;
-}
-
-bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
-  const GlobalPoolingResidualBlockDesc*, int, int, int, bool, bool,
-  const std::vector<float>&, const std::vector<float>&, std::vector<float>&
-) {
-  return false;
-}
+#include "../neuralnet/backenddefaults.inc"
 
 #endif  // USE_ONNX_BACKEND

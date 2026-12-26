@@ -182,8 +182,7 @@ void FileUtils::loadFileIntoString(const string& filename, const string& expecte
   open(in, filename, std::ios::in | std::ios::binary | std::ios::ate);
 
   ifstream::pos_type fileSize = in.tellg();
-  if(fileSize < 0)
-    throw StringError("tellg failed to determine size");
+  StringError::raiseIf(fileSize < 0, "tellg failed to determine size");
 
   in.seekg(0, std::ios::beg);
   str.resize(fileSize);
@@ -195,8 +194,7 @@ void FileUtils::loadFileIntoString(const string& filename, const string& expecte
     SHA2::get256((const uint8_t*)str.data(), str.size(), hashResultBuf);
     string hashResult(hashResultBuf);
     if(expectedSha256 != "") {
-      bool matching = Global::toLower(expectedSha256) == Global::toLower(hashResult);
-      if(!matching)
+      if(!(Global::toLower(expectedSha256) == Global::toLower(hashResult)))
         throw StringError("File " + filename + " sha256 was " + hashResult + " which does not match the expected sha256 " + expectedSha256);
     }
     if(actualSha256Buf != NULL)

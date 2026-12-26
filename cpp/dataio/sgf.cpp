@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "../dataio/sgf.h"
 
 #include "../core/fileutils.h"
@@ -28,17 +29,12 @@ SgfNode::SgfNode(SgfNode&& other) noexcept
   other.props = nullptr;
   move = other.move;
 }
-SgfNode::~SgfNode()
-{
-}
+SgfNode::~SgfNode() = default;
 
 SgfNode& SgfNode::operator=(const SgfNode& other) {
   if(this == &other)
     return *this;
-  if(other.props != nullptr)
-    props = std::make_unique<std::map<string,vector<string>>>(*(other.props));
-  else
-    props = nullptr;
+  props = other.props != nullptr ? std::make_unique<std::map<string,vector<string>>>(*(other.props)) : nullptr;
   move = other.move;
   return *this;
 }
@@ -48,7 +44,6 @@ SgfNode& SgfNode::operator=(SgfNode&& other) noexcept {
   move = other.move;
   return *this;
 }
-
 
 static void propertyFail(const string& msg) {
   throw IOError(msg);
@@ -60,9 +55,7 @@ static void propertyFail(const char* msg) {
 static int parseSgfCoord(char c) {
   if(c >= 'a' && c <= 'z')
     return (int)c - (int)'a';
-  if(c >= 'A' && c <= 'Z')
-    return (int)c - (int)'A' + 26;
-  return -1;
+  return c >= 'A' && c <= 'Z' ? (int)c - (int)'A' + 26 : -1;
 }
 
 //MoveNoBSize uses only single bytes
@@ -120,9 +113,7 @@ static void parseSgfLocRectangle(const string& s, int xSize, int ySize, int& x1,
 }
 
 static Loc parseSgfLocOrPass(const string& s, int xSize, int ySize) {
-  if(s.length() == 0 || (s == "tt" && (xSize <= 19 || ySize <= 19)))
-    return Board::PASS_LOC;
-  return parseSgfLoc(s,xSize,ySize);
+  return (s.length() == 0 || (s == "tt" && (xSize <= 19 || ySize <= 19))) ? Board::PASS_LOC : parseSgfLoc(s,xSize,ySize);
 }
 
 static void writeSgfLoc(ostream& out, Loc loc, int xSize, int ySize) {
@@ -142,9 +133,6 @@ bool SgfNode::hasProperty(const char* key) const {
     return false;
   return contains(*props,key);
 }
-bool SgfNode::hasProperty(const string& key) const {
-  return hasProperty(key.c_str());
-}
 
 string SgfNode::getSingleProperty(const char* key) const {
   if(props == nullptr)
@@ -156,9 +144,6 @@ string SgfNode::getSingleProperty(const char* key) const {
     propertyFail("SGF property is not a singleton: " + string(key));
   return prop[0];
 }
-string SgfNode::getSingleProperty(const string& key) const {
-  return getSingleProperty(key.c_str());
-}
 
 const vector<string> SgfNode::getProperties(const char* key) const {
   if(props == nullptr)
@@ -166,9 +151,6 @@ const vector<string> SgfNode::getProperties(const char* key) const {
   if(!contains(*props,key))
     propertyFail("SGF does not contain property: " + string(key));
   return map_get(*props,key);
-}
-const vector<string> SgfNode::getProperties(const string& key) const {
-  return getProperties(key.c_str());
 }
 
 void SgfNode::addProperty(const string& key, const string& value) {
@@ -197,33 +179,21 @@ void SgfNode::accumPlacements(vector<Move>& moves, int xSize, int ySize) const {
   if(props == nullptr)
     return;
 
-  auto handleRectangleList = [&](const vector<string>& elts, Player color) {
-    size_t len = elts.size();
-    for(size_t i = 0; i<len; i++) {
-      int x1; int y1;
-      int x2; int y2;
-      parseSgfLocRectangle(elts[i],xSize,ySize,x1,y1,x2,y2);
-      for(int x = x1; x <= x2; x++) {
-        for(int y = y1; y <= y2; y++) {
-          Loc loc = Location::getLoc(x,y,xSize);
-          moves.emplace_back(loc,color);
-        }
-      }
+  auto addPlacements = [&](const char* property, Player color) {
+    const auto it = props->find(property);
+    if(it == props->end())
+      return;
+    for(const string& element : it->second) {
+      int x1, y1, x2, y2;
+      parseSgfLocRectangle(element,xSize,ySize,x1,y1,x2,y2);
+      for(int x = x1; x <= x2; x++)
+        for(int y = y1; y <= y2; y++)
+          moves.emplace_back(Location::getLoc(x,y,xSize),color);
     }
   };
-
-  if(contains(*props,"AB")) {
-    const vector<string>& ab = map_get(*props,"AB");
-    handleRectangleList(ab,P_BLACK);
-  }
-  if(contains(*props,"AW")) {
-    const vector<string>& aw = map_get(*props,"AW");
-    handleRectangleList(aw,P_WHITE);
-  }
-  if(contains(*props,"AE")) {
-    const vector<string>& ae = map_get(*props,"AE");
-    handleRectangleList(ae,C_EMPTY);
-  }
+  addPlacements("AB",P_BLACK);
+  addPlacements("AW",P_WHITE);
+  addPlacements("AE",C_EMPTY);
 }
 
 //SGF has no notation for a pass for ko in the cleanup phases, so KataGo writes one as a pass, marks the ko location
@@ -265,44 +235,25 @@ static bool tryGetPassForKoLoc(const std::map<string,vector<string>>* props, int
 
 void SgfNode::accumMoves(vector<Move>& moves, int xSize, int ySize, vector<Loc>* passForKoLocs) const {
   size_t markedPassIdx = SIZE_MAX;
-  if(move.pla == C_BLACK) {
-    if((move.x == COORD_MAX && move.y == COORD_MAX) ||
-       (move.x == 19 && move.y == 19 && (xSize <= 19 || ySize <= 19))) { //handle "tt"
-      markedPassIdx = moves.size();
-      moves.emplace_back(Board::PASS_LOC,move.pla);
+  // Preserve SGF ordering even for unusual nodes containing several moves.
+  auto append = [&](Player pla, const char* property) {
+    if(move.pla == pla) {
+      const bool pass = (move.x == COORD_MAX && move.y == COORD_MAX) ||
+        (move.x == 19 && move.y == 19 && (xSize <= 19 || ySize <= 19)); // Legacy "tt".
+      if(pass)
+        markedPassIdx = moves.size();
+      else if(move.x >= xSize || move.y >= ySize)
+        propertyFail("Move out of bounds: " + Global::intToString(move.x) + "," + Global::intToString(move.y));
+      moves.emplace_back(pass ? Board::PASS_LOC : Location::getLoc(move.x,move.y,xSize),pla);
     }
-    else {
-      if(move.x >= xSize || move.y >= ySize) propertyFail("Move out of bounds: " + Global::intToString(move.x) + "," + Global::intToString(move.y));
-      moves.emplace_back(Location::getLoc(move.x,move.y,xSize),move.pla);
+    if(props != nullptr) {
+      if(auto it = props->find(property); it != props->end())
+        for(const string& value : it->second)
+          moves.emplace_back(parseSgfLocOrPass(value,xSize,ySize),pla);
     }
-  }
-  if(props != nullptr && contains(*props,"B")) {
-    const vector<string>& b = map_get(*props,"B");
-    size_t len = b.size();
-    for(size_t i = 0; i<len; i++) {
-      Loc loc = parseSgfLocOrPass(b[i],xSize,ySize);
-      moves.emplace_back(loc,P_BLACK);
-    }
-  }
-  if(move.pla == C_WHITE) {
-    if((move.x == COORD_MAX && move.y == COORD_MAX) ||
-       (move.x == 19 && move.y == 19 && (xSize <= 19 || ySize <= 19))) { //handle "tt"
-      markedPassIdx = moves.size();
-      moves.emplace_back(Board::PASS_LOC,move.pla);
-    }
-    else {
-      if(move.x >= xSize || move.y >= ySize) propertyFail("Move out of bounds: " + Global::intToString(move.x) + "," + Global::intToString(move.y));
-      moves.emplace_back(Location::getLoc(move.x,move.y,xSize),move.pla);
-    }
-  }
-  if(props != nullptr && contains(*props,"W")) {
-    const vector<string>& w = map_get(*props,"W");
-    size_t len = w.size();
-    for(size_t i = 0; i<len; i++) {
-      Loc loc = parseSgfLocOrPass(w[i],xSize,ySize);
-      moves.emplace_back(loc,P_WHITE);
-    }
-  }
+  };
+  append(P_BLACK,"B");
+  append(P_WHITE,"W");
   if(passForKoLocs != nullptr) {
     passForKoLocs->resize(moves.size(),Board::NULL_LOC);
     Loc passForKoLoc;
@@ -317,19 +268,15 @@ Color SgfNode::getPLSpecifiedColor() const {
   string s = Global::toLower(getSingleProperty("PL"));
   if(s == "b" || s == "black")
     return C_BLACK;
-  if(s == "w" || s == "white")
-    return C_WHITE;
-  return C_EMPTY;
+  return (s == "w" || s == "white") ? C_WHITE : C_EMPTY;
 }
 
 Rules SgfNode::getRulesFromRUTagOrFail() const {
-  if(!hasProperty("RU"))
-    throw StringError("SGF file does not specify rules");
+  StringError::raiseIf(!hasProperty("RU"), "SGF file does not specify rules");
   string s = getSingleProperty("RU");
 
   Rules parsed;
-  bool suc = Rules::tryParseRules(s,parsed);
-  if(!suc)
+  if(!Rules::tryParseRules(s,parsed))
     throw StringError("Could not parse rules in sgf: " + s);
   return parsed;
 }
@@ -340,29 +287,21 @@ Player SgfNode::getSgfWinner() const {
   string s = Global::toLower(getSingleProperty("RE"));
   if(Global::isPrefix(s,"b+") || Global::isPrefix(s,"black+"))
     return P_BLACK;
-  if(Global::isPrefix(s,"w+") || Global::isPrefix(s,"white+"))
-    return P_WHITE;
-  return C_EMPTY;
+  return (Global::isPrefix(s,"w+") || Global::isPrefix(s,"white+")) ? P_WHITE : C_EMPTY;
 }
 
 string SgfNode::getPlayerName(Player pla) const {
   if(pla == P_BLACK) {
-    if(!hasProperty("PB"))
-      return "";
-    return getSingleProperty("PB");
+    return !hasProperty("PB") ? "" : getSingleProperty("PB");
   }
   else if(pla == P_WHITE) {
-    if(!hasProperty("PW"))
-      return "";
-    return getSingleProperty("PW");
+    return !hasProperty("PW") ? "" : getSingleProperty("PW");
   }
   return "";
 }
 
-Sgf::Sgf()
-{}
-Sgf::~Sgf()
-{}
+Sgf::Sgf() = default;
+Sgf::~Sgf() = default;
 
 // General SGF tree traversal with custom reduction and transform operations
 template<typename T>
@@ -444,8 +383,7 @@ int64_t Sgf::branchCount() const {
 }
 
 static void checkNonEmpty(const vector<std::unique_ptr<SgfNode>>& nodes) {
-  if(nodes.size() <= 0)
-    throw StringError("Empty sgf");
+  StringError::raiseIf(nodes.size() <= 0, "Empty sgf");
 }
 
 XYSize Sgf::getXYSize() const {
@@ -460,13 +398,11 @@ XYSize Sgf::getXYSize() const {
     vector<string> pieces = Global::split(s,':');
     if(pieces.size() != 2)
       propertyFail("Could not parse board size in sgf: " + s);
-    bool suc = Global::tryStringToInt(pieces[0], xSize) && Global::tryStringToInt(pieces[1], ySize);
-    if(!suc)
+    if(!(Global::tryStringToInt(pieces[0], xSize) && Global::tryStringToInt(pieces[1], ySize)))
       propertyFail("Could not parse board size in sgf: " + s);
   }
   else {
-    bool suc = Global::tryStringToInt(s, xSize);
-    if(!suc)
+    if(!Global::tryStringToInt(s, xSize))
       propertyFail("Could not parse board size in sgf: " + s);
     ySize = xSize;
   }
@@ -502,8 +438,7 @@ float SgfNode::getKomiOrDefault(float defaultKomi) const {
     return defaultKomi;
 
   float komi;
-  bool suc = Global::tryStringToFloat(getSingleProperty("KM"), komi);
-  if(!suc)
+  if(!Global::tryStringToFloat(getSingleProperty("KM"), komi))
     propertyFail("Could not parse komi in sgf");
   //Also rejects NaN. Checked before anything converts komi to an integer, which would be undefined for huge values.
   //Only a coarse bound here: foxwq and SGFC files write komi such as 7.5 as KM[750], which is decoded below, so the
@@ -562,8 +497,7 @@ int Sgf::getHandicapValue() const {
     return 0;
 
   int handicapValue = 0;
-  bool suc = Global::tryStringToInt(nodes[0]->getSingleProperty("HA"), handicapValue);
-  if(!suc)
+  if(!Global::tryStringToInt(nodes[0]->getSingleProperty("HA"), handicapValue))
     propertyFail("Could not parse handicap value in sgf");
   return handicapValue;
 }
@@ -587,154 +521,75 @@ Player Sgf::getSgfWinner() const {
 
 Color Sgf::getFirstPlayerColor() const {
   checkNonEmpty(nodes);
-  Color plColor = nodes[0]->getPLSpecifiedColor();
-  if(plColor == C_BLACK || plColor == C_WHITE)
+  if(Color plColor = nodes[0]->getPLSpecifiedColor(); plColor == C_BLACK || plColor == C_WHITE)
     return plColor;
   XYSize size = getXYSize();
   int xSize = size.x;
   int ySize = size.y;
   vector<Move> moves;
   getMoves(moves,xSize,ySize);
-  if(moves.size() > 0)
-    return moves[0].pla;
-  return C_BLACK;
+  return moves.size() > 0 ? moves[0].pla : C_BLACK;
+}
+
+static const char* playerProperty(Player pla, const char* black, const char* white) {
+  if(pla == P_BLACK) return black;
+  if(pla == P_WHITE) return white;
+  ASSERT_UNREACHABLE;
 }
 
 int Sgf::getRank(Player pla) const {
   checkNonEmpty(nodes);
-  string rankStr;
-  if(pla == P_BLACK) {
-    if(!nodes[0]->hasProperty("BR"))
-      return Sgf::RANK_UNKNOWN;
-    rankStr = nodes[0]->getSingleProperty("BR");
-  }
-  else if(pla == P_WHITE) {
-    if(!nodes[0]->hasProperty("WR"))
-      return Sgf::RANK_UNKNOWN;
-    rankStr = nodes[0]->getSingleProperty("WR");
-  }
-  else {
-    ASSERT_UNREACHABLE;
-  }
-  int rank;
-  static constexpr int TOP_DAN = 13;
-  static constexpr int BOTTOM_KYU = 50;
-  string rankStrLower = Global::toLower(rankStr);
+  const char* key = playerProperty(pla,"BR","WR");
+  if(!nodes[0]->hasProperty(key))
+    return Sgf::RANK_UNKNOWN;
 
-  if(Global::isSuffix(rankStrLower,"d")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower,"d"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return rank-1;
+  const string original = nodes[0]->getSingleProperty(key);
+  const string lower = Global::toLower(original);
+  constexpr int topDan = 13;
+  constexpr int bottomKyu = 50;
+  // The numeric conversion already accepts whitespace before a suffix.
+  for(const char* suffix: {"d","dan","p","pro","k","kyu"}) {
+    if(!Global::isSuffix(lower,suffix))
+      continue;
+    int rank;
+    if(!Global::tryStringToInt(Global::chopSuffix(lower,suffix),rank) || rank < 1)
+      continue;
+    if(suffix[0] == 'k') {
+      if(rank <= bottomKyu)
+        return -rank;
+    }
+    else if(rank <= topDan)
+      return (suffix[0] == 'p' ? std::max(rank,9) : rank) - 1;
   }
-  if(Global::isSuffix(rankStrLower," d")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower," d"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return rank-1;
+
+  // Chinese dan suffix in UTF-8. The professional prefix is case-sensitive.
+  if(const char* dan = "\346\256\265"; Global::isSuffix(original,dan)) {
+    const bool pro = Global::isPrefix(original,"P");
+    const string number = Global::chopSuffix(pro ? original.substr(1) : original,dan);
+    int rank;
+    if(Global::tryStringToInt(number,rank) && rank >= 1 && rank <= topDan)
+      return (pro ? std::max(rank,9) : rank) - 1;
   }
-  if(Global::isSuffix(rankStrLower,"dan")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower,"dan"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return rank-1;
-  }
-  if(Global::isSuffix(rankStrLower," dan")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower," dan"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return rank-1;
-  }
-  // \346\256\265 is UTF8 for the chinese "duan" character.
-  if(Global::isSuffix(rankStr,"\346\256\265")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStr,"\346\256\265"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return rank-1;
-  }
-  if(Global::isSuffix(rankStrLower,"p")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower,"p"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return std::max(rank,9)-1;
-  }
-  if(Global::isSuffix(rankStrLower," p")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower," p"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return std::max(rank,9)-1;
-  }
-  if(Global::isSuffix(rankStrLower,"pro")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower,"pro"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return std::max(rank,9)-1;
-  }
-  if(Global::isSuffix(rankStrLower," pro")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower," pro"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return std::max(rank,9)-1;
-  }
-  if(Global::isPrefix(rankStr,"P") && Global::isSuffix(rankStr,"\346\256\265")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(Global::chopPrefix(rankStr,"P"),"\346\256\265"),rank);
-    if(suc && rank >= 1 && rank <= TOP_DAN)
-      return std::max(rank,9)-1;
-  }
-  if(Global::isSuffix(rankStrLower,"k")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower,"k"),rank);
-    if(suc && rank >= 1 && rank <= BOTTOM_KYU)
-      return -rank;
-  }
-  if(Global::isSuffix(rankStrLower," k")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower," k"),rank);
-    if(suc && rank >= 1 && rank <= BOTTOM_KYU)
-      return -rank;
-  }
-  if(Global::isSuffix(rankStrLower,"kyu")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower,"kyu"),rank);
-    if(suc && rank >= 1 && rank <= BOTTOM_KYU)
-      return -rank;
-  }
-  if(Global::isSuffix(rankStrLower," kyu")) {
-    bool suc = Global::tryStringToInt(Global::chopSuffix(rankStrLower," kyu"),rank);
-    if(suc && rank >= 1 && rank <= BOTTOM_KYU)
-      return -rank;
-  }
-  propertyFail("Could not parse rank in sgf: " + rankStr);
+  propertyFail("Could not parse rank in sgf: " + original);
   return Sgf::RANK_UNKNOWN;
 }
 
 int Sgf::getRating(Player pla) const {
   checkNonEmpty(nodes);
-  string ratingStr;
-  if(pla == P_BLACK) {
-    if(!nodes[0]->hasProperty("BR"))
-      propertyFail("Could not parse rating in sgf");
-    ratingStr = nodes[0]->getSingleProperty("BR");
-  }
-  else if(pla == P_WHITE) {
-    if(!nodes[0]->hasProperty("WR"))
-      propertyFail("Could not find rating in sgf");
-    ratingStr = nodes[0]->getSingleProperty("WR");
-  }
-  else {
-    ASSERT_UNREACHABLE;
-  }
-
+  const char* key = playerProperty(pla,"BR","WR");
+  if(!nodes[0]->hasProperty(key))
+    propertyFail(pla == P_BLACK ? "Could not parse rating in sgf" : "Could not find rating in sgf");
+  const string text = nodes[0]->getSingleProperty(key);
   int rating;
-  bool suc = Global::tryStringToInt(ratingStr,rating);
-  if(!suc)
-    propertyFail("Could not parse rating in sgf: " + ratingStr);
+  if(!Global::tryStringToInt(text,rating))
+    propertyFail("Could not parse rating in sgf: " + text);
   return rating;
 }
 
-
 string Sgf::getPlayerName(Player pla) const {
-  if(pla == P_BLACK) {
-    if(!nodes[0]->hasProperty("PB"))
-      return "";
-    return nodes[0]->getSingleProperty("PB");
-  }
-  else if(pla == P_WHITE) {
-    if(!nodes[0]->hasProperty("PW"))
-      return "";
-    return nodes[0]->getSingleProperty("PW");
-  }
-  else {
-    ASSERT_UNREACHABLE;
-  }
+  checkNonEmpty(nodes);
+  const char* key = playerProperty(pla,"PB","PW");
+  return nodes[0]->hasProperty(key) ? nodes[0]->getSingleProperty(key) : "";
 }
 
 bool Sgf::hasRootProperty(const std::string& property) const {
@@ -746,15 +601,11 @@ bool Sgf::hasRootProperty(const std::string& property) const {
 std::string Sgf::getRootPropertyWithDefault(const std::string& property, const std::string& defaultRet) const {
   if(nodes.size() <= 0)
     return defaultRet;
-  if(!nodes[0]->hasProperty(property))
-    return defaultRet;
-  return nodes[0]->getSingleProperty(property);
+  return !nodes[0]->hasProperty(property) ? defaultRet : nodes[0]->getSingleProperty(property);
 }
 
 std::vector<std::string> Sgf::getRootProperties(const std::string& property) const {
-  if(nodes.size() <= 0)
-    return std::vector<std::string>();
-  return nodes[0]->getProperties(property);
+  return nodes.size() <= 0 ? std::vector<std::string>() : nodes[0]->getProperties(property);
 }
 
 void Sgf::addRootProperty(const std::string& key, const std::string& value) {
@@ -796,8 +647,7 @@ void Sgf::getMovesHelper(vector<Move>& moves, int xSize, int ySize, vector<Loc>*
     int64_t maxChildDepth = sgf->children[0]->depth();
     size_t maxIndex = 0;
     for(size_t i = 1; i<sgf->children.size(); i++) {
-      int64_t childDepth = sgf->children[i]->depth();
-      if(childDepth > maxChildDepth) {
+      if(int64_t childDepth = sgf->children[i]->depth(); childDepth > maxChildDepth) {
         maxChildDepth = childDepth;
         maxIndex = i;
       }
@@ -805,7 +655,6 @@ void Sgf::getMovesHelper(vector<Move>& moves, int xSize, int ySize, vector<Loc>*
     sgf = sgf->children[maxIndex].get();
   }
 }
-
 
 void Sgf::loadAllUniquePositions(
   std::set<Hash128>& uniqueHashes,
@@ -836,27 +685,9 @@ void Sgf::iterAllUniquePositions(
   const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f,
   bool tolerateIllegalMoves
 ) const {
-  XYSize size = getXYSize();
-  int xSize = size.x;
-  int ySize = size.y;
-
-  Board board(xSize,ySize);
-  Player nextPla = nodes.size() > 0 ? nodes[0]->getPLSpecifiedColor() : C_EMPTY;
-  if(nextPla == C_EMPTY)
-    nextPla = C_BLACK;
-  Rules rules = Rules::getTrompTaylorish();
-  rules.koRule = Rules::KO_SITUATIONAL;
-  rules.multiStoneSuicideLegal = true;
-  BoardHistory hist(board,nextPla,rules,0,BoardHistoryModes());
-
-  PositionSample sampleBuf;
-  std::vector<std::pair<int64_t,int64_t>> variationTraceNodesBranch;
-  bool isRoot = true;
-  bool requireUnique = true;
-  iterAllPositionsHelper(
-    board,hist,nextPla,rules,xSize,ySize,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,tolerateIllegalMoves,isRoot,fileName,rand,variationTraceNodesBranch,f
-  );
+  startPositionTraversal(uniqueHashes,true,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,rand,f,tolerateIllegalMoves);
 }
+
 void Sgf::iterAllPositions(
   bool flipIfPassOrWFirst,
   bool allowGameOver,
@@ -864,11 +695,18 @@ void Sgf::iterAllPositions(
   const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f,
   bool tolerateIllegalMoves
 ) const {
-  XYSize size = getXYSize();
-  int xSize = size.x;
-  int ySize = size.y;
+  std::set<Hash128> unused;
+  startPositionTraversal(unused,false,false,false,flipIfPassOrWFirst,allowGameOver,rand,f,tolerateIllegalMoves);
+}
 
-  Board board(xSize,ySize);
+void Sgf::startPositionTraversal(
+  std::set<Hash128>& uniqueHashes, bool requireUnique, bool hashComments, bool hashParent,
+  bool flipIfPassOrWFirst, bool allowGameOver, Rand* rand,
+  const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f, bool tolerateIllegalMoves
+) const {
+  XYSize size = getXYSize();
+
+  Board board(size.x,size.y);
   Player nextPla = nodes.size() > 0 ? nodes[0]->getPLSpecifiedColor() : C_EMPTY;
   if(nextPla == C_EMPTY)
     nextPla = C_BLACK;
@@ -879,13 +717,9 @@ void Sgf::iterAllPositions(
 
   PositionSample sampleBuf;
   std::vector<std::pair<int64_t,int64_t>> variationTraceNodesBranch;
-  std::set<Hash128> uniqueHashes;
-  bool isRoot = true;
-  bool requireUnique = false;
-  bool hashComments = false;
-  bool hashParent = false;
   iterAllPositionsHelper(
-    board,hist,nextPla,rules,xSize,ySize,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,tolerateIllegalMoves,isRoot,fileName,rand,variationTraceNodesBranch,f
+    board,hist,nextPla,rules,size.x,size.y,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,
+    flipIfPassOrWFirst,allowGameOver,tolerateIllegalMoves,/*isRoot=*/true,fileName,rand,variationTraceNodesBranch,f
   );
 }
 
@@ -955,15 +789,13 @@ void Sgf::iterAllPositionsHelper(
         }
         if(tolerateIllegalMoves) {
           // Apply the setup faithfully, then simultaneously remove any zero-liberty stones, warning if any were removed.
-          int numRemoved = board.setStonesTolerant(buf);
-          if(numRemoved > 0) {
+          if(int numRemoved = board.setStonesTolerant(buf); numRemoved > 0) {
             cerr << "WARNING: Removed " << numRemoved << " zero-liberty stone(s) from illegal setup in " << rootFileName
                  << " SGF trace (branches 0-indexed): " << buildTrace(i) << endl;
           }
         }
         else {
-          bool suc = board.setStonesFailIfNoLibs(buf);
-          if(!suc) {
+          if(!board.setStonesFailIfNoLibs(buf)) {
             throw StringError(
               "Illegal placements in " + rootFileName + " SGF trace (branches 0-indexed): " + buildTrace(i)
             );
@@ -1073,8 +905,7 @@ void Sgf::iterAllPositionsHelper(
       bool suc = hist.makeBoardMoveTolerant(board,moveLoc,movePla);
       testAssert(suc);
       (void)suc;
-      if(hist.moveHistory.size() > 0x3FFFFFFF)
-        throw StringError("too many moves in sgf");
+      StringError::raiseIf(hist.moveHistory.size() > 0x3FFFFFFF, "too many moves in sgf");
       nextPla = getOpp(movePla);
 
       // Any move that isn't fully legal under the rules in force interrupts history like a setup node would,
@@ -1085,7 +916,6 @@ void Sgf::iterAllPositionsHelper(
       samplePositionHelper(board,hist,nextPla,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,comments,f);
     }
   }
-
 
   std::vector<size_t> permutation(children.size());
   for(size_t i = 0; i<children.size(); i++)
@@ -1122,15 +952,11 @@ void Sgf::PositionSample::writePosOfHist(PositionSample& sampleBuf, const BoardH
       break;
     turnsAgoToSnap++;
   }
-  if(hist.moveHistory.size() > 0x3FFFFFFF)
-    throw StringError("hist has too many moves");
+  StringError::raiseIf(hist.moveHistory.size() > 0x3FFFFFFF, "hist has too many moves");
   int64_t startTurnIdx = (int64_t)hist.moveHistory.size() - turnsAgoToSnap;
 
   sampleBuf.board = hist.getRecentBoard(turnsAgoToSnap);
-  if(startTurnIdx < hist.moveHistory.size())
-    sampleBuf.nextPla = hist.moveHistory[startTurnIdx].pla;
-  else
-    sampleBuf.nextPla = nextPla;
+  sampleBuf.nextPla = startTurnIdx < hist.moveHistory.size() ? hist.moveHistory[startTurnIdx].pla : nextPla;
   sampleBuf.moves.clear();
   for(int64_t i = startTurnIdx; i<(int64_t)hist.moveHistory.size(); i++)
     sampleBuf.moves.push_back(hist.moveHistory[i]);
@@ -1289,8 +1115,7 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
     sample.nextPla = PlayerIO::parsePlayer(data["nextPla"].get<string>());
     vector<string> moveLocs = data["moveLocs"].get<vector<string>>();
     vector<string> movePlas = data["movePlas"].get<vector<string>>();
-    if(moveLocs.size() != movePlas.size())
-      throw StringError("moveLocs.size() != movePlas.size()");
+    StringError::raiseIf(moveLocs.size() != movePlas.size(), "moveLocs.size() != movePlas.size()");
     for(size_t i = 0; i<moveLocs.size(); i++) {
       Loc moveLoc = Location::ofString(moveLocs[i],sample.board);
       Player movePla = PlayerIO::parsePlayer(movePlas[i]);
@@ -1328,8 +1153,7 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
     if(data.find("encorePhase") != data.end() && !data["encorePhase"].is_null()) {
       sample.encorePhase = -1;
       if(data["encorePhase"].is_number_integer()) {
-        int64_t encorePhase = data["encorePhase"].get<int64_t>();
-        if(encorePhase >= 0 && encorePhase <= 2)
+        if(int64_t encorePhase = data["encorePhase"].get<int64_t>(); encorePhase >= 0 && encorePhase <= 2)
           sample.encorePhase = (int)encorePhase;
       }
     }
@@ -1350,16 +1174,12 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
 Sgf::PositionSample Sgf::PositionSample::getColorFlipped() const {
   Sgf::PositionSample other = *this;
   Board newBoard(other.board.x_size,other.board.y_size);
-  for(int y = 0; y < other.board.y_size; y++) {
-    for(int x = 0; x < other.board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,other.board.x_size);
-      if(other.board.colors[loc] == C_BLACK || other.board.colors[loc] == C_WHITE) {
-        bool suc = newBoard.setStoneFailIfNoLibs(loc, getOpp(other.board.colors[loc]));
-        if(!suc)
-          throw StringError("Color-flipped position from SGF has a stone with no liberties");
-      }
+  Location::forEachPoint(other.board.x_size,other.board.y_size,[&](int, int, Loc loc) {
+    if(other.board.colors[loc] == C_BLACK || other.board.colors[loc] == C_WHITE) {
+      if(!newBoard.setStoneFailIfNoLibs(loc, getOpp(other.board.colors[loc])))
+        throw StringError("Color-flipped position from SGF has a stone with no liberties");
     }
-  }
+  });
   other.board = newBoard;
   other.nextPla = getOpp(other.nextPla);
   for(int i = 0; i<other.moves.size(); i++)
@@ -1463,33 +1283,14 @@ int64_t Sgf::PositionSample::getCurrentTurnNumber() const {
 }
 
 bool Sgf::PositionSample::isEqualForTesting(const Sgf::PositionSample& other, bool checkNumCaptures, bool checkSimpleKo) const {
-  if(!board.isEqualForTesting(other.board,checkNumCaptures,checkSimpleKo))
-    return false;
-  if(nextPla != other.nextPla)
-    return false;
-  if(moves.size() != other.moves.size())
-    return false;
-  for(size_t i = 0; i<moves.size(); i++) {
-    if(moves[i].pla != other.moves[i].pla)
-      return false;
-    if(moves[i].loc != other.moves[i].loc)
-      return false;
-  }
-  if(initialTurnNumber != other.initialTurnNumber)
-    return false;
-  if(hintLoc != other.hintLoc)
-    return false;
-  if(weight != other.weight)
-    return false;
-  if(rules != other.rules)
-    return false;
-  if(encorePhase != other.encorePhase)
-    return false;
-  if(exactStart != other.exactStart)
-    return false;
-  return true;
+  return board.isEqualForTesting(other.board,checkNumCaptures,checkSimpleKo) &&
+    nextPla == other.nextPla &&
+    std::equal(moves.begin(),moves.end(),other.moves.begin(),other.moves.end(),
+               [](Move a, Move b) { return a.pla == b.pla && a.loc == b.loc; }) &&
+    initialTurnNumber == other.initialTurnNumber && hintLoc == other.hintLoc &&
+    weight == other.weight && rules == other.rules && encorePhase == other.encorePhase &&
+    exactStart == other.exactStart;
 }
-
 
 //PARSING---------------------------------------------------------------------
 
@@ -1506,8 +1307,7 @@ static void sgfFail(const char* msg, const string& str, size_t entryPos, size_t 
   sgfFail(string(msg),str,entryPos,pos);
 }
 
-static void consume(const string& str, size_t& pos, size_t& newPos) {
-  (void)str;
+static void consume(const string& /*str*/, size_t& pos, size_t& newPos) {
   pos = newPos;
   //cout << "CHAR: " << str[newPos-1] << endl;
 }
@@ -1626,8 +1426,7 @@ static std::unique_ptr<SgfNode> maybeParseNode(const string& str, size_t& pos) {
 
   std::unique_ptr<SgfNode> node = std::make_unique<SgfNode>();
   while(true) {
-    bool suc = maybeParseProperty(node,str,pos);
-    if(!suc)
+    if(!maybeParseProperty(node,str,pos))
       break;
   }
   return node;
@@ -1726,20 +1525,16 @@ static std::unique_ptr<Sgf> maybeParseSgf(const string& str, size_t& pos) {
       }
     }
 
-    for(int y = 0; y<board.y_size; y++) {
-      for(int x = 0; x<board.x_size; x++) {
-        Loc loc = Location::getLoc(x,y,board.x_size);
-        if(board.colors[loc] == C_BLACK) {
-          ostringstream out;
-          writeSgfLoc(out, Location::getLoc(x,y,board.x_size), board.x_size, board.y_size);
-          rootSgf->addRootProperty("AB",out.str());
-        }
+    Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc loc) {
+      if(board.colors[loc] == C_BLACK) {
+        ostringstream out;
+        writeSgfLoc(out, Location::getLoc(x,y,board.x_size), board.x_size, board.y_size);
+        rootSgf->addRootProperty("AB",out.str());
       }
-    }
+    });
   }
   return rootSgf;
 }
-
 
 std::unique_ptr<Sgf> Sgf::parse(const string& str) {
   size_t pos = 0;
@@ -1790,7 +1585,6 @@ vector<std::unique_ptr<Sgf>> Sgf::loadSgfsFile(const string& file) {
   return sgfs;
 }
 
-
 vector<std::unique_ptr<Sgf>> Sgf::loadSgfsFiles(const vector<string>& files) {
   vector<std::unique_ptr<Sgf>> sgfs;
   for(int i = 0; i<files.size(); i++) {
@@ -1832,18 +1626,8 @@ std::vector<std::unique_ptr<Sgf>> Sgf::loadSgfOrSgfsLogAndIgnoreErrors(const str
   }
 }
 
-
-
 CompactSgf::CompactSgf(const Sgf& sgf)
   :fileName(sgf.fileName),
-   rootNode(),
-   placements(),
-   moves(),
-   passForKoLocs(),
-   xSize(),
-   ySize(),
-   depth(),
-   sgfWinner(),
    hash(sgf.hash)
 {
   XYSize size = sgf.getXYSize();
@@ -1862,14 +1646,6 @@ CompactSgf::CompactSgf(const Sgf& sgf)
 
 CompactSgf::CompactSgf(Sgf&& sgf)
   :fileName(std::move(sgf.fileName)),
-   rootNode(),
-   placements(),
-   moves(),
-   passForKoLocs(),
-   xSize(),
-   ySize(),
-   depth(),
-   sgfWinner(),
    hash(sgf.hash)
 {
   XYSize size = sgf.getXYSize();
@@ -1887,9 +1663,7 @@ CompactSgf::CompactSgf(Sgf&& sgf)
   sgfWinner = rootNode.getSgfWinner();
 }
 
-CompactSgf::~CompactSgf() {
-}
-
+CompactSgf::~CompactSgf() = default;
 
 std::unique_ptr<CompactSgf> CompactSgf::parse(const string& str) {
   std::unique_ptr<Sgf> sgf = Sgf::parse(str);
@@ -1917,10 +1691,6 @@ vector<std::unique_ptr<CompactSgf>> CompactSgf::loadFiles(const vector<string>& 
   return sgfs;
 }
 
-bool CompactSgf::hasRules() const {
-  return rootNode.hasProperty("RU");
-}
-
 Rules CompactSgf::getRulesOrFail() const {
   Rules rules = rootNode.getRulesFromRUTagOrFail();
   rules.komi = rootNode.getKomiOrFail();
@@ -1929,10 +1699,7 @@ Rules CompactSgf::getRulesOrFail() const {
 
 Rules CompactSgf::getRulesOrFailAllowUnspecified(const Rules& defaultRules) const {
   Rules rules;
-  if(!hasRules())
-    rules = defaultRules;
-  else
-    rules = rootNode.getRulesFromRUTagOrFail();
+  rules = !hasRules() ? defaultRules : rootNode.getRulesFromRUTagOrFail();
 
   if(rootNode.hasProperty("KM"))
     rules.komi = rootNode.getKomiOrFail();
@@ -1986,7 +1753,6 @@ Rules CompactSgf::getRulesOrWarn(const Rules& defaultRules, const std::function<
   return rules;
 }
 
-
 int CompactSgf::getBeganInEncorePhase() const {
   if(!rootNode.hasProperty("C"))
     return 0;
@@ -2017,10 +1783,7 @@ void CompactSgf::setupInitialBoardAndHist(
       else
         allBlack = false;
     }
-    if(hasBlack && allBlack)
-      nextPla = P_WHITE;
-    else
-      nextPla = P_BLACK;
+    nextPla = (hasBlack && allBlack) ? P_WHITE : P_BLACK;
   }
 
   // Override with the actual color of the move, if it exists
@@ -2028,8 +1791,7 @@ void CompactSgf::setupInitialBoardAndHist(
     nextPla = moves[0].pla;
 
   board = Board(xSize,ySize);
-  bool suc = board.setStonesFailIfNoLibs(placements);
-  if(!suc)
+  if(!board.setStonesFailIfNoLibs(placements))
     throw StringError("setupInitialBoardAndHist: initial board position contains invalid stones or zero-liberty stones");
   //The cleanup phases exist only under territory scoring. If the caller chose other rules, start in the main phase.
   int encorePhase = (useBeganInEncorePhase && initialRules.scoringRule == Rules::SCORING_TERRITORY) ? getBeganInEncorePhase() : 0;
@@ -2071,16 +1833,14 @@ void CompactSgf::playMovesTolerant(Board& board, Player& nextPla, BoardHistory& 
 
   for(int64_t i = 0; i<turnIdx; i++) {
     Loc loc = getReplayLoc(board,hist,i);
-    bool suc = hist.makeBoardMoveTolerant(board,loc,moves[i].pla,preventEncore);
-    if(!suc)
+    if(!hist.makeBoardMoveTolerant(board,loc,moves[i].pla,preventEncore))
       throw StringError("Illegal move in " + fileName + " turn " + Global::int64ToString(i) + " move " + Location::toString(loc, board.x_size, board.y_size));
     nextPla = getOpp(moves[i].pla);
   }
 }
 
 void CompactSgf::setupBoardAndHistAssumeLegal(const Rules& initialRules, Board& board, Player& nextPla, BoardHistory& hist, int64_t turnIdx, const BoardHistoryModes& modes) const {
-  const bool useBeganInEncorePhase = true;
-  setupInitialBoardAndHist(initialRules, board, nextPla, hist, modes, useBeganInEncorePhase);
+  setupInitialBoardAndHist(initialRules, board, nextPla, hist, modes, /*useBeganInEncorePhase=*/true);
   playMovesAssumeLegal(board, nextPla, hist, turnIdx);
 }
 
@@ -2088,7 +1848,6 @@ void CompactSgf::setupBoardAndHistTolerant(const Rules& initialRules, Board& boa
   setupInitialBoardAndHist(initialRules, board, nextPla, hist, modes, !preventEncore);
   playMovesTolerant(board, nextPla, hist, turnIdx, preventEncore);
 }
-
 
 void WriteSgf::printGameResult(ostream& out, const BoardHistory& hist)
 {
@@ -2175,7 +1934,6 @@ void WriteSgf::writeSgf(
   );
 }
 
-
 void WriteSgf::writeSgf(
   ostream& out, const string& bName, const string& wName,
   const BoardHistory& endHist,
@@ -2225,36 +1983,30 @@ static void writeSgfHelper(
   WriteSgf::printGameResult(out,endHist,overrideFinishedWhiteScore);
 
   bool hasAB = false;
-  for(int y = 0; y<ySize; y++) {
-    for(int x = 0; x<xSize; x++) {
-      Loc loc = Location::getLoc(x,y,xSize);
-      if(initialBoard.colors[loc] == C_BLACK) {
-        if(!hasAB) {
-          out << "AB";
-          hasAB = true;
-        }
-        out << "[";
-        writeSgfLoc(out,loc,xSize,ySize);
-        out << "]";
+  Location::forEachPoint(xSize,ySize,[&](int, int, Loc loc) {
+    if(initialBoard.colors[loc] == C_BLACK) {
+      if(!hasAB) {
+        out << "AB";
+        hasAB = true;
       }
+      out << "[";
+      writeSgfLoc(out,loc,xSize,ySize);
+      out << "]";
     }
-  }
+  });
 
   bool hasAW = false;
-  for(int y = 0; y<ySize; y++) {
-    for(int x = 0; x<xSize; x++) {
-      Loc loc = Location::getLoc(x,y,xSize);
-      if(initialBoard.colors[loc] == C_WHITE) {
-        if(!hasAW) {
-          out << "AW";
-          hasAW = true;
-        }
-        out << "[";
-        writeSgfLoc(out,loc,xSize,ySize);
-        out << "]";
+  Location::forEachPoint(xSize,ySize,[&](int, int, Loc loc) {
+    if(initialBoard.colors[loc] == C_WHITE) {
+      if(!hasAW) {
+        out << "AW";
+        hasAW = true;
       }
+      out << "[";
+      writeSgfLoc(out,loc,xSize,ySize);
+      out << "]";
     }
-  }
+  });
 
   //Readers take the first player from the first move, or if there are no moves, assume white if the setup stones
   //are all black and black otherwise. Record it explicitly only when that would be wrong.

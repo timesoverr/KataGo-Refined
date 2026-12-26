@@ -152,8 +152,7 @@ double FancyMath::binaryCrossEntropy(double predProb, double targetProb, double 
 #define APPROX_EQ(x,y,tolerance) testApproxEq((x),(y),(tolerance), #x, #y, __FILE__, __LINE__)
 static void testApproxEq(double x, double y, double tolerance, const char* msgX, const char* msgY, const char *file, int line) {
 
-  double maxDiff = tolerance * std::max(std::fabs(x),std::max(std::fabs(y),1.0));
-  if(std::fabs(x-y) <= maxDiff)
+  if(double maxDiff = tolerance * std::max(std::fabs(x),std::max(std::fabs(y),1.0)); std::fabs(x-y) <= maxDiff)
     return;
   Global::fatalError(
     std::string("Failed approx equal: ") + std::string(msgX) + " " + std::string(msgY) + "\n" +

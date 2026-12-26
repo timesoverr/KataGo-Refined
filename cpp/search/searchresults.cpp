@@ -6,6 +6,7 @@
 #include "../search/search.h"
 
 #include <cinttypes>
+#include <utility>
 
 #include "../core/test.h"
 #include "../program/playutils.h"
@@ -29,8 +30,7 @@ bool Search::getPlaySelectionValues(
     playSelectionValues.clear();
     return false;
   }
-  const bool allowDirectPolicyMoves = true;
-  return getPlaySelectionValues(*rootNode, locs, playSelectionValues, NULL, scaleMaxToAtLeast, allowDirectPolicyMoves);
+  return getPlaySelectionValues(*rootNode, locs, playSelectionValues, NULL, scaleMaxToAtLeast, /*allowDirectPolicyMoves=*/true);
 }
 
 bool Search::getPlaySelectionValues(
@@ -43,8 +43,7 @@ bool Search::getPlaySelectionValues(
       retVisitCounts->clear();
     return false;
   }
-  const bool allowDirectPolicyMoves = true;
-  return getPlaySelectionValues(*rootNode, locs, playSelectionValues, retVisitCounts, scaleMaxToAtLeast, allowDirectPolicyMoves);
+  return getPlaySelectionValues(*rootNode, locs, playSelectionValues, retVisitCounts, scaleMaxToAtLeast, /*allowDirectPolicyMoves=*/true);
 }
 
 bool Search::getPlaySelectionValues(
@@ -233,8 +232,7 @@ bool Search::getPlaySelectionValues(
 
           //That factor, squared, is the number of "weight" more that we should pretend we have, for
           //the purpose of selection, since normally stdev is proportional to 1/weight^2.
-          double lbound = radiusFactor * radiusFactor * playSelectionValues[i];
-          if(lbound > adjustedWeight)
+          if(double lbound = radiusFactor * radiusFactor * playSelectionValues[i]; lbound > adjustedWeight)
             adjustedWeight = lbound;
         }
       }
@@ -248,8 +246,7 @@ bool Search::getPlaySelectionValues(
     const std::vector<int>& avoidMoveUntilByLoc = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
     if(avoidMoveUntilByLoc.size() > 0) {
       testAssert(avoidMoveUntilByLoc.size() >= Board::MAX_ARR_SIZE);
-      int untilDepth = avoidMoveUntilByLoc[moveLoc];
-      if(untilDepth > 0)
+      if(int untilDepth = avoidMoveUntilByLoc[moveLoc]; untilDepth > 0)
         return false;
     }
     return true;
@@ -341,8 +338,7 @@ bool Search::getPlaySelectionValues(
         for(int movePos = 0; movePos<policySize; movePos++) {
           Loc moveLoc = NNPos::posToLoc(movePos,rootBoard.x_size,rootBoard.y_size,nnXLen,nnYLen);
           double humanProb = humanProbs[movePos];
-          const bool obeyAllowedRootMove = true;
-          if(!isOkayRawPolicyMoveAtRoot(moveLoc,humanProb,obeyAllowedRootMove))
+          if(const bool obeyAllowedRootMove = true; !isOkayRawPolicyMoveAtRoot(moveLoc,humanProb,obeyAllowedRootMove))
             continue;
           if(contains(locsSet,moveLoc))
             continue;
@@ -451,11 +447,8 @@ bool Search::getRootValues(ReportedSearchValues& values) const {
 
 ReportedSearchValues Search::getRootValuesRequireSuccess() const {
   ReportedSearchValues values;
-  if(rootNode == NULL)
-    throw StringError("Bug? Bot search root was null");
-  bool success = getNodeValues(rootNode,values);
-  if(!success)
-    throw StringError("Bug? Bot search returned no root values");
+  StringError::raiseIf(rootNode == NULL, "Bug? Bot search root was null");
+  StringError::raiseIf(!getNodeValues(rootNode,values), "Bug? Bot search returned no root values");
   return values;
 }
 
@@ -467,11 +460,8 @@ bool Search::getRootRawNNValues(ReportedSearchValues& values) const {
 
 ReportedSearchValues Search::getRootRawNNValuesRequireSuccess() const {
   ReportedSearchValues values;
-  if(rootNode == NULL)
-    throw StringError("Bug? Bot search root was null");
-  bool success = getNodeRawNNValues(*rootNode,values);
-  if(!success)
-    throw StringError("Bug? Bot search returned no root values");
+  StringError::raiseIf(rootNode == NULL, "Bug? Bot search root was null");
+  StringError::raiseIf(!getNodeRawNNValues(*rootNode,values), "Bug? Bot search returned no root values");
   return values;
 }
 
@@ -563,8 +553,7 @@ const SearchNode* Search::getChildForMove(const SearchNode* node, Loc moveLoc) c
     const SearchNode* child = childPointer.getIfAllocated();
     if(child == NULL)
       break;
-    Loc childMoveLoc = childPointer.getMoveLocRelaxed();
-    if(moveLoc == childMoveLoc)
+    if(Loc childMoveLoc = childPointer.getMoveLocRelaxed(); moveLoc == childMoveLoc)
       return child;
   }
   return NULL;
@@ -576,8 +565,7 @@ Loc Search::getChosenMoveLoc() {
 
   vector<Loc> locs;
   vector<double> playSelectionValues;
-  bool suc = getPlaySelectionValues(locs,playSelectionValues,0.0);
-  if(!suc)
+  if(!getPlaySelectionValues(locs,playSelectionValues,0.0))
     return Board::NULL_LOC;
 
   testAssert(locs.size() == playSelectionValues.size());
@@ -617,8 +605,7 @@ bool Search::getPolicy(const SearchNode* node, float policyProbs[NNPos::MAX_NN_P
 double Search::getPolicySurprise() const {
   double surprise = 0.0;
   double searchEntropy = 0.0;
-  double policyEntropy = 0.0;
-  if(getPolicySurpriseAndEntropy(surprise,searchEntropy,policyEntropy))
+  if(double policyEntropy = 0.0; getPolicySurpriseAndEntropy(surprise,searchEntropy,policyEntropy))
     return surprise;
   return 0.0;
 }
@@ -662,8 +649,7 @@ bool Search::getPolicySurpriseAndEntropy(double& surpriseRet, double& searchEntr
   for(size_t i = 0; i < playSelectionValues.size(); i++) {
     int pos = getPos(locs[i]);
     double policy = std::max((double)policyProbsFromNNBuf[pos],1e-100);
-    double target = playSelectionValues[i] / sumPlaySelectionValues;
-    if(target > 1e-100) {
+    if(double target = playSelectionValues[i] / sumPlaySelectionValues; target > 1e-100) {
       double logTarget = log(target);
       double logPolicy = log(policy);
       surprise += target * (logTarget - logPolicy);
@@ -673,8 +659,7 @@ bool Search::getPolicySurpriseAndEntropy(double& surpriseRet, double& searchEntr
 
   double policyEntropy = 0.0;
   for(int pos = 0; pos<NNPos::MAX_NN_POLICY_SIZE; pos++) {
-    double policy = policyProbsFromNNBuf[pos];
-    if(policy > 1e-100) {
+    if(double policy = policyProbsFromNNBuf[pos]; policy > 1e-100) {
       policyEntropy += -policy * log(policy);
     }
   }
@@ -796,9 +781,7 @@ void Search::appendPVForMove(
     return;
 
   for(int depth = 0; depth < maxDepth; depth++) {
-    const bool allowDirectPolicyMoves = true;
-    bool success = getPlaySelectionValues(*node, scratchLocs, scratchValues, NULL, 1.0, allowDirectPolicyMoves);
-    if(!success)
+    if(!getPlaySelectionValues(*node, scratchLocs, scratchValues, NULL, 1.0, /*allowDirectPolicyMoves=*/true))
       return;
 
     double maxSelectionValue = POLICY_ILLEGAL_SELECTION_VALUE;
@@ -1118,11 +1101,9 @@ void Search::getAnalysisData(
         policyProbsBuf[i] = std::max(1e-30, (double)policyProbs[getPos(statsBuf[i].prevMoveLoc)]);
       totalChildWeight = pruneNoiseWeight(statsBuf, numChildren, totalChildWeight, policyProbsBuf);
     }
-    double amountToSubtract = 0.0;
-    double amountToPrune = 0.0;
     downweightBadChildrenAndNormalizeWeight(
       numChildren, totalChildWeight, totalChildWeight,
-      amountToSubtract, amountToPrune, statsBuf
+      /*amountToSubtract=*/0.0, /*amountToPrune=*/0.0, statsBuf
     );
     for(int i = 0; i<numChildren; i++)
       buf[i].weightFactor = statsBuf[i].weightAdjusted;
@@ -1167,8 +1148,7 @@ void Search::getAnalysisData(
   if(duplicateForSymmetries && searchParams.rootSymmetryPruning && rootSymmetries.size() > 1) {
     vector<AnalysisData> newBuf;
     std::set<Loc> isDone;
-    for(int i = 0; i<buf.size(); i++) {
-      const AnalysisData& data = buf[i];
+    for(const AnalysisData& data: buf) {
       for(int symmetry : rootSymmetries) {
         Loc symMove = SymmetryHelpers::getSymLoc(data.move, rootBoard, symmetry);
         if(contains(isDone,symMove))
@@ -1354,8 +1334,7 @@ void Search::printTreeHelper(
   }
 
   vector<AnalysisData> analysisData;
-  bool duplicateForSymmetries = false;
-  getAnalysisData(node,analysisData,0,true,options.maxPVDepth_,duplicateForSymmetries);
+  getAnalysisData(node,analysisData,0,true,options.maxPVDepth_,/*duplicateForSymmetries=*/false);
 
   int numChildren = (int)analysisData.size();
 
@@ -1442,6 +1421,89 @@ std::pair<double,double> Search::getShallowAverageShorttermWLAndScoreError(const
   return std::make_pair(wlError,scoreError);
 }
 
+// Snapshot the edge counters in the same order for the error and sharp-score
+// estimates. A node may still be expanding, so stop at the first empty slot.
+std::vector<MoreNodeStats> Search::reportChildWeights(
+  const SearchNode* node, ConstSearchNodeChildrenReference children,
+  const NNOutput* nnOutput, double* policyProbsBuf
+) const {
+  vector<MoreNodeStats> stats;
+  const int capacity = children.getCapacity();
+  for(int i = 0; i<capacity; i++) {
+    const SearchChildPointer& edge = children[i];
+    const SearchNode* child = edge.getIfAllocated();
+    if(child == nullptr)
+      break;
+    const int64_t visits = edge.getEdgeVisits();
+    const Loc move = edge.getMoveLocRelaxed();
+    auto& row = stats.emplace_back();
+    row.stats = NodeStats(child->stats);
+    row.selfUtility = node->nextPla == P_WHITE ? row.stats.utilityAvg : -row.stats.utilityAvg;
+    row.weightAdjusted = row.stats.getChildWeight(visits);
+    row.prevMoveLoc = move;
+  }
+  const int count = (int)stats.size();
+  double total = 0.0;
+  for(const auto& row: stats)
+    total += row.weightAdjusted;
+  if(searchParams.useNoisePruning) {
+    const float* policy = nnOutput->getPolicyProbsMaybeNoised();
+    for(int i = 0; i<count; i++)
+      policyProbsBuf[i] = std::max(1e-30,(double)policy[getPos(stats[i].prevMoveLoc)]);
+    total = pruneNoiseWeight(stats,count,total,policyProbsBuf);
+  }
+  downweightBadChildrenAndNormalizeWeight(count,total,total,0.0,0.0,stats);
+  return stats;
+}
+
+namespace {
+struct ReportWeight {
+  double value;
+  bool count = true;
+};
+
+// The raw total determines how much to defer to the children. Redistribute
+// that fraction linearly for errors, quadratically for ownership, and cubically
+// for sharp score. Keep the multiplication and division order unchanged.
+template<int Power, class WeightAt, class Visit>
+double distributeReportWeight(
+  ConstSearchNodeChildrenReference children, int count, double desired, double parent,
+  WeightAt weightAt, Visit accept
+) {
+  static_assert(Power >= 1 && Power <= 3);
+  auto relative = [](double w) {
+    if constexpr(Power == 3) return w*w*w;
+    if constexpr(Power == 2) return w*w;
+    return w;
+  };
+  double total = 0.0;
+  double relativeTotal = 0.0;
+  for(int i = 0; i<count; i++) {
+    const ReportWeight w = weightAt(i);
+    if(w.count) {
+      relativeTotal += relative(w.value);
+      total += w.value;
+    }
+  }
+  parent = std::max(parent,1e-10);
+  const double fromChildren = desired * total / (total+parent);
+  double self = desired * parent / (total+parent);
+  if(fromChildren <= 0.0 || relativeTotal <= 0.0)
+    return self + fromChildren;
+
+  // Retain unclaimed weight at the parent when a child cannot contribute.
+  for(int i = 0; i<count; i++) {
+    const SearchNode* child = children[i].getIfAllocated();
+    assert(child != nullptr);
+    const double share = relative(weightAt(i).value) / relativeTotal * fromChildren;
+    if(!accept(child,share))
+      self += share;
+  }
+  return self;
+}
+}
+
+
 void Search::getShallowAverageShorttermWLAndScoreErrorHelper(
   const SearchNode* node,
   std::unordered_set<const SearchNode*>& graphPath,
@@ -1459,98 +1521,25 @@ void Search::getShallowAverageShorttermWLAndScoreErrorHelper(
     return;
   }
 
-  if(desiredProp < minProp) {
-    // We don't track the average errors on nodes, so just use the error of this node's raw nn output.
+  if(desiredProp < minProp || !graphPath.insert(node).second) {
+    // A small branch or graph cycle uses the direct neural estimate.
     wlError += desiredProp * nnOutput->shorttermWinlossError;
     scoreError += desiredProp * nnOutput->shorttermScoreError;
     return;
   }
 
-  std::pair<std::unordered_set<const SearchNode*>::iterator,bool> result = graphPath.insert(node);
-  // No insertion, node was already there, this means we hit a cycle in the graph
-  if(!result.second) {
-    //Just treat it as base case and immediately terminate.
-    wlError += desiredProp * nnOutput->shorttermWinlossError;
-    scoreError += desiredProp * nnOutput->shorttermScoreError;
-    return;
-  }
-
-  ConstSearchNodeChildrenReference children = node->getChildren();
-  int childrenCapacity = children.getCapacity();
-
-  vector<MoreNodeStats> statsBuf;
-  for(int i = 0; i<childrenCapacity; i++) {
-    const SearchChildPointer& childPointer = children[i];
-    const SearchNode* child = childPointer.getIfAllocated();
-    if(child == NULL)
-      break;
-    int64_t edgeVisits = childPointer.getEdgeVisits();
-    Loc moveLoc = childPointer.getMoveLocRelaxed();
-    MoreNodeStats stats;
-    stats.stats = NodeStats(child->stats);
-    stats.selfUtility = node->nextPla == P_WHITE ? stats.stats.utilityAvg : -stats.stats.utilityAvg;
-    stats.weightAdjusted = stats.stats.getChildWeight(edgeVisits);
-    stats.prevMoveLoc = moveLoc;
-    statsBuf.push_back(stats);
-  }
-  int numChildren = (int)statsBuf.size();
-
-  // Find all children and compute weighting of the children based on their values
-  {
-    double totalChildWeight = 0.0;
-    for(int i = 0; i<numChildren; i++) {
-      totalChildWeight += statsBuf[i].weightAdjusted;
-    }
-    const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
-    if(searchParams.useNoisePruning) {
-      for(int i = 0; i<numChildren; i++)
-        policyProbsBuf[i] = std::max(1e-30, (double)policyProbs[getPos(statsBuf[i].prevMoveLoc)]);
-      totalChildWeight = pruneNoiseWeight(statsBuf, numChildren, totalChildWeight, policyProbsBuf);
-    }
-    double amountToSubtract = 0.0;
-    double amountToPrune = 0.0;
-    downweightBadChildrenAndNormalizeWeight(
-      numChildren, totalChildWeight, totalChildWeight,
-      amountToSubtract, amountToPrune, statsBuf
-    );
-  }
-
-  //What we actually weight the children by for averaging
-  double relativeChildrenWeightSum = 0.0;
-  //What the weights of the children sum to from the search.
-  double childrenWeightSum = 0;
-  for(int i = 0; i<numChildren; i++) {
-    double childWeight = statsBuf[i].weightAdjusted;
-    relativeChildrenWeightSum += childWeight;
-    childrenWeightSum += childWeight;
-  }
-  double parentNNWeight = computeWeightFromNNOutput(nnOutput);
-  parentNNWeight = std::max(parentNNWeight,1e-10);
-  double desiredPropFromChildren = desiredProp * childrenWeightSum / (childrenWeightSum + parentNNWeight);
-  double selfProp = desiredProp * parentNNWeight / (childrenWeightSum + parentNNWeight);
-
-  // In multithreading we may sometimes have children but with no weight at all yet, in that case just use parent alone.
-  if(desiredPropFromChildren <= 0.0 || relativeChildrenWeightSum <= 0.0) {
-    selfProp += desiredPropFromChildren;
-  }
-  else {
-
-    for(int i = 0; i<numChildren; i++) {
-      const SearchNode* child = children[i].getIfAllocated();
-      assert(child != NULL);
-      double childWeight = statsBuf[i].weightAdjusted;
-      double desiredPropFromChild = childWeight / relativeChildrenWeightSum * desiredPropFromChildren;
-      getShallowAverageShorttermWLAndScoreErrorHelper(child,graphPath,policyProbsBuf,minProp,desiredPropFromChild,wlError,scoreError);
-    }
-  }
-
+  const auto children = node->getChildren();
+  const auto stats = reportChildWeights(node,children,nnOutput,policyProbsBuf);
+  const double self = distributeReportWeight<1>(
+    children,(int)stats.size(),desiredProp,computeWeightFromNNOutput(nnOutput),
+    [&](int i) { return ReportWeight{stats[i].weightAdjusted}; },
+    [&](const SearchNode* child, double share) {
+      getShallowAverageShorttermWLAndScoreErrorHelper(child,graphPath,policyProbsBuf,minProp,share,wlError,scoreError);
+      return true;
+    });
   graphPath.erase(node);
-
-  // Also add in the direct evaluation of this node.
-  {
-    wlError += selfProp * nnOutput->shorttermWinlossError;
-    scoreError += selfProp * nnOutput->shorttermScoreError;
-  }
+  wlError += self * nnOutput->shorttermWinlossError;
+  scoreError += self * nnOutput->shorttermScoreError;
 }
 
 bool Search::getSharpScore(const SearchNode* node, double& ret) const {
@@ -1595,52 +1584,14 @@ bool Search::getSharpScore(const SearchNode* node, double& ret) const {
     return false;
   }
 
-  int numChildren = (int)playSelectionValues.size();
-
-  ConstSearchNodeChildrenReference children = node->getChildren();
-
-  //What we actually weight the children by for averaging sharp score, sharper than the plain weight.
-  double relativeChildrenWeightSum = 0.0;
-  //What the weights of the children sum to from the search.
-  double childrenWeightSum = 0;
-  for(int i = 0; i<numChildren; i++) {
-    double childWeight = playSelectionValues[i];
-    relativeChildrenWeightSum += childWeight * childWeight * childWeight;
-    childrenWeightSum += childWeight;
-  }
-  double parentNNWeight = computeWeightFromNNOutput(nnOutput);
-  parentNNWeight = std::max(parentNNWeight,1e-10);
-  double desiredPropFromChildren = desiredProp * childrenWeightSum / (childrenWeightSum + parentNNWeight);
-  double selfProp = desiredProp * parentNNWeight / (childrenWeightSum + parentNNWeight);
-
-  // In multithreading we may sometimes have children but with no weight at all yet, in that case just use parent alone.
-  if(desiredPropFromChildren <= 0.0 || relativeChildrenWeightSum <= 0.0) {
-    selfProp += desiredPropFromChildren;
-  }
-  else {
-
-    graphPath.insert(node);
-
-    for(int i = 0; i<numChildren; i++) {
-      const SearchNode* child = children[i].getIfAllocated();
-      assert(child != NULL);
-      double childWeight = playSelectionValues[i];
-      double desiredPropFromChild = childWeight * childWeight * childWeight / relativeChildrenWeightSum * desiredPropFromChildren;
-      bool accumulated = getSharpScoreHelper(child,graphPath,policyProbsBuf,minProp,desiredPropFromChild,ret);
-      if(!accumulated)
-        selfProp += desiredPropFromChild;
-    }
-
-    graphPath.erase(node);
-
-  }
-
-  // Also add in the direct evaluation of this node.
-  {
-    double scoreMean = (double)nnOutput->whiteScoreMean;
-    // cout << "Accumulating " << scoreMean << " " << selfProp << endl;
-    ret += scoreMean * selfProp;
-  }
+  graphPath.insert(node);
+  const double self = distributeReportWeight<3>(
+    node->getChildren(),(int)playSelectionValues.size(),desiredProp,computeWeightFromNNOutput(nnOutput),
+    [&](int i) { return ReportWeight{playSelectionValues[i]}; },
+    [&](const SearchNode* child, double share) {
+      return getSharpScoreHelper(child,graphPath,policyProbsBuf,minProp,share,ret);
+    });
+  ret += (double)nnOutput->whiteScoreMean * self;
   return true;
 }
 
@@ -1663,112 +1614,28 @@ bool Search::getSharpScoreHelper(
     return true;
   }
 
-  ConstSearchNodeChildrenReference children = node->getChildren();
-  int childrenCapacity = children.getCapacity();
-
-  if(childrenCapacity <= 0) {
-    double scoreMean = (double)nnOutput->whiteScoreMean;
-    // cout << "Accumulating " << scoreMean << " " << desiredProp << endl;
-    ret += scoreMean * desiredProp;
+  const auto children = node->getChildren();
+  if(children.getCapacity() <= 0 || !graphPath.insert(node).second) {
+    ret += (double)nnOutput->whiteScoreMean * desiredProp;
     return true;
   }
 
-  std::pair<std::unordered_set<const SearchNode*>::iterator,bool> result = graphPath.insert(node);
-  // No insertion, node was already there, this means we hit a cycle in the graph
-  if(!result.second) {
-    // Just treat it as base case and immediately terminate.
-    double scoreMean = (double)nnOutput->whiteScoreMean;
-    // cout << "Accumulating " << scoreMean << " " << desiredProp << endl;
-    ret += scoreMean * desiredProp;
-    return true;
-  }
-
-  vector<MoreNodeStats> statsBuf;
-  for(int i = 0; i<childrenCapacity; i++) {
-    const SearchChildPointer& childPointer = children[i];
-    const SearchNode* child = childPointer.getIfAllocated();
-    if(child == NULL)
-      break;
-    int64_t edgeVisits = childPointer.getEdgeVisits();
-    Loc moveLoc = childPointer.getMoveLocRelaxed();
-    MoreNodeStats stats;
-    stats.stats = NodeStats(child->stats);
-    stats.selfUtility = node->nextPla == P_WHITE ? stats.stats.utilityAvg : -stats.stats.utilityAvg;
-    stats.weightAdjusted = stats.stats.getChildWeight(edgeVisits);
-    stats.prevMoveLoc = moveLoc;
-    statsBuf.push_back(stats);
-  }
-  int numChildren = (int)statsBuf.size();
-
-  //Find all children and compute weighting of the children based on their values
-  {
-    double totalChildWeight = 0.0;
-    for(int i = 0; i<numChildren; i++) {
-      totalChildWeight += statsBuf[i].weightAdjusted;
-    }
-    const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
-    if(searchParams.useNoisePruning) {
-      for(int i = 0; i<numChildren; i++)
-        policyProbsBuf[i] = std::max(1e-30, (double)policyProbs[getPos(statsBuf[i].prevMoveLoc)]);
-      totalChildWeight = pruneNoiseWeight(statsBuf, numChildren, totalChildWeight, policyProbsBuf);
-    }
-    double amountToSubtract = 0.0;
-    double amountToPrune = 0.0;
-    downweightBadChildrenAndNormalizeWeight(
-      numChildren, totalChildWeight, totalChildWeight,
-      amountToSubtract, amountToPrune, statsBuf
-    );
-  }
-
-  // What we actually weight the children by for averaging sharp score, sharper than the plain weight.
-  double relativeChildrenWeightSum = 0.0;
-  // What the weights of the children sum to from the search.
-  double childrenWeightSum = 0;
-  for(int i = 0; i<numChildren; i++) {
-    if(statsBuf[i].stats.visits <= 0)
-      continue;
-    double childWeight = statsBuf[i].weightAdjusted;
-    relativeChildrenWeightSum += childWeight * childWeight * childWeight;
-    childrenWeightSum += childWeight;
-  }
-  double parentNNWeight = computeWeightFromNNOutput(nnOutput);
-  parentNNWeight = std::max(parentNNWeight,1e-10);
-  double desiredPropFromChildren = desiredProp * childrenWeightSum / (childrenWeightSum + parentNNWeight);
-  double selfProp = desiredProp * parentNNWeight / (childrenWeightSum + parentNNWeight);
-
-  // In multithreading we may sometimes have children but with no weight at all yet, in that case just use parent alone.
-  if(desiredPropFromChildren <= 0.0 || relativeChildrenWeightSum <= 0.0) {
-    selfProp += desiredPropFromChildren;
-  }
-  else {
-
-    for(int i = 0; i<numChildren; i++) {
-      const SearchNode* child = children[i].getIfAllocated();
-      assert(child != NULL);
-      double childWeight = statsBuf[i].weightAdjusted;
-      double desiredPropFromChild = childWeight * childWeight * childWeight / relativeChildrenWeightSum * desiredPropFromChildren;
-      bool accumulated = getSharpScoreHelper(child,graphPath,policyProbsBuf,minProp,desiredPropFromChild,ret);
-      if(!accumulated)
-        selfProp += desiredPropFromChild;
-    }
-  }
-
+  const auto stats = reportChildWeights(node,children,nnOutput,policyProbsBuf);
+  const double self = distributeReportWeight<3>(
+    children,(int)stats.size(),desiredProp,computeWeightFromNNOutput(nnOutput),
+    [&](int i) { return ReportWeight{stats[i].weightAdjusted,stats[i].stats.visits > 0}; },
+    [&](const SearchNode* child, double share) {
+      return getSharpScoreHelper(child,graphPath,policyProbsBuf,minProp,share,ret);
+    });
   graphPath.erase(node);
-
-  // Also add in the direct evaluation of this node.
-  {
-    double scoreMean = (double)nnOutput->whiteScoreMean;
-    // cout << "Accumulating " << scoreMean << " " << selfProp << endl;
-    ret += scoreMean * selfProp;
-  }
+  ret += (double)nnOutput->whiteScoreMean * self;
   return true;
 }
 
 vector<double> Search::getAverageTreeOwnership(const SearchNode* node) const {
   if(node == NULL)
     node = rootNode;
-  if(!alwaysIncludeOwnerMap)
-    throw StringError("Called Search::getAverageTreeOwnership when alwaysIncludeOwnerMap is false");
+  StringError::raiseIf(!alwaysIncludeOwnerMap, "Called Search::getAverageTreeOwnership when alwaysIncludeOwnerMap is false");
   vector<double> vec(nnXLen*nnYLen,0.0);
   auto accumulate = [&vec,this](const float* ownership, double selfProp){
     for (int pos = 0; pos < nnXLen*nnYLen; pos++)
@@ -1811,7 +1678,7 @@ std::pair<vector<double>,vector<double>> Search::getAverageAndStandardDeviationT
     const double avg = average[pos];
     stdev[pos] = sqrt(max(stdev[pos] - avg * avg, 0.0));
   }
-  return std::make_pair(average, stdev);
+  return {std::move(average), std::move(stdev)};
 }
 
 // Returns true if anything was accumulated, false otherwise.
@@ -1908,43 +1775,14 @@ double Search::traverseTreeForOwnershipChildren(
     numChildren += 1;
   }
 
-  // What we actually weight the children by for averaging ownership, sharper than the plain weight.
-  double relativeChildrenWeightSum = 0.0;
-  // What the weights of the children sum to from the search.
-  double childrenWeightSum = 0;
-  for(int i = 0; i<numChildren; i++) {
-    double childWeight = childWeightBuf[i];
-    relativeChildrenWeightSum += (double)childWeight * childWeight;
-    childrenWeightSum += childWeight;
-  }
-
-  // Just in case
-  parentNNWeight = std::max(parentNNWeight,1e-10);
-  double desiredPropFromChildren = desiredProp * childrenWeightSum / (childrenWeightSum + parentNNWeight);
-  double selfProp = desiredProp * parentNNWeight / (childrenWeightSum + parentNNWeight);
-
-  // Recurse
-  // In multithreading we may sometimes have children but with no weight at all yet, in that case just use parent alone.
-  if(desiredPropFromChildren <= 0.0 || relativeChildrenWeightSum <= 0.0) {
-    selfProp += desiredPropFromChildren;
-  }
-  else {
-    for(int i = 0; i<numChildren; i++) {
-      double childWeight = childWeightBuf[i];
-      const SearchNode* child = children[i].getIfAllocated();
-      assert(child != NULL);
-      double desiredPropFromChild = (double)childWeight * childWeight / relativeChildrenWeightSum * desiredPropFromChildren;
-      if(desiredPropFromChild < pruneProp)
-        selfProp += desiredPropFromChild;
-      else {
-        bool accumulated = traverseTreeForOwnership(minProp,pruneProp,desiredPropFromChild,child,graphPath,accumulate);
-        if(!accumulated)
-          selfProp += desiredPropFromChild;
-      }
-    }
-  }
-
-  return selfProp;
+  return distributeReportWeight<2>(
+    children,numChildren,desiredProp,parentNNWeight,
+    [&](int i) { return ReportWeight{childWeightBuf[i]}; },
+    [&](const SearchNode* child, double share) {
+      if(share < pruneProp)
+        return false;
+      return traverseTreeForOwnership(minProp,pruneProp,share,child,graphPath,accumulate);
+    });
 }
 
 //Returns a board-sized vector indexed y*x_size+x, unlike the overload without perspective, which is indexed by NNPos::xyToPos.
@@ -1957,23 +1795,21 @@ std::vector<double> Search::getAverageTreeOwnership(
   const Board& board = rootBoard;
   vector<double> ownershipToOutput(board.y_size * board.x_size, 0.0);
 
-  for(int y = 0; y < board.y_size; y++) {
-    for(int x = 0; x < board.x_size; x++) {
-      int pos = NNPos::xyToPos(x, y, nnXLen);
-      Loc symLoc = SymmetryHelpers::getSymLoc(x, y, board, symmetry);
-      int symPos = Location::getY(symLoc, board.x_size) * board.x_size + Location::getX(symLoc, board.x_size);
-      assert(symPos >= 0 && symPos < board.y_size * board.x_size);
+  Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc) {
+    int pos = NNPos::xyToPos(x, y, nnXLen);
+    Loc symLoc = SymmetryHelpers::getSymLoc(x, y, board, symmetry);
+    int symPos = Location::getY(symLoc, board.x_size) * board.x_size + Location::getX(symLoc, board.x_size);
+    assert(symPos >= 0 && symPos < board.y_size * board.x_size);
 
-      double o;
-      if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK))
-        o = -ownership[pos];
-      else
-        o = ownership[pos];
-      // Round to 10^-6 to limit the size of output.
-      // No guarantees that the serializer actually outputs something of this length rather than longer due to float wonkiness, but it should usually be true.
-      ownershipToOutput[symPos] = Global::roundStatic(o, 1000000.0);
-    }
-  }
+    double o;
+    if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK))
+      o = -ownership[pos];
+    else
+      o = ownership[pos];
+    // Round to 10^-6 to limit the size of output.
+    // No guarantees that the serializer actually outputs something of this length rather than longer due to float wonkiness, but it should usually be true.
+    ownershipToOutput[symPos] = Global::roundStatic(o, 1000000.0);
+  });
   return ownershipToOutput;
 }
 
@@ -1989,25 +1825,23 @@ std::pair<std::vector<double>,std::vector<double>> Search::getAverageAndStandard
   vector<double> ownershipToOutput(board.y_size * board.x_size, 0.0);
   vector<double> ownershipStdevToOutput(board.y_size * board.x_size, 0.0);
 
-  for(int y = 0; y < board.y_size; y++) {
-    for(int x = 0; x < board.x_size; x++) {
-      int pos = NNPos::xyToPos(x, y, nnXLen);
-      Loc symLoc = SymmetryHelpers::getSymLoc(x, y, board, symmetry);
-      int symPos = Location::getY(symLoc, board.x_size) * board.x_size + Location::getX(symLoc, board.x_size);
-      assert(symPos >= 0 && symPos < board.y_size * board.x_size);
+  Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc) {
+    int pos = NNPos::xyToPos(x, y, nnXLen);
+    Loc symLoc = SymmetryHelpers::getSymLoc(x, y, board, symmetry);
+    int symPos = Location::getY(symLoc, board.x_size) * board.x_size + Location::getX(symLoc, board.x_size);
+    assert(symPos >= 0 && symPos < board.y_size * board.x_size);
 
-      double o;
-      if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK))
-        o = -ownership[pos];
-      else
-        o = ownership[pos];
-      // Round to 10^-6 to limit the size of output.
-      // No guarantees that the serializer actually outputs something of this length rather than longer due to float wonkiness, but it should usually be true.
-      ownershipToOutput[symPos] = Global::roundStatic(o, 1000000.0);
-      ownershipStdevToOutput[symPos] = Global::roundStatic(ownershipStdev[pos], 1000000.0);
-    }
-  }
-  return std::make_pair(ownershipToOutput, ownershipStdevToOutput);
+    double o;
+    if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK))
+      o = -ownership[pos];
+    else
+      o = ownership[pos];
+    // Round to 10^-6 to limit the size of output.
+    // No guarantees that the serializer actually outputs something of this length rather than longer due to float wonkiness, but it should usually be true.
+    ownershipToOutput[symPos] = Global::roundStatic(o, 1000000.0);
+    ownershipStdevToOutput[symPos] = Global::roundStatic(ownershipStdev[pos], 1000000.0);
+  });
+  return {std::move(ownershipToOutput), std::move(ownershipStdevToOutput)};
 }
 
 
@@ -2030,8 +1864,7 @@ bool Search::getAnalysisJson(
 
   const Board& board = rootBoard;
   const BoardHistory& hist = rootHistory;
-  bool duplicateForSymmetries = true;
-  getAnalysisData(buf, minMoves, false, analysisPVLen, duplicateForSymmetries);
+  getAnalysisData(buf, minMoves, false, analysisPVLen, /*duplicateForSymmetries=*/true);
 
   const NNOutput* nnOutput = NULL;
   const NNOutput* humanOutput = NULL;
@@ -2040,10 +1873,20 @@ bool Search::getAnalysisJson(
     humanOutput = rootNode->getHumanOutput();
   }
 
+  auto writeOwnership = [&](json& dest, const SearchNode* node, int symmetry, bool mean, bool stdev) {
+    if(stdev) {
+      const auto values = getAverageAndStandardDeviationTreeOwnership(perspective,node,symmetry);
+      if(mean)
+        dest["ownership"] = values.first;
+      dest["ownershipStdev"] = values.second;
+    }
+    else if(mean)
+      dest["ownership"] = getAverageTreeOwnership(perspective,node,symmetry);
+  };
+
   // Stats for all the individual moves
   json moveInfos = json::array();
-  for(int i = 0; i < buf.size(); i++) {
-    const AnalysisData& data = buf[i];
+  for(const AnalysisData& data: buf) {
     double winrate = 0.5 * (1.0 + data.winLossValue);
     double utility = data.utility;
     double lcb = PlayUtils::getHackedLCBForWinrate(this, data, rootPla);
@@ -2085,49 +1928,34 @@ bool Search::getAnalysisJson(
     moveInfo["edgeWeight"] = Global::roundDynamic(data.weightSum,OUTPUT_PRECISION);
     moveInfo["playSelectionValue"] = Global::roundDynamic(data.playSelectionValue,OUTPUT_PRECISION);
 
+    const int pvLen = data.getPVLenForDisplay(board,hist,rootPla,preventEncore);
     json pv = json::array();
-    int pvLen =
-      (preventEncore && data.pvContainsPass()) ? data.getPVLenUpToPhaseEnd(board, hist, rootPla) : (int)data.pv.size();
     for(int j = 0; j < pvLen; j++)
       pv.push_back(Location::toString(data.pv[j], board));
-    moveInfo["pv"] = pv;
+    moveInfo["pv"] = std::move(pv);
 
     if(includePVVisits) {
       testAssert(data.pvVisits.size() >= pvLen);
-      json pvVisits = json::array();
-      for(int j = 0; j < pvLen; j++)
-        pvVisits.push_back(data.pvVisits[j]);
-      moveInfo["pvVisits"] = pvVisits;
-
       testAssert(data.pvEdgeVisits.size() >= pvLen);
-      json pvEdgeVisits = json::array();
-      for(int j = 0; j < pvLen; j++)
-        pvEdgeVisits.push_back(data.pvEdgeVisits[j]);
-      moveInfo["pvEdgeVisits"] = pvEdgeVisits;
+      json visits = json::array();
+      json edges = json::array();
+      for(int j = 0; j < pvLen; j++) {
+        visits.push_back(data.pvVisits[j]);
+        edges.push_back(data.pvEdgeVisits[j]);
+      }
+      moveInfo["pvVisits"] = std::move(visits);
+      moveInfo["pvEdgeVisits"] = std::move(edges);
     }
 
-    if(includeMovesOwnership && includeMovesOwnershipStdev) {
-      std::pair<std::vector<double>,std::vector<double>> ownershipAndStdev = getAverageAndStandardDeviationTreeOwnership(perspective, data.node, data.symmetry);
-      moveInfo["ownership"] = json(ownershipAndStdev.first);
-      moveInfo["ownershipStdev"] = json(ownershipAndStdev.second);
-    }
-    else if(includeMovesOwnershipStdev) {
-      std::pair<std::vector<double>,std::vector<double>> ownershipAndStdev = getAverageAndStandardDeviationTreeOwnership(perspective, data.node, data.symmetry);
-      moveInfo["ownershipStdev"] = json(ownershipAndStdev.second);
-    }
-    else if(includeMovesOwnership) {
-      moveInfo["ownership"] = json(getAverageTreeOwnership(perspective, data.node, data.symmetry));
-    }
-
-    moveInfos.push_back(moveInfo);
+    writeOwnership(moveInfo,data.node,data.symmetry,includeMovesOwnership,includeMovesOwnershipStdev);
+    moveInfos.push_back(std::move(moveInfo));
   }
-  ret["moveInfos"] = moveInfos;
+  ret["moveInfos"] = std::move(moveInfos);
 
   // Stats for root position
   {
     ReportedSearchValues rootVals;
-    bool suc = getPrunedRootValues(rootVals);
-    if(!suc)
+    if(!getPrunedRootValues(rootVals))
       return false;
 
     double winloss = rootVals.winLossValue;
@@ -2183,61 +2011,30 @@ bool Search::getAnalysisJson(
     rootInfo["symHash"] = Global::uint64ToHexString(symHash.hash1) + Global::uint64ToHexString(symHash.hash0);
     rootInfo["currentPlayer"] = PlayerIO::playerToStringShort(rootPla);
 
-    ret["rootInfo"] = rootInfo;
+    ret["rootInfo"] = std::move(rootInfo);
   }
 
-  // Raw policy prior
+  // Raw policy prior. Keep pass as the last entry for both networks.
   if(includePolicy) {
-    {
-      float policyProbs[NNPos::MAX_NN_POLICY_SIZE];
-      bool suc = getPolicy(policyProbs);
-      if(!suc)
-        return false;
+    auto policyToJson = [&](const float* probs) {
       json policy = json::array();
-      for(int y = 0; y < board.y_size; y++) {
-        for(int x = 0; x < board.x_size; x++) {
-          int pos = NNPos::xyToPos(x, y, nnXLen);
-          policy.push_back(Global::roundDynamic(policyProbs[pos],OUTPUT_PRECISION));
-        }
-      }
-
+      Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc) {
+        int pos = NNPos::xyToPos(x, y, nnXLen);
+        policy.push_back(Global::roundDynamic(probs[pos],OUTPUT_PRECISION));
+      });
       int passPos = NNPos::locToPos(Board::PASS_LOC, board.x_size, nnXLen, nnYLen);
-      policy.push_back(Global::roundDynamic(policyProbs[passPos],OUTPUT_PRECISION));
-      ret["policy"] = policy;
-    }
-
-    if(humanOutput != NULL) {
-      const float* policyProbs = humanOutput->getPolicyProbsMaybeNoised();
-      json policy = json::array();
-      for(int y = 0; y < board.y_size; y++) {
-        for(int x = 0; x < board.x_size; x++) {
-          int pos = NNPos::xyToPos(x, y, nnXLen);
-          policy.push_back(Global::roundDynamic(policyProbs[pos],OUTPUT_PRECISION));
-        }
-      }
-      int passPos = NNPos::locToPos(Board::PASS_LOC, board.x_size, nnXLen, nnYLen);
-      policy.push_back(Global::roundDynamic(policyProbs[passPos],OUTPUT_PRECISION));
-      ret["humanPolicy"] = policy;
-    }
+      policy.push_back(Global::roundDynamic(probs[passPos],OUTPUT_PRECISION));
+      return policy;
+    };
+    float policyProbs[NNPos::MAX_NN_POLICY_SIZE];
+    if(!getPolicy(policyProbs))
+      return false;
+    ret["policy"] = policyToJson(policyProbs);
+    if(humanOutput != NULL)
+      ret["humanPolicy"] = policyToJson(humanOutput->getPolicyProbsMaybeNoised());
   }
 
-  // Average tree ownership
-  if(includeOwnership && includeOwnershipStdev) {
-    int symmetry = 0;
-    std::pair<std::vector<double>,std::vector<double>> ownershipAndStdev = getAverageAndStandardDeviationTreeOwnership(perspective, rootNode, symmetry);
-    ret["ownership"] = json(ownershipAndStdev.first);
-    ret["ownershipStdev"] = json(ownershipAndStdev.second);
-  }
-  else if(includeOwnershipStdev) {
-    int symmetry = 0;
-    std::pair<std::vector<double>,std::vector<double>> ownershipAndStdev = getAverageAndStandardDeviationTreeOwnership(perspective, rootNode, symmetry);
-    ret["ownershipStdev"] = json(ownershipAndStdev.second);
-  }
-  else if(includeOwnership) {
-    int symmetry = 0;
-    ret["ownership"] = json(getAverageTreeOwnership(perspective, rootNode, symmetry));
-  }
-
+  writeOwnership(ret,rootNode,0,includeOwnership,includeOwnershipStdev);
   return true;
 }
 

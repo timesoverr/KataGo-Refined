@@ -168,26 +168,24 @@ class KataHelpOutput : public TCLAP::StdOutput
 
 KataGoCommandLine::KataGoCommandLine(const string& message)
   :TCLAP::CmdLine(message, ' ', Version::getKataGoVersionFullInfo(),true),
-   modelFileArg(NULL),
-   humanModelFileArg(NULL),
-   configFileArg(NULL),
-   overrideConfigArg(NULL),
    defaultConfigFileName(),
    numBuiltInArgs((int)_argList.size()),
-   helpOutput(NULL)
+   helpOutput(std::make_unique<KataHelpOutput>(numBuiltInArgs,-1))
 {
-  helpOutput = new KataHelpOutput(numBuiltInArgs, -1);
-  setOutput(helpOutput);
+  setOutput(helpOutput.get());
 }
 
-KataGoCommandLine::~KataGoCommandLine() {
-  delete modelFileArg;
-  delete humanModelFileArg;
-  delete configFileArg;
-  delete overrideConfigArg;
-  delete helpOutput;
+KataGoCommandLine::~KataGoCommandLine() = default;
+
+void KataGoCommandLine::bindSwitch(bool& dest, const string& key, const string& help, bool initial) {
+  bindOption(dest,std::make_shared<TCLAP::SwitchArg>("",key,help,initial));
 }
 
+void KataGoCommandLine::bindStrings(
+  vector<string>& dest, const string& key, const string& help, bool required, const string& type
+) {
+  bindOption(dest,std::make_shared<TCLAP::MultiArg<string>>("",key,help,required,type));
+}
 
 string KataGoCommandLine::defaultGtpConfigFileName() {
   return "default_gtp.cfg";
@@ -196,7 +194,9 @@ string KataGoCommandLine::defaultGtpConfigFileName() {
 void KataGoCommandLine::parseArgs(const vector<string>& args) {
   vector<string> mutableCopy = args;
   // Call the underlying tclap parse(vector<string>&);
-  return parse(mutableCopy);
+  parse(mutableCopy);
+  for(const auto& assign: bindings)
+    assign();
 }
 
 void KataGoCommandLine::setShortUsageArgLimit() {
@@ -211,16 +211,15 @@ void KataGoCommandLine::addModelFileArg() {
   //need to check. Also it's more robust if we don't attempt any filesystem access (which could fail)
   //before we've even constructed the command arguments and help.
   string defaultPath = "";
-  modelFileArg = new TCLAP::ValueArg<string>("","model",helpDesc,required,defaultPath,"FILE");
+  modelFileArg = std::make_unique<TCLAP::ValueArg<string>>("","model",helpDesc,required,defaultPath,"FILE");
   this->add(*modelFileArg);
 }
 
 void KataGoCommandLine::addHumanModelFileArg() {
   testAssert(humanModelFileArg == NULL);
   string helpDesc = "Human SL neural net model file";
-  bool required = false;
   string defaultPath = "";
-  humanModelFileArg = new TCLAP::ValueArg<string>("","human-model",helpDesc,required,defaultPath,"FILE");
+  humanModelFileArg = std::make_unique<TCLAP::ValueArg<string>>("","human-model",helpDesc,/*required=*/false,defaultPath,"FILE");
   this->add(*humanModelFileArg);
 }
 
@@ -246,13 +245,13 @@ void KataGoCommandLine::addConfigFileArg(const string& defaultCfgFileName, const
   }
   //We don't apply the default directly here, but rather in getConfig(). It's more robust if we don't attempt any
   //filesystem access (which could fail) before we've even constructed the command arguments and help.
-  configFileArg = new TCLAP::MultiArg<string>("","config",helpDesc,required,"FILE");
+  configFileArg = std::make_unique<TCLAP::MultiArg<string>>("","config",helpDesc,required,"FILE");
   this->add(*configFileArg);
 }
 
 void KataGoCommandLine::addOverrideConfigArg() {
   testAssert(overrideConfigArg == NULL);
-  overrideConfigArg = new TCLAP::MultiArg<string>(
+  overrideConfigArg = std::make_unique<TCLAP::MultiArg<string>>(
     "","override-config","Override config parameters. Format: \"key=value, key=value,...\"",false,"KEYVALUEPAIRS"
   );
   this->add(*overrideConfigArg);

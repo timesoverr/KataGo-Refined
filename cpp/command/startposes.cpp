@@ -17,18 +17,31 @@
 #include "../main.h"
 
 #include <chrono>
-#include <csignal>
+#include "../command/stopsignals.h"
 
 using namespace std;
 
-static std::atomic<bool> sigReceived(false);
-static std::atomic<bool> shouldStop(false);
-static void signalHandler(int signal)
-{
-  if(signal == SIGINT || signal == SIGTERM) {
-    sigReceived.store(true);
-    shouldStop.store(true);
+// Sampling and data mining both stop at a broken move sequence. Tolerant
+// replay distinguishes ko-rule differences from other illegal moves for logging.
+static bool advanceSample(
+  Board& board, BoardHistory& hist, Player& nextPla, Move move, int turn,
+  bool allowGameOver, bool preventEncore, Logger& logger, const string& fileName
+) {
+  if(!allowGameOver && (hist.isGameFinished || hist.encorePhase > 0))
+    return false;
+  if(move.pla != nextPla && turn > 0) {
+    logger.write("Ending SGF " + fileName + " early due to non-alternating players on turn " + Global::intToString(turn));
+    return false;
   }
+  if(!hist.isLegal(board,move.loc,move.pla)) {
+    if(!hist.makeBoardMoveTolerant(board,move.loc,move.pla,preventEncore))
+      logger.write("Illegal move in " + fileName + " turn " + Global::intToString(turn) +
+                   " move " + Location::toString(move.loc,board.x_size,board.y_size));
+    return false;
+  }
+  hist.makeBoardMoveAssumeLegal(board,move.loc,move.pla,nullptr,preventEncore);
+  nextPla = getOpp(move.pla);
+  return true;
 }
 
 static void handleStartAnnotations(Sgf& rootSgf) {
@@ -121,140 +134,62 @@ int MainCmds::samplesgfs(const vector<string>& args) {
 
   bool forTesting;
 
-  try {
+  {
     KataGoCommandLine cmd("Search for suprising good moves in sgfs");
 
-    TCLAP::MultiArg<string> sgfArg("","sgf","Sgf file",false,"SGF");
-    TCLAP::MultiArg<string> sgfDirArg("","sgfdir","Directory of sgf files",false,"DIR");
-    TCLAP::MultiArg<string> sgfsDirArg("","sgfsdir","Directory of sgfs files",false,"DIR");
-    TCLAP::ValueArg<string> outDirArg("","outdir","Directory to write results",true,string(),"DIR");
-    TCLAP::MultiArg<string> excludeHashesArg("","exclude-hashes","Specify a list of hashes to filter out, one per line in a txt file",false,"FILEOF(HASH,HASH)");
-    TCLAP::ValueArg<double> sampleProbArg("","sample-prob","Probability to sample each position",true,0.0,"PROB");
-    TCLAP::ValueArg<double> sampleWeightArg("","sample-weight","",false,1.0,"Weight");
-    TCLAP::ValueArg<double> forceSampleWeightArg("","force-sample-weight","",false,5.0,"Weight");
-    TCLAP::ValueArg<double> turnWeightLambdaArg("","turn-weight-lambda","Adjust weight for writing down each position",true,0.0,"LAMBDA");
-    TCLAP::ValueArg<double> minWeightArg("","min-weight","",false,0.0,"Weight");
     TCLAP::ValueArg<string> maxDepthArg("","max-depth","Max depth allowed for sgf",false,"100000000","INT");
     TCLAP::ValueArg<string> maxNodeCountArg("","max-node-count","Max node count allowed for sgf",false,"100000000","INT");
     TCLAP::ValueArg<string> maxBranchCountArg("","max-branch-count","Max branch count allowed for sgf",false,"100000000","INT");
-    TCLAP::ValueArg<double> minTurnNumberBoardAreaPropArg("","min-turn-number-board-area-prop","Only use turn number >= this board area",false,-1.0,"PROP");
-    TCLAP::ValueArg<double> maxTurnNumberBoardAreaPropArg("","max-turn-number-board-area-prop","Only use turn number <= this board area",false,10000.0,"PROP");
-    TCLAP::SwitchArg flipIfPassOrWFirstArg("","flip-if-pass","Try to heuristically find cases where an sgf passes to simulate white<->black");
-    TCLAP::ValueArg<double> afterPassFactorArg("","after-pass-factor","Scale down weight of positions following a pass",false, 1.0, "FACTOR");
-    TCLAP::SwitchArg allowGameOverArg("","allow-game-over","Allow sampling game over positions in sgf");
-    TCLAP::SwitchArg hashCommentsArg("","hash-comments","Hash comments in sgf");
-    TCLAP::ValueArg<double> trainingWeightArg("","training-weight","Scale the loss function weight from data from games that originate from this position",false,1.0,"WEIGHT");
-    TCLAP::ValueArg<int> verbosityArg("","verbosity","Print more stuff",false,0,"INT");
-    TCLAP::SwitchArg tolerateIllegalMovesArg("","tolerate-illegal-moves","Tolerate illegal moves");
 
-    TCLAP::ValueArg<string> valueFluctuationModelFileArg("","value-fluctuation-model","Upweight positions prior to value fluctuations",false,string(),"MODELFILE");
-    TCLAP::ValueArg<double> valueFluctuationTurnScaleArg("","value-fluctuation-turn-scale","How much prior on average",false,1.0,"AVGTURNS");
-    TCLAP::ValueArg<double> valueFluctuationForwardTurnScaleArg("","value-fluctuation-forward-turn-scale","How much prior on average",false,1.0,"AVGTURNS");
-    TCLAP::ValueArg<double> valueFluctuationMaxWeightArg("","value-fluctuation-max-weight","",false,10.0,"MAXWEIGHT");
-    TCLAP::SwitchArg valueFluctuationMakeKomiFairArg("","value-fluctuation-make-komi-fair","");
-    TCLAP::ValueArg<double> valueFluctuationWeightBySurpriseArg("","value-fluctuation-weight-by-surprise","",false,0.0,"SCALE");
-    TCLAP::ValueArg<double> valueFluctuationWeightByCountArg("","value-fluctuation-weight-by-count","",false,1.0,"SCALE");
-    TCLAP::ValueArg<double> valueFluctuationWeightByUncertaintyArg("","value-fluctuation-weight-by-uncertainty","",false,0.0,"SCALE");
-    TCLAP::SwitchArg debugValueFluctuationArg("","debug-value-fluctuation","");
-    TCLAP::ValueArg<int> minMinRankArg("","min-min-rank","Require both players in a game to have rank at least this",false,Sgf::RANK_UNKNOWN,"INT");
-    TCLAP::ValueArg<int> minMinRatingArg("","min-min-rating","Require both players in a game to have rating at least this",false,-1000000000,"INT");
-    TCLAP::ValueArg<string> requiredPlayerNameArg("","required-player-name","Require player making the move to have this name",false,string(),"NAME");
-    TCLAP::ValueArg<int> maxHandicapArg("","max-handicap","Require no more than this big handicap in stones",false,100,"INT");
-    TCLAP::ValueArg<double> maxKomiArg("","max-komi","Require absolute value of game komi to be at most this",false,1000,"KOMI");
-
-    TCLAP::ValueArg<int> numThreadsArg("","num-threads","Number of threads to process",false,1,"INT");
-
-    TCLAP::SwitchArg forTestingArg("","for-testing","For testing");
-
-    cmd.add(sgfArg);
-    cmd.add(sgfDirArg);
-    cmd.add(sgfsDirArg);
-    cmd.add(outDirArg);
-    cmd.add(excludeHashesArg);
-    cmd.add(sampleProbArg);
-    cmd.add(sampleWeightArg);
-    cmd.add(forceSampleWeightArg);
-    cmd.add(turnWeightLambdaArg);
-    cmd.add(minWeightArg);
+    cmd.bindStrings(sgfFilesFromCmdline, "sgf","Sgf file",false,"SGF");
+    cmd.bindStrings(sgfDirs, "sgfdir","Directory of sgf files",false,"DIR");
+    cmd.bindStrings(sgfsDirs, "sgfsdir","Directory of sgfs files",false,"DIR");
+    cmd.bindValue(outDir, "outdir","Directory to write results",true,string(),"DIR");
+    cmd.bindStrings(excludeHashesFiles, "exclude-hashes","Specify a list of hashes to filter out, one per line in a txt file",false,"FILEOF(HASH,HASH)");
+    cmd.bindValue(sampleProb, "sample-prob","Probability to sample each position",true,0.0,"PROB");
+    cmd.bindValue(sampleWeight, "sample-weight","",false,1.0,"Weight");
+    cmd.bindValue(forceSampleWeight, "force-sample-weight","",false,5.0,"Weight");
+    cmd.bindValue(turnWeightLambda, "turn-weight-lambda","Adjust weight for writing down each position",true,0.0,"LAMBDA");
+    cmd.bindValue(minWeight, "min-weight","",false,0.0,"Weight");
     cmd.add(maxDepthArg);
     cmd.add(maxNodeCountArg);
     cmd.add(maxBranchCountArg);
-    cmd.add(minTurnNumberBoardAreaPropArg);
-    cmd.add(maxTurnNumberBoardAreaPropArg);
-    cmd.add(flipIfPassOrWFirstArg);
-    cmd.add(afterPassFactorArg);
-    cmd.add(allowGameOverArg);
-    cmd.add(hashCommentsArg);
-    cmd.add(trainingWeightArg);
-    cmd.add(verbosityArg);
-    cmd.add(tolerateIllegalMovesArg);
-    cmd.add(valueFluctuationModelFileArg);
-    cmd.add(valueFluctuationTurnScaleArg);
-    cmd.add(valueFluctuationForwardTurnScaleArg);
-    cmd.add(valueFluctuationMaxWeightArg);
-    cmd.add(valueFluctuationMakeKomiFairArg);
-    cmd.add(valueFluctuationWeightBySurpriseArg);
-    cmd.add(valueFluctuationWeightByCountArg);
-    cmd.add(valueFluctuationWeightByUncertaintyArg);
-    cmd.add(debugValueFluctuationArg);
-    cmd.add(minMinRankArg);
-    cmd.add(minMinRatingArg);
-    cmd.add(requiredPlayerNameArg);
-    cmd.add(maxHandicapArg);
-    cmd.add(maxKomiArg);
-    cmd.add(numThreadsArg);
-    cmd.add(forTestingArg);
+    cmd.bindValue(minTurnNumberBoardAreaProp, "min-turn-number-board-area-prop","Only use turn number >= this board area",false,-1.0,"PROP");
+    cmd.bindValue(maxTurnNumberBoardAreaProp, "max-turn-number-board-area-prop","Only use turn number <= this board area",false,10000.0,"PROP");
+    cmd.bindSwitch(flipIfPassOrWFirst, "flip-if-pass","Try to heuristically find cases where an sgf passes to simulate white<->black");
+    cmd.bindValue(afterPassFactor, "after-pass-factor","Scale down weight of positions following a pass",false, 1.0, "FACTOR");
+    cmd.bindSwitch(allowGameOver, "allow-game-over","Allow sampling game over positions in sgf");
+    cmd.bindSwitch(hashComments, "hash-comments","Hash comments in sgf");
+    cmd.bindValue(trainingWeight, "training-weight","Scale the loss function weight from data from games that originate from this position",false,1.0,"WEIGHT");
+    cmd.bindValue(verbosity, "verbosity","Print more stuff",false,0,"INT");
+    cmd.bindSwitch(tolerateIllegalMoves, "tolerate-illegal-moves","Tolerate illegal moves");
+    cmd.bindValue(valueFluctuationModelFile, "value-fluctuation-model","Upweight positions prior to value fluctuations",false,string(),"MODELFILE");
+    cmd.bindValue(valueFluctuationTurnScale, "value-fluctuation-turn-scale","How much prior on average",false,1.0,"AVGTURNS");
+    cmd.bindValue(valueFluctuationForwardTurnScale, "value-fluctuation-forward-turn-scale","How much prior on average",false,1.0,"AVGTURNS");
+    cmd.bindValue(valueFluctuationMaxWeight, "value-fluctuation-max-weight","",false,10.0,"MAXWEIGHT");
+    cmd.bindSwitch(valueFluctuationMakeKomiFair, "value-fluctuation-make-komi-fair","");
+    cmd.bindValue(valueFluctuationWeightBySurprise, "value-fluctuation-weight-by-surprise","",false,0.0,"SCALE");
+    cmd.bindValue(valueFluctuationWeightByCount, "value-fluctuation-weight-by-count","",false,1.0,"SCALE");
+    cmd.bindValue(valueFluctuationWeightByUncertainty, "value-fluctuation-weight-by-uncertainty","",false,0.0,"SCALE");
+    cmd.bindSwitch(debugValueFluctuation, "debug-value-fluctuation","");
+    cmd.bindValue(minMinRank, "min-min-rank","Require both players in a game to have rank at least this",false,Sgf::RANK_UNKNOWN,"INT");
+    cmd.bindValue(minMinRating, "min-min-rating","Require both players in a game to have rating at least this",false,-1000000000,"INT");
+    cmd.bindValue(requiredPlayerName, "required-player-name","Require player making the move to have this name",false,string(),"NAME");
+    cmd.bindValue(maxHandicap, "max-handicap","Require no more than this big handicap in stones",false,100,"INT");
+    cmd.bindValue(maxKomi, "max-komi","Require absolute value of game komi to be at most this",false,1000,"KOMI");
+    cmd.bindValue(numThreads, "num-threads","Number of threads to process",false,1,"INT");
+    cmd.bindSwitch(forTesting, "for-testing","For testing");
     cmd.parseArgs(args);
-    sgfFilesFromCmdline = sgfArg.getValue();
-    sgfDirs = sgfDirArg.getValue();
-    sgfsDirs = sgfsDirArg.getValue();
-    outDir = outDirArg.getValue();
-    excludeHashesFiles = excludeHashesArg.getValue();
-    sampleProb = sampleProbArg.getValue();
-    sampleWeight = sampleWeightArg.getValue();
-    minWeight = minWeightArg.getValue();
-    forceSampleWeight = forceSampleWeightArg.getValue();
-    turnWeightLambda = turnWeightLambdaArg.getValue();
     maxDepth = Global::stringToInt64(maxDepthArg.getValue());
     maxNodeCount = Global::stringToInt64(maxNodeCountArg.getValue());
     maxBranchCount = Global::stringToInt64(maxBranchCountArg.getValue());
-    minTurnNumberBoardAreaProp = minTurnNumberBoardAreaPropArg.getValue();
-    maxTurnNumberBoardAreaProp = maxTurnNumberBoardAreaPropArg.getValue();
-    flipIfPassOrWFirst = flipIfPassOrWFirstArg.getValue();
-    afterPassFactor = afterPassFactorArg.getValue();
-    allowGameOver = allowGameOverArg.getValue();
-    hashComments = hashCommentsArg.getValue();
-    trainingWeight = trainingWeightArg.getValue();
-    verbosity = verbosityArg.getValue();
-    tolerateIllegalMoves = tolerateIllegalMovesArg.getValue();
-    valueFluctuationModelFile = valueFluctuationModelFileArg.getValue();
-    valueFluctuationTurnScale = valueFluctuationTurnScaleArg.getValue();
-    valueFluctuationForwardTurnScale = valueFluctuationForwardTurnScaleArg.getValue();
-    valueFluctuationMaxWeight = valueFluctuationMaxWeightArg.getValue();
-    valueFluctuationMakeKomiFair = valueFluctuationMakeKomiFairArg.getValue();
-    valueFluctuationWeightBySurprise = valueFluctuationWeightBySurpriseArg.getValue();
-    valueFluctuationWeightByCount = valueFluctuationWeightByCountArg.getValue();
-    valueFluctuationWeightByUncertainty = valueFluctuationWeightByUncertaintyArg.getValue();
-    debugValueFluctuation = debugValueFluctuationArg.getValue();
-    minMinRank = minMinRankArg.getValue();
-    minMinRating = minMinRatingArg.getValue();
-    requiredPlayerName = requiredPlayerNameArg.getValue();
-    maxHandicap = maxHandicapArg.getValue();
-    maxKomi = maxKomiArg.getValue();
-    numThreads = numThreadsArg.getValue();
-    forTesting = forTestingArg.getValue();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   MakeDir::make(outDir);
 
   const bool logToStdout = true;
-  const bool logToStderr = false;
   const bool logTimeStamp = !forTesting;
-  Logger logger(nullptr, logToStdout, logToStderr, logTimeStamp);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, logTimeStamp);
   logger.addFile(outDir + "/" + "log.log");
   for(const string& arg: args)
     logger.write(string("Command: ") + arg);
@@ -291,15 +226,9 @@ int MainCmds::samplesgfs(const vector<string>& args) {
       cfg.overrideKey("nnRandSeed","forTesting");
 
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    valueFluctuationNNEval = Setup::initializeNNEvaluator(
-      valueFluctuationModelFile,valueFluctuationModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    valueFluctuationNNEval = Setup::LocalModelSetup{
+      cfg,logger,seedRand,numThreads,Setup::SETUP_FOR_ANALYSIS
+    }.load(valueFluctuationModelFile);
     logger.write("Loaded neural net");
   }
 
@@ -442,11 +371,10 @@ int MainCmds::samplesgfs(const vector<string>& args) {
       //Featurize per the model's own declaration (no user-level search params in this mode).
       //Like the other modes, which iterate positions with Sgf::iterAllUniquePositions, use sgfs only as a source of
       //ordinary positions, starting in the main phase even if the game began in a cleanup phase.
-      const bool useBeganInEncorePhase = false;
       compactSgf.setupInitialBoardAndHist(
         rules, board, nextPla, hist,
         BoardHistoryModes(valueFluctuationNNEval->modelPreferPassAliveUnderSuicideRules(), valueFluctuationNNEval->modelPreferExcludeTerritoryAdjacentToAtari()),
-        useBeganInEncorePhase
+        /*useBeganInEncorePhase=*/false
       );
 
       if(valueFluctuationMakeKomiFair) {
@@ -478,9 +406,8 @@ int MainCmds::samplesgfs(const vector<string>& args) {
           nnInputParams.symmetry = 0;
         NNResultBuf buf;
         bool skipCache = true;
-        bool includeOwnerMap = false;
         lock.unlock();
-        valueFluctuationNNEval->evaluate(board,hist,nextPla,nnInputParams,buf,skipCache,includeOwnerMap);
+        valueFluctuationNNEval->evaluate(board,hist,nextPla,nnInputParams,buf,skipCache,/*includeOwnerMap=*/false);
         lock.lock();
 
         boards.push_back(board);
@@ -495,25 +422,8 @@ int MainCmds::samplesgfs(const vector<string>& args) {
 
         moves.push_back(sgfMoves[m]);
 
-        //Quit out if according to our rules, we already finished the game, or we're somehow in a cleanup phase
-        if(hist.isGameFinished || hist.encorePhase > 0)
+        if(!advanceSample(board,hist,nextPla,sgfMoves[m],m,false,preventEncore,logger,fileName))
           break;
-        //Quit out if consecutive moves by the same player, to keep the history clean and "normal"
-        if(sgfMoves[m].pla != nextPla && m > 0) {
-          logger.write("Ending SGF " + fileName + " early due to non-alternating players on turn " + Global::intToString(m));
-          break;
-        }
-
-        bool suc = hist.isLegal(board,sgfMoves[m].loc,sgfMoves[m].pla);
-        if(!suc) {
-          //Only log on errors that aren't simply due to ko rules, but quit out regardless
-          suc = hist.makeBoardMoveTolerant(board,sgfMoves[m].loc,sgfMoves[m].pla,preventEncore);
-          if(!suc)
-            logger.write("Illegal move in " + fileName + " turn " + Global::intToString(m) + " move " + Location::toString(sgfMoves[m].loc, board.x_size, board.y_size));
-          break;
-        }
-        hist.makeBoardMoveAssumeLegal(board,sgfMoves[m].loc,sgfMoves[m].pla,NULL,preventEncore);
-        nextPla = getOpp(sgfMoves[m].pla);
       }
       boards.push_back(board);
       hists.push_back(hist);
@@ -681,8 +591,7 @@ int MainCmds::samplesgfs(const vector<string>& args) {
   };
 
   {
-    auto processSgfFile = [&](int threadIdx, size_t index) {
-      (void)threadIdx;
+    auto processSgfFile = [&](int /*threadIdx*/, size_t index) {
       std::unique_ptr<Sgf> sgf = nullptr;
       try {
         sgf = Sgf::loadFile(sgfFiles[index]);
@@ -716,8 +625,7 @@ int MainCmds::samplesgfs(const vector<string>& args) {
       continue;
     }
 
-    auto processSgf = [&](int threadIdx, size_t index) {
-      (void)threadIdx;
+    auto processSgf = [&](int /*threadIdx*/, size_t index) {
       try {
         trySgf(*(sgfs[index]));
       }
@@ -760,8 +668,7 @@ int MainCmds::samplesgfs(const vector<string>& args) {
 
   posWriter.flushAndStop();
 
-  if(valueFluctuationNNEval != NULL)
-    delete valueFluctuationNNEval;
+  delete valueFluctuationNNEval;
 
   logger.write("All done");
 
@@ -817,8 +724,6 @@ static bool maybeGetValuesAfterMove(
   return true;
 }
 
-
-
 //We want surprising moves that turned out not poorly
 //The more surprising, the more we will weight it
 static double surpriseWeight(double policyProb, Rand& rand, bool alwaysAddWeight) {
@@ -831,9 +736,7 @@ static double surpriseWeight(double policyProb, Rand& rand, bool alwaysAddWeight
   if(weight <= 0)
     return 0;
   if(weight < 0.2) {
-    if(rand.nextDouble() * 0.2 >= weight)
-      return 0;
-    return 0.2;
+    return rand.nextDouble() * 0.2 >= weight ? 0 : 0.2;
   }
   return weight;
 }
@@ -890,130 +793,57 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
 
   bool forTesting;
 
-  try {
+  {
     KataGoCommandLine cmd("Search for suprising good moves in sgfs");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::MultiArg<string> sgfArg("","sgf","Sgf file",false,"SGF");
-    TCLAP::MultiArg<string> sgfDirArg("","sgfdir","Directory of sgf files",false,"DIR");
-    TCLAP::MultiArg<string> sgfsDirArg("","sgfsdir","Directory of sgfs files",false,"DIR");
-    TCLAP::ValueArg<string> outDirArg("","outdir","Directory to write results",true,string(),"DIR");
-    TCLAP::ValueArg<int> numProcessThreadsArg("","threads","Number of threads",true,1,"THREADS");
-    TCLAP::MultiArg<string> excludeHashesArg("","exclude-hashes","Specify a list of hashes to filter out, one per line in a txt file",false,"FILEOF(HASH,HASH)");
-    TCLAP::SwitchArg gameModeArg("","game-mode","Game mode");
-    TCLAP::SwitchArg treeModeArg("","tree-mode","Tree mode");
-    TCLAP::SwitchArg surpriseModeArg("","surprise-mode","Surprise mode");
-    TCLAP::SwitchArg autoKomiArg("","auto-komi","Auto komi");
-    TCLAP::SwitchArg tolerateIllegalMovesArg("","tolerate-illegal-moves","Tolerate illegal moves");
-    TCLAP::ValueArg<int> sgfSplitCountArg("","sgf-split-count","Number of splits",false,1,"N");
-    TCLAP::ValueArg<int> sgfSplitIdxArg("","sgf-split-idx","Which split",false,0,"IDX");
     TCLAP::ValueArg<int> maxDepthArg("","max-depth","Max depth allowed for sgf",false,1000000,"INT");
-    TCLAP::ValueArg<double> turnWeightLambdaArg("","turn-weight-lambda","Adjust weight for writing down each position",false,0.0,"LAMBDA");
-    TCLAP::ValueArg<int> maxPosesPerOutFileArg("","max-poses-per-out-file","Number of hintposes per output file",false,100000,"INT");
-    TCLAP::ValueArg<double> utilityThresholdArg("","utility-threshold","Utility threshold for expensive pass",false,0.01,"UTILS");
-    TCLAP::ValueArg<double> utilitySoftThresholdArg(
-      "","utility-soft-threshold",
+
+    cmd.bindStrings(sgfFilesFromCmdline, "sgf","Sgf file",false,"SGF");
+    cmd.bindStrings(sgfDirs, "sgfdir","Directory of sgf files",false,"DIR");
+    cmd.bindStrings(sgfsDirs, "sgfsdir","Directory of sgfs files",false,"DIR");
+    cmd.bindValue(outDir, "outdir","Directory to write results",true,string(),"DIR");
+    cmd.bindValue(numProcessThreads, "threads","Number of threads",true,1,"THREADS");
+    cmd.bindStrings(excludeHashesFiles, "exclude-hashes","Specify a list of hashes to filter out, one per line in a txt file",false,"FILEOF(HASH,HASH)");
+    cmd.bindSwitch(gameMode, "game-mode","Game mode");
+    cmd.bindSwitch(treeMode, "tree-mode","Tree mode");
+    cmd.bindSwitch(surpriseMode, "surprise-mode","Surprise mode");
+    cmd.bindSwitch(autoKomi, "auto-komi","Auto komi");
+    cmd.bindSwitch(tolerateIllegalMoves, "tolerate-illegal-moves","Tolerate illegal moves");
+    cmd.bindValue(sgfSplitCount, "sgf-split-count","Number of splits",false,1,"N");
+    cmd.bindValue(sgfSplitIdx, "sgf-split-idx","Which split",false,0,"IDX");
+    cmd.add(maxDepthArg);
+    cmd.bindValue(turnWeightLambda, "turn-weight-lambda","Adjust weight for writing down each position",false,0.0,"LAMBDA");
+    cmd.bindValue(maxPosesPerOutFile, "max-poses-per-out-file","Number of hintposes per output file",false,100000,"INT");
+    cmd.bindValue(utilityThreshold, "utility-threshold","Utility threshold for expensive pass",false,0.01,"UTILS");
+    cmd.bindValue(utilitySoftThreshold, "utility-soft-threshold",
       "If positive, scale each hint weight by min(1, utility gain / this), drop hint if resulting weight is too small. "
       "Not applied to hints marked manually in the sgf, or in -surprise-mode.",
-      false,0.0,"UTILS"
-    );
-    TCLAP::ValueArg<double> gameModeFastThresholdArg("","game-mode-fast-threshold","Utility threshold for game mode fast pass",false,0.005,"UTILS");
-    TCLAP::SwitchArg flipIfPassOrWFirstArg("","flip-if-pass","Try to heuristically find cases where an sgf passes to simulate white<->black");
-    TCLAP::SwitchArg allowGameOverArg("","allow-game-over","Allow sampling game over positions in sgf");
-    TCLAP::SwitchArg manualHintOnlyArg("","manual-hint-only","Allow only positions marked for hint in the sgf");
-    TCLAP::ValueArg<double> trainingWeightArg("","training-weight","Scale the loss function weight from data from games that originate from this position",false,1.0,"WEIGHT");
-    TCLAP::ValueArg<int> minTurnArg("","min-turn","Only get hints for the given turn or later",false,0,"TURNIDX");
-    TCLAP::ValueArg<int> minRankArg("","min-rank","Require player making the move to have rank at least this",false,Sgf::RANK_UNKNOWN,"INT");
-    TCLAP::ValueArg<int> minMinRankArg("","min-min-rank","Require both players in a game to have rank at least this",false,Sgf::RANK_UNKNOWN,"INT");
-    TCLAP::ValueArg<string> requiredPlayerNameArg("","required-player-name","Require player making the move to have this name",false,string(),"NAME");
-    TCLAP::ValueArg<int> maxHandicapArg("","max-handicap","Require no more than this big handicap in stones",false,100,"INT");
-    TCLAP::ValueArg<double> maxKomiArg("","max-komi","Require absolute value of game komi to be at most this",false,1000,"KOMI");
-    TCLAP::ValueArg<double> maxAutoKomiArg("","max-auto-komi","If absolute value of auto komi would exceed this, skip position",false,1000,"KOMI");
-    TCLAP::ValueArg<double> maxPolicyArg("","max-policy","Chop off moves with raw policy more than this",false,1000,"POLICY");
-    TCLAP::ValueArg<double> minHintWeightArg("","min-hint-weight","Hinted moves get at least this weight",false,0.0,"WEIGHT");
-    TCLAP::ValueArg<double> hintScaleArg("","hint-scale","Manually hinted moves get weight scaled by this",false,1.0,"FACTOR");
-    TCLAP::ValueArg<double> moreUtilityWeightArg("","more-utility-weight","Increase weight when hint move is uniquely better than other moves",false,0.0,"WEIGHTSCALE");
-    TCLAP::ValueArg<int> startPosesBeforeHintsLenArg("","start-poses-before-hints","Add weight for startposes before hints in game mode",false,0,"NMOVES");
-
-    TCLAP::SwitchArg forTestingArg("","for-testing","For testing");
-
-    cmd.add(sgfArg);
-    cmd.add(sgfDirArg);
-    cmd.add(sgfsDirArg);
-    cmd.add(outDirArg);
-    cmd.add(numProcessThreadsArg);
-    cmd.add(excludeHashesArg);
-    cmd.add(gameModeArg);
-    cmd.add(treeModeArg);
-    cmd.add(surpriseModeArg);
-    cmd.add(autoKomiArg);
-    cmd.add(tolerateIllegalMovesArg);
-    cmd.add(sgfSplitCountArg);
-    cmd.add(sgfSplitIdxArg);
-    cmd.add(maxDepthArg);
-    cmd.add(turnWeightLambdaArg);
-    cmd.add(maxPosesPerOutFileArg);
-    cmd.add(utilityThresholdArg);
-    cmd.add(utilitySoftThresholdArg);
-    cmd.add(gameModeFastThresholdArg);
-    cmd.add(flipIfPassOrWFirstArg);
-    cmd.add(allowGameOverArg);
-    cmd.add(manualHintOnlyArg);
-    cmd.add(trainingWeightArg);
-    cmd.add(minTurnArg);
-    cmd.add(minRankArg);
-    cmd.add(minMinRankArg);
-    cmd.add(requiredPlayerNameArg);
-    cmd.add(maxHandicapArg);
-    cmd.add(maxKomiArg);
-    cmd.add(maxAutoKomiArg);
-    cmd.add(maxPolicyArg);
-    cmd.add(minHintWeightArg);
-    cmd.add(hintScaleArg);
-    cmd.add(moreUtilityWeightArg);
-    cmd.add(startPosesBeforeHintsLenArg);
-    cmd.add(forTestingArg);
+      false,0.0,"UTILS");
+    cmd.bindValue(gameModeFastThreshold, "game-mode-fast-threshold","Utility threshold for game mode fast pass",false,0.005,"UTILS");
+    cmd.bindSwitch(flipIfPassOrWFirst, "flip-if-pass","Try to heuristically find cases where an sgf passes to simulate white<->black");
+    cmd.bindSwitch(allowGameOver, "allow-game-over","Allow sampling game over positions in sgf");
+    cmd.bindSwitch(manualHintOnly, "manual-hint-only","Allow only positions marked for hint in the sgf");
+    cmd.bindValue(trainingWeight, "training-weight","Scale the loss function weight from data from games that originate from this position",false,1.0,"WEIGHT");
+    cmd.bindValue(minTurn, "min-turn","Only get hints for the given turn or later",false,0,"TURNIDX");
+    cmd.bindValue(minRank, "min-rank","Require player making the move to have rank at least this",false,Sgf::RANK_UNKNOWN,"INT");
+    cmd.bindValue(minMinRank, "min-min-rank","Require both players in a game to have rank at least this",false,Sgf::RANK_UNKNOWN,"INT");
+    cmd.bindValue(requiredPlayerName, "required-player-name","Require player making the move to have this name",false,string(),"NAME");
+    cmd.bindValue(maxHandicap, "max-handicap","Require no more than this big handicap in stones",false,100,"INT");
+    cmd.bindValue(maxKomi, "max-komi","Require absolute value of game komi to be at most this",false,1000,"KOMI");
+    cmd.bindValue(maxAutoKomi, "max-auto-komi","If absolute value of auto komi would exceed this, skip position",false,1000,"KOMI");
+    cmd.bindValue(maxPolicy, "max-policy","Chop off moves with raw policy more than this",false,1000,"POLICY");
+    cmd.bindValue(minHintWeight, "min-hint-weight","Hinted moves get at least this weight",false,0.0,"WEIGHT");
+    cmd.bindValue(hintScale, "hint-scale","Manually hinted moves get weight scaled by this",false,1.0,"FACTOR");
+    cmd.bindValue(moreUtilityWeight, "more-utility-weight","Increase weight when hint move is uniquely better than other moves",false,0.0,"WEIGHTSCALE");
+    cmd.bindValue(startPosesBeforeHintsLen, "start-poses-before-hints","Add weight for startposes before hints in game mode",false,0,"NMOVES");
+    cmd.bindSwitch(forTesting, "for-testing","For testing");
     cmd.parseArgs(args);
 
     nnModelFile = cmd.getModelFile();
-    sgfFilesFromCmdline = sgfArg.getValue();
-    sgfDirs = sgfDirArg.getValue();
-    sgfsDirs = sgfsDirArg.getValue();
-    outDir = outDirArg.getValue();
-    numProcessThreads = numProcessThreadsArg.getValue();
-    excludeHashesFiles = excludeHashesArg.getValue();
-    gameMode = gameModeArg.getValue();
-    treeMode = treeModeArg.getValue();
-    surpriseMode = surpriseModeArg.getValue();
-    autoKomi = autoKomiArg.getValue();
-    tolerateIllegalMoves = tolerateIllegalMovesArg.getValue();
-    sgfSplitCount = sgfSplitCountArg.getValue();
-    sgfSplitIdx = sgfSplitIdxArg.getValue();
     maxDepth = maxDepthArg.getValue();
-    turnWeightLambda = turnWeightLambdaArg.getValue();
-    maxPosesPerOutFile = maxPosesPerOutFileArg.getValue();
-    utilityThreshold = utilityThresholdArg.getValue();
-    utilitySoftThreshold = utilitySoftThresholdArg.getValue();
-    gameModeFastThreshold = gameModeFastThresholdArg.getValue();
-    flipIfPassOrWFirst = flipIfPassOrWFirstArg.getValue();
-    allowGameOver = allowGameOverArg.getValue();
-    manualHintOnly = manualHintOnlyArg.getValue();
-    trainingWeight = trainingWeightArg.getValue();
-    minTurn = minTurnArg.getValue();
-    minRank = minRankArg.getValue();
-    minMinRank = minMinRankArg.getValue();
-    requiredPlayerName = requiredPlayerNameArg.getValue();
-    maxHandicap = maxHandicapArg.getValue();
-    maxKomi = maxKomiArg.getValue();
-    maxAutoKomi = maxAutoKomiArg.getValue();
-    maxPolicy = maxPolicyArg.getValue();
-    minHintWeight = minHintWeightArg.getValue();
-    hintScale = hintScaleArg.getValue();
-    moreUtilityWeight = moreUtilityWeightArg.getValue();
-    startPosesBeforeHintsLen = startPosesBeforeHintsLenArg.getValue();
-    forTesting = forTestingArg.getValue();
 
     if((int)gameMode + (int)treeMode + (int)surpriseMode != 1)
       throw StringError("Must specify either -game-mode or -tree-mode or -surprise-mode");
@@ -1022,15 +852,10 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
 
     cmd.getConfig(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   MakeDir::make(outDir);
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.addFile(outDir + "/" + "log.log");
   for(const string& arg: args)
     logger.write(string("Command: ") + arg);
@@ -1054,15 +879,7 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = params.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      nnModelFile,nnModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,seedRand,params.numThreads,Setup::SETUP_FOR_ANALYSIS}.load(nnModelFile);
   }
   logger.write("Loaded neural net");
 
@@ -1088,11 +905,9 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
   set<Hash128> excludeHashes = Sgf::readExcludes(excludeHashesFiles);
   logger.write("Loaded " + Global::uint64ToString(excludeHashes.size()) + " excludes");
 
-
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
+  installStopSignals();
 
   // ---------------------------------------------------------------------------------------------------
   PosWriter posWriter("hintposes.txt", outDir, sgfSplitCount, sgfSplitIdx, maxPosesPerOutFile);
@@ -1113,7 +928,6 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
     }
     return true;
   };
-
 
   auto isSgfOkay = [&](const Sgf& sgf, string& reasonBuf) {
     if(maxHandicap < 100 && sgf.getHandicapValue() > maxHandicap)
@@ -1152,13 +966,10 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
 
     {
       int numStonesOnBoard = 0;
-      for(int y = 0; y<board.y_size; y++) {
-        for(int x = 0; x<board.x_size; x++) {
-          Loc loc = Location::getLoc(x,y,board.x_size);
-          if(board.colors[loc] != C_EMPTY)
-            numStonesOnBoard += 1;
-        }
-      }
+      Location::forEachPoint(board.x_size,board.y_size,[&](int, int, Loc loc) {
+        if(board.colors[loc] != C_EMPTY)
+          numStonesOnBoard += 1;
+      });
       if(numStonesOnBoard < 6)
         return 0.0;
     }
@@ -1170,15 +981,13 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
 
       ReportedSearchValues veryQuickValues;
       {
-        bool suc = maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/50.0,veryQuickValues);
-        if(!suc)
+        if(!maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/50.0,veryQuickValues))
           return 0.0;
       }
       Loc veryQuickMoveLoc = search->getChosenMoveLoc();
       ReportedSearchValues baseValues;
       {
-        bool suc = maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0,baseValues);
-        if(!suc)
+        if(!maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0,baseValues))
           return 0.0;
       }
       Loc moveLoc = search->getChosenMoveLoc();
@@ -1186,14 +995,12 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
       if(moveLoc != veryQuickMoveLoc) {
         ReportedSearchValues veryQuickAfterMoveValues;
         {
-          bool suc = maybeGetValuesAfterMove(search,veryQuickMoveLoc,nextPla,board,hist,1.0/2.0,veryQuickAfterMoveValues);
-          if(!suc)
+          if(!maybeGetValuesAfterMove(search,veryQuickMoveLoc,nextPla,board,hist,1.0/2.0,veryQuickAfterMoveValues))
             return 0.0;
         }
         ReportedSearchValues baseAfterMoveValues;
         {
-          bool suc = maybeGetValuesAfterMove(search,moveLoc,nextPla,board,hist,1.0/2.0,baseAfterMoveValues);
-          if(!suc)
+          if(!maybeGetValuesAfterMove(search,moveLoc,nextPla,board,hist,1.0/2.0,baseAfterMoveValues))
             return 0.0;
         }
         if(
@@ -1251,24 +1058,21 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
 
     ReportedSearchValues veryQuickValues;
     {
-      bool suc = maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/25.0,veryQuickValues);
-      if(!suc)
+      if(!maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/25.0,veryQuickValues))
         return 0.0;
     }
     Loc veryQuickMoveLoc = search->getChosenMoveLoc();
 
     ReportedSearchValues quickValues;
     {
-      bool suc = maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/5.0,quickValues);
-      if(!suc)
+      if(!maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/5.0,quickValues))
         return 0.0;
     }
     Loc quickMoveLoc = search->getChosenMoveLoc();
 
     ReportedSearchValues baseValues;
     {
-      bool suc = maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0,baseValues);
-      if(!suc)
+      if(!maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0,baseValues))
         return 0.0;
     }
     Loc moveLoc = search->getChosenMoveLoc();
@@ -1295,8 +1099,7 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
       const int minMovesToTryToGet = 0;
       const bool includeWeightFactors = false;
       const int maxPVDepth = 0;
-      const bool duplicateForSymmetries = true;
-      search->getAnalysisData(analysisData, minMovesToTryToGet, includeWeightFactors, maxPVDepth, duplicateForSymmetries);
+      search->getAnalysisData(analysisData, minMovesToTryToGet, includeWeightFactors, maxPVDepth, /*duplicateForSymmetries=*/true);
       for(const AnalysisData& data: analysisData) {
         if(data.move == missedLoc)
           selfUtilityOfHintMove = (nextPla == P_WHITE ? data.utility : -data.utility);
@@ -1445,8 +1248,7 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
     //Keep pass-alive computations and featurization consistent with how the search performs them.
     //Use sgfs only as a source of ordinary positions, starting in the main phase even if the game began in a
     //cleanup phase. Otherwise whether such a game is mined would depend on the randomly chosen scoring rule.
-    const bool useBeganInEncorePhase = false;
-    sgf.setupInitialBoardAndHist(rules, board, nextPla, hist, search->getRootHist().modes, useBeganInEncorePhase);
+    sgf.setupInitialBoardAndHist(rules, board, nextPla, hist, search->getRootHist().modes, /*useBeganInEncorePhase=*/false);
     if(!gameInit->isAllowedBSize(board.x_size,board.y_size)) {
       numFilteredSgfs.fetch_add(1);
       return;
@@ -1482,13 +1284,11 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
       MiscNNInputParams nnInputParams;
       NNResultBuf buf;
       bool skipCache = true; //Always ignore cache so that we get more entropy on repeated board positions due to symmetries
-      bool includeOwnerMap = false;
-      nnEval->evaluate(board,hist,nextPla,nnInputParams,buf,skipCache,includeOwnerMap);
+      nnEval->evaluate(board,hist,nextPla,nnInputParams,buf,skipCache,/*includeOwnerMap=*/false);
 
       ReportedSearchValues superQuickValues;
       {
-        bool suc = maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/60.0,superQuickValues);
-        if(!suc)
+        if(!maybeGetValuesAfterMove(search,Board::NULL_LOC,nextPla,board,hist,1.0/60.0,superQuickValues))
           break;
       }
 
@@ -1511,26 +1311,8 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
       if(m >= sgfMoves.size())
         break;
 
-      //Quit out if according to our rules, we already finished the game, or we're somehow in a cleanup phase
-      if(!allowGameOver && (hist.isGameFinished || hist.encorePhase > 0))
+      if(!advanceSample(board,hist,nextPla,sgfMoves[m],m,allowGameOver,preventEncore,logger,fileName))
         break;
-
-      //Quit out if consecutive moves by the same player, to keep the history clean and "normal"
-      if(sgfMoves[m].pla != nextPla && m > 0) {
-        logger.write("Ending SGF " + fileName + " early due to non-alternating players on turn " + Global::intToString(m));
-        break;
-      }
-
-      bool suc = hist.isLegal(board,sgfMoves[m].loc,sgfMoves[m].pla);
-      if(!suc) {
-        //Only log on errors that aren't simply due to ko rules, but quit out regardless
-        suc = hist.makeBoardMoveTolerant(board,sgfMoves[m].loc,sgfMoves[m].pla,preventEncore);
-        if(!suc)
-          logger.write("Illegal move in " + fileName + " turn " + Global::intToString(m) + " move " + Location::toString(sgfMoves[m].loc, board.x_size, board.y_size));
-        break;
-      }
-      hist.makeBoardMoveAssumeLegal(board,sgfMoves[m].loc,sgfMoves[m].pla,NULL,preventEncore);
-      nextPla = getOpp(sgfMoves[m].pla);
     }
     boards.push_back(board);
     hists.push_back(hist);
@@ -1655,8 +1437,7 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
         break;
 
       std::unique_ptr<Sgf> sgfRaw;
-      bool success = sgfQueue.waitPop(sgfRaw);
-      if(!success)
+      if(!sgfQueue.waitPop(sgfRaw))
         break;
 
       bool blackOkay = isPlayerOkay(*sgfRaw,P_BLACK);
@@ -1681,8 +1462,6 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
     delete search;
   };
 
-
-
   // ---------------------------------------------------------------------------------------------------
   //TREE MODE
 
@@ -1691,8 +1470,7 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
   ) {
     if(shouldStop.load(std::memory_order_acquire))
       return;
-    if(treeHist.moveHistory.size() > 0x3FFFFFFF)
-      throw StringError("Too many moves in history");
+    StringError::raiseIf(treeHist.moveHistory.size() > 0x3FFFFFFF, "Too many moves in history");
     int moveHistorySize = (int)treeHist.moveHistory.size();
     if(moveHistorySize <= 0)
       return;
@@ -1717,9 +1495,8 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
     //This is hacky and makes everything quadratic, but whatever
     Board board = treeHist.initialBoard;
     for(int i = 0; i<startTurn; i++) {
-      bool multiStoneSuicideLegal = true;
       //Just in case
-      if(!board.isLegal(treeHist.moveHistory[i].loc,treeHist.moveHistory[i].pla,multiStoneSuicideLegal))
+      if(!board.isLegal(treeHist.moveHistory[i].loc,treeHist.moveHistory[i].pla,/*multiStoneSuicideLegal=*/true))
         return;
       board.playMoveAssumeLegal(treeHist.moveHistory[i].loc,treeHist.moveHistory[i].pla);
     }
@@ -1806,7 +1583,6 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
     );
   };
 
-
   const int64_t maxPosQueueSize = 1024;
   ThreadSafeQueue<PosQueueEntry> posQueue(maxPosQueueSize);
   std::atomic<int64_t> numPosesBegun(0);
@@ -1823,22 +1599,19 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
         break;
 
       PosQueueEntry p;
-      bool success = posQueue.waitPop(p);
-      if(!success)
+      if(!posQueue.waitPop(p))
         break;
       BoardHistory* hist = p.hist;
       bool markedAsHintPos = p.markedAsHintPos;
       bool markedAsHintPosLight = p.markedAsHintPosLight;
 
       int64_t numEnqueued = numPosesEnqueued.load();
-      int64_t numBegun = 1+numPosesBegun.fetch_add(1);
-      if(numBegun % 20 == 0)
+      if(int64_t numBegun = 1+numPosesBegun.fetch_add(1); numBegun % 20 == 0)
         logger.write("Begun " + Global::int64ToString(numBegun) + "/" + Global::int64ToString(numEnqueued) + " poses");
 
       treePosHandler(search, rand, *hist, markedAsHintPos, markedAsHintPosLight);
 
-      int64_t numDone = 1+numPosesDone.fetch_add(1);
-      if(numDone % 20 == 0)
+      if(int64_t numDone = 1+numPosesDone.fetch_add(1); numDone % 20 == 0)
         logger.write("Done " + Global::int64ToString(numDone) + "/" + Global::int64ToString(numEnqueued) + " poses");
 
       delete hist;
@@ -1846,7 +1619,6 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
     delete search;
     posQueue.setReadOnly();
   };
-
 
   // ---------------------------------------------------------------------------------------------------
 
@@ -1947,8 +1719,7 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
                 return;
 
               //unusedSample doesn't have enough history, doesn't have hintloc the way we want it
-              int64_t numEnqueued = 1+numPosesEnqueued.fetch_add(1);
-              if(numEnqueued % 500 == 0)
+              if(int64_t numEnqueued = 1+numPosesEnqueued.fetch_add(1); numEnqueued % 500 == 0)
                 logger.write("Enqueued " + Global::int64ToString(numEnqueued) + " poses");
               PosQueueEntry entry;
               entry.hist = new BoardHistory(hist);
@@ -1997,11 +1768,6 @@ int MainCmds::dataminesgfs(const vector<string>& args) {
   return 0;
 }
 
-
-
-
-
-
 int MainCmds::trystartposes(const vector<string>& args) {
   Board::initHash();
   ScoreValue::initTables();
@@ -2013,36 +1779,22 @@ int MainCmds::trystartposes(const vector<string>& args) {
   double minWeight;
   bool autoKomi;
   bool randomSample;
-  try {
+  {
     KataGoCommandLine cmd("Try running searches starting from startposes");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::MultiArg<string> startPosesFileArg("","startposes","Startposes file",true,"DIR");
-    TCLAP::ValueArg<double> minWeightArg("","min-weight","Minimum weight of startpos to try",false,0.0,"WEIGHT");
-    TCLAP::SwitchArg autoKomiArg("","auto-komi","Auto komi");
-    TCLAP::SwitchArg randomSampleArg("","random-sample","Weighted random sample");
-
-    cmd.add(startPosesFileArg);
-    cmd.add(minWeightArg);
-    cmd.add(autoKomiArg);
-    cmd.add(randomSampleArg);
+    cmd.bindStrings(startPosesFiles, "startposes","Startposes file",true,"DIR");
+    cmd.bindValue(minWeight, "min-weight","Minimum weight of startpos to try",false,0.0,"WEIGHT");
+    cmd.bindSwitch(autoKomi, "auto-komi","Auto komi");
+    cmd.bindSwitch(randomSample, "random-sample","Weighted random sample");
     cmd.parseArgs(args);
     nnModelFile = cmd.getModelFile();
-    startPosesFiles = startPosesFileArg.getValue();
-    minWeight = minWeightArg.getValue();
-    autoKomi = autoKomiArg.getValue();
-    randomSample = randomSampleArg.getValue();
     cmd.getConfig(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
   SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_ANALYSIS);
   //Ignore temperature, noise
@@ -2061,21 +1813,12 @@ int MainCmds::trystartposes(const vector<string>& args) {
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = params.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      nnModelFile,nnModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,seedRand,params.numThreads,Setup::SETUP_FOR_ANALYSIS}.load(nnModelFile);
   }
   logger.write("Loaded neural net");
 
   vector<Sgf::PositionSample> startPoses;
-  for(size_t i = 0; i<startPosesFiles.size(); i++) {
-    const string& startPosesFile = startPosesFiles[i];
+  for(const string& startPosesFile: startPosesFiles) {
     vector<string> lines = FileUtils::readFileLines(startPosesFile,'\n');
     for(size_t j = 0; j<lines.size(); j++) {
       string line = Global::trim(lines[j]);
@@ -2125,8 +1868,7 @@ int MainCmds::trystartposes(const vector<string>& args) {
     hist.setInitialTurnNumber(startPos.initialTurnNumber);
     bool allLegal = true;
     for(size_t i = 0; i<startPos.moves.size(); i++) {
-      bool isLegal = hist.makeBoardMoveTolerant(board,startPos.moves[i].loc,startPos.moves[i].pla,false);
-      if(!isLegal) {
+      if(!hist.makeBoardMoveTolerant(board,startPos.moves[i].loc,startPos.moves[i].pla,false)) {
         allLegal = false;
         break;
       }
@@ -2190,7 +1932,6 @@ int MainCmds::trystartposes(const vector<string>& args) {
   return 0;
 }
 
-
 int MainCmds::viewstartposes(const vector<string>& args) {
   Board::initHash();
   ScoreValue::initTables();
@@ -2202,64 +1943,40 @@ int MainCmds::viewstartposes(const vector<string>& args) {
   int idxToView;
   bool checkLegality;
   bool autoKomi;
-  try {
+  {
     KataGoCommandLine cmd("View startposes");
     cmd.addConfigFileArg("","",false);
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::MultiArg<string> startPosesFileArg("","start-poses-file","Startposes file",true,"DIR");
-    TCLAP::ValueArg<double> minWeightArg("","min-weight","Min weight of startpos to view",false,0.0,"WEIGHT");
-    TCLAP::ValueArg<int> idxArg("","idx","Index of startpos to view in file",false,-1,"IDX");
-    TCLAP::SwitchArg checkLegalityArg("","check-legality","Print startposes that are illegal or that have illegal hints");
-    TCLAP::SwitchArg autoKomiArg("","auto-komi","Auto komi");
-    cmd.add(startPosesFileArg);
-    cmd.add(minWeightArg);
-    cmd.add(idxArg);
-    cmd.add(checkLegalityArg);
-    cmd.add(autoKomiArg);
+    cmd.bindStrings(startPosesFiles, "start-poses-file","Startposes file",true,"DIR");
+    cmd.bindValue(minWeight, "min-weight","Min weight of startpos to view",false,0.0,"WEIGHT");
+    cmd.bindValue(idxToView, "idx","Index of startpos to view in file",false,-1,"IDX");
+    cmd.bindSwitch(checkLegality, "check-legality","Print startposes that are illegal or that have illegal hints");
+    cmd.bindSwitch(autoKomi, "auto-komi","Auto komi");
     cmd.parseArgs(args);
-    startPosesFiles = startPosesFileArg.getValue();
-    minWeight = minWeightArg.getValue();
-    idxToView = idxArg.getValue();
-    checkLegality = checkLegalityArg.getValue();
-    autoKomi = autoKomiArg.getValue();
 
     cmd.getConfigAllowEmpty(cfg);
     if(cfg.getFileName() != "")
       modelFile = cmd.getModelFile();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   Rand rand;
 
   const bool logToStdoutDefault = true;
   const bool logToStderrDefault = false;
-  const bool logTimeDefault = true;
   const bool logConfigContents = cfg.getFileName() != "";
-  Logger logger(&cfg, logToStdoutDefault, logToStderrDefault, logTimeDefault, logConfigContents);
+  Logger logger(&cfg, logToStdoutDefault, logToStderrDefault, /*logTimeDefault=*/true, logConfigContents);
 
   Rules rules;
   AsyncBot* bot = NULL;
   NNEvaluator* nnEval = NULL;
   if(cfg.getFileName() != "") {
-    const bool loadKomiFromCfg = false;
-    rules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
+    rules = Setup::loadSingleRules(cfg,/*loadKomiFromCfg=*/false);
     SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
     {
       Setup::initializeSession(cfg);
-      const int expectedConcurrentEvals = params.numThreads;
-      const bool defaultRequireExactNNLen = false;
-      const bool disableFP16 = false;
-      const string expectedSha256 = "";
-      nnEval = Setup::initializeNNEvaluator(
-        modelFile,modelFile,expectedSha256,cfg,logger,rand,expectedConcurrentEvals,
-        Board::MAX_LEN,Board::MAX_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_GTP
-      );
+      nnEval = Setup::LocalModelSetup{cfg,logger,rand,params.numThreads,Setup::SETUP_FOR_GTP}.load(modelFile);
     }
     logger.write("Loaded neural net");
 
@@ -2273,8 +1990,7 @@ int MainCmds::viewstartposes(const vector<string>& args) {
   }
 
   vector<Sgf::PositionSample> startPoses;
-  for(size_t i = 0; i<startPosesFiles.size(); i++) {
-    const string& startPosesFile = startPosesFiles[i];
+  for(const string& startPosesFile: startPosesFiles) {
     vector<string> lines = FileUtils::readFileLines(startPosesFile,'\n');
     for(size_t j = 0; j<lines.size(); j++) {
       string line = Global::trim(lines[j]);
@@ -2318,8 +2034,7 @@ int MainCmds::viewstartposes(const vector<string>& args) {
 
     bool allLegal = true;
     for(size_t i = 0; i<startPos.moves.size(); i++) {
-      bool isLegal = hist.makeBoardMoveTolerant(board,startPos.moves[i].loc,startPos.moves[i].pla,false);
-      if(!isLegal) {
+      if(!hist.makeBoardMoveTolerant(board,startPos.moves[i].loc,startPos.moves[i].pla,false)) {
         allLegal = false;
         break;
       }
@@ -2349,8 +2064,7 @@ int MainCmds::viewstartposes(const vector<string>& args) {
     Loc hintLoc = startPos.hintLoc;
     if(checkLegality) {
       if(hintLoc != Board::NULL_LOC) {
-        bool isLegal = hist.isLegal(board,hintLoc,pla);
-        if(!isLegal) {
+        if(!hist.isLegal(board,hintLoc,pla)) {
           cout << "Illegal hint in startpos in " + Global::concat(startPosesFiles,",") + ": " + Sgf::PositionSample::toJsonLine(startPos) << endl;
           Board::printBoard(cout, board, hintLoc, &(hist.moveHistory));
           continue;
@@ -2392,15 +2106,12 @@ int MainCmds::viewstartposes(const vector<string>& args) {
     }
   }
 
-  if(bot != NULL)
-    delete bot;
-  if(nnEval != NULL)
-    delete nnEval;
+  delete bot;
+  delete nnEval;
 
   ScoreValue::freeTables();
   return 0;
 }
-
 
 int MainCmds::checksgfhintpolicy(const vector<string>& args) {
   Board::initHash();
@@ -2410,41 +2121,26 @@ int MainCmds::checksgfhintpolicy(const vector<string>& args) {
   ConfigParser cfg;
   string nnModelFile;
   vector<string> sgfDirs;
-  try {
+  {
     KataGoCommandLine cmd("Check policy for hint positions in sgfs");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::MultiArg<string> sgfDirArg("","sgfdir","Directory of sgf files",true,"DIR");
-    cmd.add(sgfDirArg);
+    cmd.bindStrings(sgfDirs, "sgfdir","Directory of sgf files",true,"DIR");
     cmd.parseArgs(args);
 
     nnModelFile = cmd.getModelFile();
-    sgfDirs = sgfDirArg.getValue();
 
     cmd.getConfig(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
 
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = 1;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      nnModelFile,nnModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,seedRand,1,Setup::SETUP_FOR_ANALYSIS}.load(nnModelFile);
   }
   logger.write("Loaded neural net");
 
@@ -2481,10 +2177,10 @@ int MainCmds::checksgfhintpolicy(const vector<string>& args) {
     logger.write("Processing sgf: " + sgfFiles[i] + " hint positions " + Global::int64ToString(numHintPositions));
     sgf->iterAllUniquePositions(
       uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, allowGameOver, &rand,
-      [&](Sgf::PositionSample& posSample, const BoardHistory& hist, const string& comments) {
+      [&](Sgf::PositionSample& posSample, const BoardHistory& /*hist*/, const string& comments) {
         if(comments.find("%HINT%") == string::npos)
           return;
-        (void)hist; // Ignore, we want the position before the hint move
+        // Ignore, we want the position before the hint move
 
         if(!posSample.hasPreviousPositions(1))
           return;
@@ -2505,9 +2201,7 @@ int MainCmds::checksgfhintpolicy(const vector<string>& args) {
           for(int symmetry = 0; symmetry < 8; symmetry++) {
             MiscNNInputParams nnInputParams;
             NNResultBuf buf;
-            bool skipCache = true;
-            bool includeOwnerMap = false;
-            nnEval->evaluate(board,histBefore,nextPla,nnInputParams,buf,skipCache,includeOwnerMap);
+            nnEval->evaluate(board,histBefore,nextPla,nnInputParams,buf,/*skipCache=*/true,/*includeOwnerMap=*/false);
 
             shared_ptr<NNOutput> nnOutput = std::move(buf.result);
             int pos = NNPos::locToPos(posSample.moves[posSample.moves.size()-1].loc, board.x_size, nnOutput->nnXLen, nnOutput->nnYLen);
@@ -2532,7 +2226,6 @@ int MainCmds::checksgfhintpolicy(const vector<string>& args) {
   return 0;
 }
 
-
 int MainCmds::genposesfromselfplayinit(const vector<string>& args) {
   Board::initHash();
   ScoreValue::initTables();
@@ -2545,40 +2238,26 @@ int MainCmds::genposesfromselfplayinit(const vector<string>& args) {
   int numProcessThreads;
   int maxPosesPerOutFile;
 
-  try {
+  {
     KataGoCommandLine cmd("Search for suprising good moves in sgfs");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> outDirArg("","outdir","Directory to write results",true,string(),"DIR");
-    TCLAP::ValueArg<int> numPosesToWriteArg("","poses","Number of poses to write",true,100,"N");
-    TCLAP::ValueArg<int> numProcessThreadsArg("","threads","Number of threads",true,1,"THREADS");
-    TCLAP::ValueArg<int> maxPosesPerOutFileArg("","max-poses-per-out-file","Number of hintposes per output file",false,100000,"INT");
-
-    cmd.add(outDirArg);
-    cmd.add(numPosesToWriteArg);
-    cmd.add(numProcessThreadsArg);
-    cmd.add(maxPosesPerOutFileArg);
+    cmd.bindValue(outDir, "outdir","Directory to write results",true,string(),"DIR");
+    cmd.bindValue(numPosesToWrite, "poses","Number of poses to write",true,100,"N");
+    cmd.bindValue(numProcessThreads, "threads","Number of threads",true,1,"THREADS");
+    cmd.bindValue(maxPosesPerOutFile, "max-poses-per-out-file","Number of hintposes per output file",false,100000,"INT");
     cmd.parseArgs(args);
 
     nnModelFile = cmd.getModelFile();
-    outDir = outDirArg.getValue();
-    numPosesToWrite = numPosesToWriteArg.getValue();
-    numProcessThreads = numProcessThreadsArg.getValue();
-    maxPosesPerOutFile = maxPosesPerOutFileArg.getValue();
 
     cmd.getConfig(cfg);
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   MakeDir::make(outDir);
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.addFile(outDir + "/" + "log.log");
   for(const string& arg: args)
     logger.write(string("Command: ") + arg);
@@ -2589,20 +2268,11 @@ int MainCmds::genposesfromselfplayinit(const vector<string>& args) {
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = params.numThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      nnModelFile,nnModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,seedRand,params.numThreads,Setup::SETUP_FOR_ANALYSIS}.load(nnModelFile);
   }
   logger.write("Loaded neural net");
 
-  const bool isDistributed = false;
-  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, /*isDistributed=*/false);
   {
     GameRunner* gameRunner = new GameRunner(cfg, playSettings, logger);
     cfg.warnUnusedKeys(cerr,&logger);
@@ -2612,8 +2282,7 @@ int MainCmds::genposesfromselfplayinit(const vector<string>& args) {
 
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
+  installStopSignals();
 
   // ---------------------------------------------------------------------------------------------------
   const int sgfSplitIdx = 0;
@@ -2639,8 +2308,7 @@ int MainCmds::genposesfromselfplayinit(const vector<string>& args) {
     while(true) {
       if(shouldStop.load(std::memory_order_acquire))
         break;
-      int64_t posIdx = nextPosIdx.fetch_add(1, std::memory_order_acq_rel);
-      if(posIdx >= numPosesToWrite)
+      if(int64_t posIdx = nextPosIdx.fetch_add(1, std::memory_order_acq_rel); posIdx >= numPosesToWrite)
         break;
 
       string seed = Global::uint64ToString(rand.nextUInt64());

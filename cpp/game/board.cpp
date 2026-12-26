@@ -79,7 +79,6 @@ bool Location::isNearCentral(Loc loc, int x_size, int y_size) {
   return x >= (x_size-1)/2-1 && x <= x_size/2+1 && y >= (y_size-1)/2-1 && y <= y_size/2+1;
 }
 
-
 #define FOREACHADJ(BLOCK) {int ADJOFFSET = -(x_size+1); {BLOCK}; ADJOFFSET = -1; {BLOCK}; ADJOFFSET = 1; {BLOCK}; ADJOFFSET = x_size+1; {BLOCK}};
 #define ADJ0 (-(x_size+1))
 #define ADJ1 (-1)
@@ -98,31 +97,10 @@ Board::Board(int x, int y)
   init(x,y);
 }
 
-
-Board::Board(const Board& other)
-{
-  x_size = other.x_size;
-  y_size = other.y_size;
-
-  memcpy(colors, other.colors, sizeof(Color)*MAX_ARR_SIZE);
-  memcpy(chain_data, other.chain_data, sizeof(ChainData)*MAX_ARR_SIZE);
-  memcpy(chain_head, other.chain_head, sizeof(Loc)*MAX_ARR_SIZE);
-  memcpy(next_in_chain, other.next_in_chain, sizeof(Loc)*MAX_ARR_SIZE);
-
-  ko_loc = other.ko_loc;
-  // empty_list = other.empty_list;
-  pos_hash = other.pos_hash;
-  numBlackCaptures = other.numBlackCaptures;
-  numWhiteCaptures = other.numWhiteCaptures;
-
-  memcpy(adj_offsets, other.adj_offsets, sizeof(short)*8);
-}
-
 void Board::init(int xS, int yS)
 {
   testAssert(IS_ZOBRIST_INITALIZED);
-  if(xS < 0 || yS < 0 || xS > MAX_LEN || yS > MAX_LEN)
-    throw StringError("Board::init - invalid board size");
+  StringError::raiseIf(xS < 0 || yS < 0 || xS > MAX_LEN || yS > MAX_LEN, "Board::init - invalid board size");
 
   x_size = xS;
   y_size = yS;
@@ -130,15 +108,9 @@ void Board::init(int xS, int yS)
   for(int i = 0; i < MAX_ARR_SIZE; i++)
     colors[i] = C_WALL;
 
-  for(int y = 0; y < y_size; y++)
-  {
-    for(int x = 0; x < x_size; x++)
-    {
-      Loc loc = (x+1) + (y+1)*(x_size+1);
-      colors[loc] = C_EMPTY;
-      // empty_list.add(loc);
-    }
-  }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    colors[loc] = C_EMPTY;
+  });
 
   ko_loc = NULL_LOC;
   pos_hash = ZOBRIST_SIZE_X_HASH[x_size] ^ ZOBRIST_SIZE_Y_HASH[y_size];
@@ -230,7 +202,6 @@ void Board::setSimpleKoLoc(Loc loc) {
   ko_loc = loc;
 }
 
-
 double Board::sqrtBoardArea() const {
     if (x_size == y_size) {
         return x_size;
@@ -240,66 +211,17 @@ double Board::sqrtBoardArea() const {
     }
 }
 
-//Gets the number of stones of the chain at loc. Precondition: location must be black or white.
-int Board::getChainSize(Loc loc) const
-{
-  return chain_data[chain_head[loc]].num_locs;
-}
-
-//Gets the number of liberties of the chain at loc. Assertion: location must be black or white.
-int Board::getNumLiberties(Loc loc) const
-{
-  return chain_data[chain_head[loc]].num_liberties;
-}
-
-//Check if moving here would be a self-capture
-bool Board::isSuicide(Loc loc, Player pla) const
-{
-  if(loc == PASS_LOC)
-    return false;
-
-  Player opp = getOpp(pla);
-  FOREACHADJ(
-    Loc adj = loc + ADJOFFSET;
-
-    if(colors[adj] == C_EMPTY)
+// Most moves have an immediate liberty. Follow chain links only when all
+// neighbors are occupied or off the board.
+bool Board::isSuicideWithoutLiberty(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const {
+  const Player opp = getOpp(pla);
+  for(int i = 0; i<4; i++) {
+    const Loc adj = loc + adj_offsets[i];
+    if(colors[adj] == pla && (isMultiStoneSuicideLegal || getNumLiberties(adj) > 1))
       return false;
-    else if(colors[adj] == pla)
-    {
-      if(getNumLiberties(adj) > 1)
-        return false;
-    }
-    else if(colors[adj] == opp)
-    {
-      if(getNumLiberties(adj) == 1)
-        return false;
-    }
-  );
-
-  return true;
-}
-
-//Check if moving here is would be an illegal self-capture
-bool Board::isIllegalSuicide(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const
-{
-  Player opp = getOpp(pla);
-  FOREACHADJ(
-    Loc adj = loc + ADJOFFSET;
-
-    if(colors[adj] == C_EMPTY)
+    if(colors[adj] == opp && getNumLiberties(adj) == 1)
       return false;
-    else if(colors[adj] == pla)
-    {
-      if(isMultiStoneSuicideLegal || getNumLiberties(adj) > 1)
-        return false;
-    }
-    else if(colors[adj] == opp)
-    {
-      if(getNumLiberties(adj) == 1)
-        return false;
-    }
-  );
-
+  }
   return true;
 }
 
@@ -320,8 +242,7 @@ void Board::getBoundNumLibertiesAfterPlay(Loc loc, Player pla, int& lowerBound, 
       numImmediateLibs++;
     }
     else if(colors[adj] == opp) {
-      int libs = chain_data[chain_head[adj]].num_liberties;
-      if(libs == 1) {
+      if(int libs = chain_data[chain_head[adj]].num_liberties; libs == 1) {
         numCaps++;
         potentialLibsFromCaps += chain_data[chain_head[adj]].num_locs;
       }
@@ -338,7 +259,6 @@ void Board::getBoundNumLibertiesAfterPlay(Loc loc, Player pla, int& lowerBound, 
   lowerBound = numCaps + (maxConnectionLibs > numImmediateLibs ? maxConnectionLibs : numImmediateLibs);
   upperBound = numImmediateLibs + potentialLibsFromCaps + numConnectionLibs;
 }
-
 
 //Returns the number of liberties a new stone placed here would have, or max if it would be >= max.
 int Board::getNumLibertiesAfterPlay(Loc loc, Player pla, int max) const
@@ -389,8 +309,7 @@ int Board::getNumLibertiesAfterPlay(Loc loc, Player pla, int max) const
   int numConnectingGroups = 0;
   Loc connectingGroupHeads[4];
   for(int i = 0; i<4; i++) {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] == pla) {
+    if(Loc adj = loc + adj_offsets[i]; colors[adj] == pla) {
       Loc head = chain_head[adj];
       bool alreadyFound = false;
       for(int j = 0; j<numConnectingGroups; j++) {
@@ -404,8 +323,7 @@ int Board::getNumLibertiesAfterPlay(Loc loc, Player pla, int max) const
         do
         {
           for(int k = 0; k < 4; k++) {
-            Loc possibleLib = cur + adj_offsets[k];
-            if(possibleLib != loc && wouldBeEmpty(possibleLib)) {
+            if(Loc possibleLib = cur + adj_offsets[k]; possibleLib != loc && wouldBeEmpty(possibleLib)) {
               bool alreadyCounted = false;
               for(int l = 0; l<numLibs; l++) {
                 if(libs[l] == possibleLib)
@@ -425,43 +343,6 @@ int Board::getNumLibertiesAfterPlay(Loc loc, Player pla, int max) const
     }
   }
   return numLibs;
-}
-
-//Check if moving here is illegal due to simple ko
-bool Board::isKoBanned(Loc loc) const
-{
-  return loc == ko_loc;
-}
-
-bool Board::isOnBoard(Loc loc) const {
-  return loc >= 0 && loc < MAX_ARR_SIZE && colors[loc] != C_WALL;
-}
-
-//Check if moving here is illegal.
-bool Board::isLegal(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const
-{
-  if(pla != P_BLACK && pla != P_WHITE)
-    return false;
-  return loc == PASS_LOC || (
-    loc >= 0 &&
-    loc < MAX_ARR_SIZE &&
-    (colors[loc] == C_EMPTY) &&
-    !isKoBanned(loc) &&
-    !isIllegalSuicide(loc, pla, isMultiStoneSuicideLegal)
-  );
-}
-
-//Check if moving here is illegal, ignoring simple ko
-bool Board::isLegalIgnoringKo(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const
-{
-  if(pla != P_BLACK && pla != P_WHITE)
-    return false;
-  return loc == PASS_LOC || (
-    loc >= 0 &&
-    loc < MAX_ARR_SIZE &&
-    (colors[loc] == C_EMPTY) &&
-    !isIllegalSuicide(loc, pla, isMultiStoneSuicideLegal)
-  );
 }
 
 //Check if this location contains a simple eye for the specified player.
@@ -487,8 +368,7 @@ bool Board::isSimpleEye(Loc loc, Player pla) const
   int num_opp_corners = 0;
   for(int i = 4; i < 8; i++)
   {
-    Loc corner = loc + adj_offsets[i];
-    if(colors[corner] == opp)
+    if(Loc corner = loc + adj_offsets[i]; colors[corner] == opp)
       num_opp_corners++;
   }
 
@@ -514,72 +394,30 @@ bool Board::wouldBeCapture(Loc loc, Player pla) const {
   return false;
 }
 
-
-bool Board::wouldBeKoCapture(Loc loc, Player pla) const {
-  if(colors[loc] != C_EMPTY)
-    return false;
-  //Check that surounding points are are all opponent owned and exactly one of them is capturable
-  Player opp = getOpp(pla);
-  Loc oppCapturableLoc = NULL_LOC;
-  for(int i = 0; i < 4; i++)
-  {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] != C_WALL && colors[adj] != opp)
-      return false;
-    if(colors[adj] == opp && getNumLiberties(adj) == 1) {
-      if(oppCapturableLoc != NULL_LOC)
-        return false;
-      oppCapturableLoc = adj;
-    }
-  }
-  if(oppCapturableLoc == NULL_LOC)
-    return false;
-
-  //Check that the capturable loc has exactly one stone
-  if(chain_data[chain_head[oppCapturableLoc]].num_locs != 1)
-    return false;
-  return true;
-}
-
-Loc Board::getKoCaptureLoc(Loc loc, Player pla) const {
-  if(colors[loc] != C_EMPTY)
-    return NULL_LOC;
-  //Check that surounding points are are all opponent owned and exactly one of them is capturable
-  Player opp = getOpp(pla);
-  Loc oppCapturableLoc = NULL_LOC;
-  for(int i = 0; i < 4; i++)
-  {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] != C_WALL && colors[adj] != opp)
+Loc Board::koCaptureWithoutLiberty(Loc loc, Player pla) const {
+  // All on-board neighbors must be opponents. Exactly one of them must
+  // be a capturable single stone; larger captures can be rejected at once.
+  const Player opp = getOpp(pla);
+  Loc candidate = NULL_LOC;
+  for(int i = 0; i<4; i++) {
+    const Loc adj = loc + adj_offsets[i];
+    if(colors[adj] == C_WALL)
+      continue;
+    if(colors[adj] != opp)
       return NULL_LOC;
-    if(colors[adj] == opp && getNumLiberties(adj) == 1) {
-      if(oppCapturableLoc != NULL_LOC)
+    const auto& chain = chain_data[chain_head[adj]];
+    if(chain.num_liberties == 1) {
+      if(candidate != NULL_LOC || chain.num_locs != 1)
         return NULL_LOC;
-      oppCapturableLoc = adj;
+      candidate = adj;
     }
   }
-  if(oppCapturableLoc == NULL_LOC)
-    return NULL_LOC;
-
-  //Check that the capturable loc has exactly one stone
-  if(chain_data[chain_head[oppCapturableLoc]].num_locs != 1)
-    return NULL_LOC;
-  return oppCapturableLoc;
-}
-
-bool Board::isAdjacentToPla(Loc loc, Player pla) const {
-  FOREACHADJ(
-    Loc adj = loc + ADJOFFSET;
-    if(colors[adj] == pla)
-      return true;
-  );
-  return false;
+  return candidate;
 }
 
 bool Board::isAdjacentOrDiagonalToPla(Loc loc, Player pla) const {
   for(int i = 0; i<8; i++) {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] == pla)
+    if(Loc adj = loc + adj_offsets[i]; colors[adj] == pla)
       return true;
   }
   return false;
@@ -589,13 +427,11 @@ bool Board::isAdjacentToChain(Loc loc, Loc chain) const {
   if(colors[chain] == C_EMPTY)
     return false;
   FOREACHADJ(
-    Loc adj = loc + ADJOFFSET;
-    if(colors[adj] == colors[chain] && chain_head[adj] == chain_head[chain])
+    if(Loc adj = loc + ADJOFFSET; colors[adj] == colors[chain] && chain_head[adj] == chain_head[chain])
       return true;
   );
   return false;
 }
-
 
 //Does this connect two pla distinct groups that are not both pass-alive and not within opponent pass-alive area either?
 bool Board::isNonPassAliveSelfConnection(Loc loc, Player pla, const Color* passAliveArea) const {
@@ -605,8 +441,7 @@ bool Board::isNonPassAliveSelfConnection(Loc loc, Player pla, const Color* passA
   Loc nonPassAliveAdjHead = NULL_LOC;
   for(int i = 0; i < 4; i++)
   {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] == pla && passAliveArea[adj] == C_EMPTY) {
+    if(Loc adj = loc + adj_offsets[i]; colors[adj] == pla && passAliveArea[adj] == C_EMPTY) {
       nonPassAliveAdjHead = chain_head[adj];
       break;
     }
@@ -617,8 +452,7 @@ bool Board::isNonPassAliveSelfConnection(Loc loc, Player pla, const Color* passA
 
   for(int i = 0; i < 4; i++)
   {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] == pla && chain_head[adj] != nonPassAliveAdjHead)
+    if(Loc adj = loc + adj_offsets[i]; colors[adj] == pla && chain_head[adj] != nonPassAliveAdjHead)
       return true;
   }
 
@@ -628,8 +462,7 @@ bool Board::isNonPassAliveSelfConnection(Loc loc, Player pla, const Color* passA
 bool Board::isEmpty() const {
   for(int y = 0; y < y_size; y++) {
     for(int x = 0; x < x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      if(colors[loc] != C_EMPTY)
+      if(Loc loc = Location::getLoc(x,y,x_size); colors[loc] != C_EMPTY)
         return false;
     }
   }
@@ -638,33 +471,25 @@ bool Board::isEmpty() const {
 
 int Board::numStonesOnBoard() const {
   int num = 0;
-  for(int y = 0; y < y_size; y++) {
-    for(int x = 0; x < x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      if(colors[loc] == C_BLACK || colors[loc] == C_WHITE)
-        num += 1;
-    }
-  }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    if(colors[loc] == C_BLACK || colors[loc] == C_WHITE)
+      num += 1;
+  });
   return num;
 }
 
 int Board::numPlaStonesOnBoard(Player pla) const {
   int num = 0;
-  for(int y = 0; y < y_size; y++) {
-    for(int x = 0; x < x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      if(colors[loc] == pla)
-        num += 1;
-    }
-  }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    if(colors[loc] == pla)
+      num += 1;
+  });
   return num;
 }
 
 bool Board::setStone(Loc loc, Color color)
 {
-  if(loc < 0 || loc >= MAX_ARR_SIZE || colors[loc] == C_WALL)
-    return false;
-  if(color != C_BLACK && color != C_WHITE && color != C_EMPTY)
+  if(!isOnBoard(loc) || (color != C_BLACK && color != C_WHITE && color != C_EMPTY))
     return false;
 
   if(colors[loc] == color)
@@ -686,9 +511,7 @@ bool Board::setStone(Loc loc, Color color)
 }
 
 bool Board::setStoneFailIfNoLibs(Loc loc, Color color) {
-  if(loc < 0 || loc >= MAX_ARR_SIZE || colors[loc] == C_WALL)
-    return false;
-  if(color != C_BLACK && color != C_WHITE && color != C_EMPTY)
+  if(!isOnBoard(loc) || (color != C_BLACK && color != C_WHITE && color != C_EMPTY))
     return false;
 
   Loc oldKoLoc = ko_loc;
@@ -726,14 +549,12 @@ bool Board::setStonesFailIfNoLibs(const std::vector<Move>& placements) {
   //First empty out all locations that we plan to set.
   //This guarantees avoiding any intermediate liberty issues.
   for(const Move& placement: placements) {
-    bool suc = setStoneFailIfNoLibs(placement.loc, C_EMPTY);
-    if(!suc)
+    if(!setStoneFailIfNoLibs(placement.loc, C_EMPTY))
       return false;
   }
   //Now set all the stones we wanted.
   for(const Move& placement: placements) {
-    bool suc = setStoneFailIfNoLibs(placement.loc, placement.pla);
-    if(!suc)
+    if(!setStoneFailIfNoLibs(placement.loc, placement.pla))
       return false;
   }
   return true;
@@ -743,25 +564,17 @@ void Board::regenChainsFromColors() {
   //Recompute the position hash from scratch and mark every stone's head as invalid (NULL_LOC) so
   //that rebuildChain, which requires unbuilt heads to point at an invalid location, can floodfill them.
   pos_hash = ZOBRIST_SIZE_X_HASH[x_size] ^ ZOBRIST_SIZE_Y_HASH[y_size];
-  for(int y = 0; y<y_size; y++) {
-    for(int x = 0; x<x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      Color c = colors[loc];
-      if(c == C_BLACK || c == C_WHITE) {
-        pos_hash ^= ZOBRIST_BOARD_HASH[loc][c];
-        chain_head[loc] = NULL_LOC;
-      }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    if(Color c = colors[loc]; c == C_BLACK || c == C_WHITE) {
+      pos_hash ^= ZOBRIST_BOARD_HASH[loc][c];
+      chain_head[loc] = NULL_LOC;
     }
-  }
+  });
   //Rebuild each chain's links and liberties by floodfilling from any not-yet-rebuilt stone.
-  for(int y = 0; y<y_size; y++) {
-    for(int x = 0; x<x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      Color c = colors[loc];
-      if((c == C_BLACK || c == C_WHITE) && chain_head[loc] == NULL_LOC)
-        rebuildChain(loc, c);
-    }
-  }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    if(Color c = colors[loc]; (c == C_BLACK || c == C_WHITE) && chain_head[loc] == NULL_LOC)
+      rebuildChain(loc, c);
+  });
 }
 
 int Board::setStonesTolerant(const std::vector<Move>& placements) {
@@ -770,9 +583,7 @@ int Board::setStonesTolerant(const std::vector<Move>& placements) {
   for(const Move& placement: placements) {
     Loc loc = placement.loc;
     Color color = placement.pla;
-    if(loc < 0 || loc >= MAX_ARR_SIZE || colors[loc] == C_WALL)
-      continue;
-    if(color != C_EMPTY && color != C_BLACK && color != C_WHITE)
+    if(!isOnBoard(loc) || (color != C_EMPTY && color != C_BLACK && color != C_WHITE))
       continue;
     colors[loc] = color;
   }
@@ -782,16 +593,12 @@ int Board::setStonesTolerant(const std::vector<Move>& placements) {
   //Find every stone whose group has zero liberties, basing the determination on the full configuration so
   //that removal is simultaneous (e.g. two touching opposing zero-liberty groups are both removed).
   int numRemoved = 0;
-  for(int y = 0; y<y_size; y++) {
-    for(int x = 0; x<x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      Color c = colors[loc];
-      if((c == C_BLACK || c == C_WHITE) && chain_data[chain_head[loc]].num_liberties == 0) {
-        colors[loc] = C_EMPTY;
-        numRemoved += 1;
-      }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    if(Color c = colors[loc]; (c == C_BLACK || c == C_WHITE) && chain_data[chain_head[loc]].num_liberties == 0) {
+      colors[loc] = C_EMPTY;
+      numRemoved += 1;
     }
-  }
+  });
   //Rebuild once more to restore valid chain bookkeeping and hash after the simultaneous removal.
   if(numRemoved > 0)
     regenChainsFromColors();
@@ -886,7 +693,6 @@ void Board::undo(Board::MoveRecord record)
   //Delete the stone played here.
   pos_hash ^= ZOBRIST_BOARD_HASH[loc][colors[loc]];
   colors[loc] = C_EMPTY;
-  // empty_list.add(loc);
 
   //Uneat opp liberties
   changeSurroundingLiberties(loc, getOpp(record.pla),+1);
@@ -959,8 +765,7 @@ void Board::undo(Board::MoveRecord record)
       //Rebuild each chain adjacent now
       for(int i = 0; i<4; i++)
       {
-        int adj = loc + adj_offsets[i];
-        if(colors[adj] == record.pla && chain_head[adj] == NULL_LOC)
+        if(int adj = loc + adj_offsets[i]; colors[adj] == record.pla && chain_head[adj] == NULL_LOC)
           rebuildChain(adj, record.pla);
       }
     }
@@ -1067,7 +872,6 @@ void Board::playMoveAssumeLegal(Loc loc, Player pla)
   chain_data[loc].num_liberties = getNumImmediateLiberties(loc);
   chain_head[loc] = loc;
   next_in_chain[loc] = loc;
-  // empty_list.remove(loc);
 
   //Merge with surrounding friendly chains and capture any necessary opp chains
   int num_captured = 0; //Number of stones captured
@@ -1157,10 +961,8 @@ int Board::countHeuristicConnectionLibertiesX2(Loc loc, Player pla) const
 {
   int num_libsX2 = 0;
   for(int i = 0; i < 4; i++) {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] == pla) {
-      int libs = chain_data[chain_head[adj]].num_liberties;
-      if(libs > 1)
+    if(Loc adj = loc + adj_offsets[i]; colors[adj] == pla) {
+      if(int libs = chain_data[chain_head[adj]].num_liberties; libs > 1)
         num_libsX2 += libs * 2 - 3;
     }
   }
@@ -1214,8 +1016,7 @@ void Board::mergeChains(Loc loc1, Loc loc2)
   {
     //Any adjacent liberty is a new liberty for head1 if it is not adjacent to a stone of head1
     FOREACHADJ(
-      Loc adj = loc + ADJOFFSET;
-      if(colors[adj] == C_EMPTY && !isLibertyOf(adj,head1))
+      if(Loc adj = loc + ADJOFFSET; colors[adj] == C_EMPTY && !isLibertyOf(adj,head1))
         numNewLiberties++;
     );
 
@@ -1253,7 +1054,6 @@ int Board::removeChain(Loc loc)
     pos_hash ^= ZOBRIST_BOARD_HASH[cur][colors[cur]];
     colors[cur] = C_EMPTY;
     num_stones_removed++;
-    // empty_list.add(cur);
 
     //For each distinct opp chain around, add a liberty to it.
     changeSurroundingLiberties(cur,opp,+1);
@@ -1319,7 +1119,6 @@ Loc Board::addChainHelper(Loc head, Loc tailTarget, Loc loc, Player pla)
   chain_head[loc] = head;
   chain_data[head].num_locs++;
   next_in_chain[loc] = tailTarget;
-  // empty_list.remove(loc);
 
   //Eat opp liberties
   changeSurroundingLiberties(loc,getOpp(pla),-1);
@@ -1328,8 +1127,7 @@ Loc Board::addChainHelper(Loc head, Loc tailTarget, Loc loc, Player pla)
   Loc nextTailTarget = loc;
   for(int i = 0; i<4; i++)
   {
-    Loc adj = loc + adj_offsets[i];
-    if(colors[adj] == C_EMPTY)
+    if(Loc adj = loc + adj_offsets[i]; colors[adj] == C_EMPTY)
       nextTailTarget = addChainHelper(head,nextTailTarget,adj,pla);
   }
   return nextTailTarget;
@@ -1409,67 +1207,6 @@ void Board::changeSurroundingLiberties(Loc loc, Player pla, int delta)
     chain_data[chain_head[adj3]].num_liberties += delta;
 }
 
-
-// Board::PointList::PointList()
-// {
-//   std::memset(list_, NULL_LOC, sizeof(list_));
-//   std::memset(indices_, -1, sizeof(indices_));
-//   size_ = 0;
-// }
-
-// Board::PointList::PointList(const Board::PointList& other)
-// {
-//   std::memcpy(list_, other.list_, sizeof(list_));
-//   std::memcpy(indices_, other.indices_, sizeof(indices_));
-//   size_ = other.size_;
-// }
-
-// void Board::PointList::operator=(const Board::PointList& other)
-// {
-//   if(this == &other)
-//     return;
-//   std::memcpy(list_, other.list_, sizeof(list_));
-//   std::memcpy(indices_, other.indices_, sizeof(indices_));
-//   size_ = other.size_;
-// }
-
-// void Board::PointList::add(Loc loc)
-// {
-//   //assert (size_ < MAX_PLAY_SIZE);
-//   list_[size_] = loc;
-//   indices_[loc] = size_;
-//   size_++;
-// }
-
-// void Board::PointList::remove(Loc loc)
-// {
-//   //assert(size_ >= 0);
-//   int index = indices_[loc];
-//   //assert(index >= 0 && index < size_);
-//   //assert(list_[index] == loc);
-//   Loc end_loc = list_[size_-1];
-//   list_[index] = end_loc;
-//   list_[size_-1] = NULL_LOC;
-//   indices_[end_loc] = index;
-//   indices_[loc] = -1;
-//   size_--;
-// }
-
-// int Board::PointList::size() const
-// {
-//   return size_;
-// }
-
-// Loc& Board::PointList::operator[](int n)
-// {
-//   assert (n < size_);
-//   return list_[n];
-// }
-
-// bool Board::PointList::contains(Loc loc) const {
-//   return indices_[loc] != -1;
-// }
-
 int Location::distance(Loc loc0, Loc loc1, int x_size) {
   int dx = getX(loc1,x_size) - getX(loc0,x_size);
   int dy = (loc1-loc0-dx) / (x_size+1);
@@ -1492,8 +1229,7 @@ int Board::findLiberties(Loc loc, vector<Loc>& buf, int bufStart, int bufIdx) co
   do
   {
     for(int i = 0; i < 4; i++) {
-      Loc lib = cur + adj_offsets[i];
-      if(colors[lib] == C_EMPTY) {
+      if(Loc lib = cur + adj_offsets[i]; colors[lib] == C_EMPTY) {
         //Check for dups
         bool foundDup = false;
         for(int j = bufStart; j < bufIdx+numFound; j++) {
@@ -1532,10 +1268,8 @@ int Board::findLibertyGainingCaptures(Loc loc, vector<Loc>& buf, int bufStart, i
   do
   {
     for(int i = 0; i < 4; i++) {
-      Loc adj = cur + adj_offsets[i];
-      if(colors[adj] == opp) {
-        Loc head = chain_head[adj];
-        if(chain_data[head].num_liberties == 1) {
+      if(Loc adj = cur + adj_offsets[i]; colors[adj] == opp) {
+        if(Loc head = chain_head[adj]; chain_data[head].num_liberties == 1) {
           bool alreadyChecked = false;
           for(int j = 0; j<numChainHeadsChecked; j++) {
             if(chainHeadsChecked[j] == head) {
@@ -1565,10 +1299,8 @@ bool Board::hasLibertyGainingCaptures(Loc loc) const {
   do
   {
     FOREACHADJ(
-      Loc adj = cur + ADJOFFSET;
-      if(colors[adj] == opp) {
-        Loc head = chain_head[adj];
-        if(chain_data[head].num_liberties == 1)
+      if(Loc adj = cur + ADJOFFSET; colors[adj] == opp) {
+        if(Loc head = chain_head[adj]; chain_data[head].num_liberties == 1)
           return true;
       }
     );
@@ -1579,9 +1311,7 @@ bool Board::hasLibertyGainingCaptures(Loc loc) const {
 }
 
 bool Board::searchIsLadderCapturedAttackerFirst2Libs(Loc loc, vector<Loc>& buf, vector<Loc>& workingMoves) {
-  if(loc < 0 || loc >= MAX_ARR_SIZE)
-    return false;
-  if(colors[loc] != C_BLACK && colors[loc] != C_WHITE)
+  if(loc < 0 || loc >= MAX_ARR_SIZE || (colors[loc] != C_BLACK && colors[loc] != C_WHITE))
     return false;
   if(chain_data[chain_head[loc]].num_liberties != 2)
     return false;
@@ -1626,9 +1356,7 @@ bool Board::searchIsLadderCapturedAttackerFirst2Libs(Loc loc, vector<Loc>& buf, 
 }
 
 bool Board::searchIsLadderCaptured(Loc loc, bool defenderFirst, vector<Loc>& buf) {
-  if(loc < 0 || loc >= MAX_ARR_SIZE)
-    return false;
-  if(colors[loc] != C_BLACK && colors[loc] != C_WHITE)
+  if(loc < 0 || loc >= MAX_ARR_SIZE || (colors[loc] != C_BLACK && colors[loc] != C_WHITE))
     return false;
 
   if(chain_data[chain_head[loc]].num_liberties > 2 || (defenderFirst && chain_data[chain_head[loc]].num_liberties > 1))
@@ -1843,8 +1571,7 @@ bool Board::searchIsLadderCaptured(Loc loc, bool defenderFirst, vector<Loc>& buf
 
     //Illegal move - treat it the same as a failed move, but don't return up a level so that we
     //loop again and just try the next move.
-    bool isMultiStoneSuicideLegal = false;
-    if(!isLegal(move,p,isMultiStoneSuicideLegal)) {
+    if(bool isMultiStoneSuicideLegal = false; !isLegal(move,p,isMultiStoneSuicideLegal)) {
       returnValue = isDefender;
       returnedFromDeeper = false;
       // if(print) cout << "illegal " << endl;
@@ -1877,13 +1604,10 @@ void Board::calculateArea(
 
   //TODO can we merge this in to calculate area for pla?
   if(nonPassAliveStones) {
-    for(int y = 0; y < y_size; y++) {
-      for(int x = 0; x < x_size; x++) {
-        Loc loc = Location::getLoc(x,y,x_size);
-        if(result[loc] == C_EMPTY)
-          result[loc] = colors[loc];
-      }
-    }
+    Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+      if(result[loc] == C_EMPTY)
+        result[loc] = colors[loc];
+    });
   }
 }
 
@@ -1903,21 +1627,17 @@ void Board::calculateIndependentLifeArea(
   calculateAreaForPla(P_WHITE,true,true,isMultiStoneSuicideLegal,basicArea);
 
   //TODO can we merge this in to calculate area for pla?
-  for(int y = 0; y < y_size; y++) {
-    for(int x = 0; x < x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      if(basicArea[loc] == C_EMPTY)
-        basicArea[loc] = colors[loc];
-    }
-  }
+  Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+    if(basicArea[loc] == C_EMPTY)
+      basicArea[loc] = colors[loc];
+  });
 
   calculateIndependentLifeAreaHelper(basicArea,result,whiteMinusBlackIndependentLifeRegionCount);
 
   if(keepTerritories) {
     for(int y = 0; y < y_size; y++) {
       for(int x = 0; x < x_size; x++) {
-        Loc loc = Location::getLoc(x,y,x_size);
-        if(basicArea[loc] != C_EMPTY && basicArea[loc] != colors[loc]) {
+        if(Loc loc = Location::getLoc(x,y,x_size); basicArea[loc] != C_EMPTY && basicArea[loc] != colors[loc]) {
           //If excludeTerritoryAdjacentToAtari (rules version 3), empty points adjacent to a chain of
           //the territory owner's own color in atari (e.g. unfilled ko mouths in seki, or the eye of
           //a group whose eye is its last liberty) don't count. Otherwise, under territory scoring
@@ -1927,8 +1647,7 @@ void Board::calculateIndependentLifeArea(
           bool adjChainInAtari = false;
           if(excludeTerritoryAdjacentToAtari && colors[loc] == C_EMPTY) {
             FOREACHADJ(
-              Loc adj = loc + ADJOFFSET;
-              if(colors[adj] == basicArea[loc] && getNumLiberties(adj) == 1)
+              if(Loc adj = loc + ADJOFFSET; colors[adj] == basicArea[loc] && getNumLiberties(adj) == 1)
                 adjChainInAtari = true;
             );
           }
@@ -1939,13 +1658,10 @@ void Board::calculateIndependentLifeArea(
     }
   }
   if(keepStones) {
-    for(int y = 0; y < y_size; y++) {
-      for(int x = 0; x < x_size; x++) {
-        Loc loc = Location::getLoc(x,y,x_size);
-        if(basicArea[loc] != C_EMPTY && basicArea[loc] == colors[loc])
-          result[loc] = basicArea[loc];
-      }
-    }
+    Location::forEachPoint(x_size,y_size,[&](int, int, Loc loc) {
+      if(basicArea[loc] != C_EMPTY && basicArea[loc] == colors[loc])
+        result[loc] = basicArea[loc];
+    });
   }
 
 }
@@ -2075,8 +1791,7 @@ void Board::calculateAreaForPla(
 
       //Push adjacent locations on to queue.
       FOREACHADJ(
-        Loc adj = loc + ADJOFFSET;
-        if((colors[adj] == C_EMPTY || colors[adj] == opp) && regionIdxByLoc[adj] == -1) {
+        if(Loc adj = loc + ADJOFFSET; (colors[adj] == C_EMPTY || colors[adj] == opp) && regionIdxByLoc[adj] == -1) {
           buildRegionQueue[buildRegionQueueTail] = adj;
           buildRegionQueueTail += 1;
           regionIdxByLoc[adj] = regionIdx;
@@ -2115,8 +1830,7 @@ void Board::calculateAreaForPla(
         assert(vStart + 4 <= vitalForPlaHeadsListsMaxLen);
         uint16_t initialVLen = 0;
         for(int i = 0; i<4; i++) {
-          Loc adj = loc + adj_offsets[i];
-          if(colors[adj] == pla) {
+          if(Loc adj = loc + adj_offsets[i]; colors[adj] == pla) {
             Loc plaHead = chain_head[adj];
             bool alreadyPresent = false;
             for(int j = 0; j<initialVLen; j++) {
@@ -2178,8 +1892,7 @@ void Board::calculateAreaForPla(
       if(plaHasBeenKilled[i])
         continue;
 
-      Loc plaHead = allPlaHeads[i];
-      if(vitalCountByPlaHead[plaHead] < 2) {
+      if(Loc plaHead = allPlaHeads[i]; vitalCountByPlaHead[plaHead] < 2) {
         plaHasBeenKilled[i] = true;
         killedAnything = true;
         //Walk the pla chain to update bordering regions
@@ -2244,8 +1957,7 @@ void Board::calculateAreaForPla(
     else {
       //Mark unsafeBigTerritories only if the opponent didn't already claim the very stones we're using to surround it as
       //pass-dead and therefore the whole thing as pass-alive-territory.
-      bool shouldMarkIfEmpty = (unsafeBigTerritories && !containsOpp[i] && atLeastOnePla);
-      if(shouldMarkIfEmpty) {
+      if((unsafeBigTerritories && !containsOpp[i] && atLeastOnePla)) {
         Loc cur = head;
         do {
           if(result[cur] == C_EMPTY)
@@ -2257,7 +1969,6 @@ void Board::calculateAreaForPla(
   }
 }
 
-
 void Board::calculateIndependentLifeAreaHelper(
   const Color* basicArea,
   Color* result,
@@ -2268,17 +1979,14 @@ void Board::calculateIndependentLifeAreaHelper(
 
   //Iterate through all the regions that players own via area scoring and mark
   //all the ones that are touching dame OR that contain an atari stone
-  bool isSeki[MAX_ARR_SIZE];
-  for(int i = 0; i<MAX_ARR_SIZE; i++)
-    isSeki[i] = false;
+  bool isSeki[MAX_ARR_SIZE]{};
 
   int queueHead = 0;
   int queueTail = 0;
 
   for(int y = 0; y < y_size; y++) {
     for(int x = 0; x < x_size; x++) {
-      Loc loc = Location::getLoc(x,y,x_size);
-      if(basicArea[loc] != C_EMPTY && !isSeki[loc]) {
+      if(Loc loc = Location::getLoc(x,y,x_size); basicArea[loc] != C_EMPTY && !isSeki[loc]) {
         if(
           //Stone of player owning the area is in atari? Treat as seki.
           (colors[loc] == basicArea[loc] && getNumLiberties(loc) == 1) ||
@@ -2297,8 +2005,7 @@ void Board::calculateIndependentLifeAreaHelper(
 
             //Look all around it, floodfill
             FOREACHADJ(
-              Loc adj = nextLoc + ADJOFFSET;
-              if(basicArea[adj] == pla && !isSeki[adj]) {
+              if(Loc adj = nextLoc + ADJOFFSET; basicArea[adj] == pla && !isSeki[adj]) {
                 isSeki[adj] = true;
                 queue[queueTail++] = adj;
               }
@@ -2328,8 +2035,7 @@ void Board::calculateIndependentLifeAreaHelper(
 
           //Look all around it, floodfill
           FOREACHADJ(
-            Loc adj = nextLoc + ADJOFFSET;
-            if(basicArea[adj] == pla && result[adj] != basicArea[adj]) {
+            if(Loc adj = nextLoc + ADJOFFSET; basicArea[adj] == pla && result[adj] != basicArea[adj]) {
               result[adj] = basicArea[adj];
               queue[queueTail++] = adj;
             }
@@ -2340,14 +2046,10 @@ void Board::calculateIndependentLifeAreaHelper(
   }
 }
 
-
-
 void Board::checkConsistency() const {
   const string errLabel = string("Board::checkConsistency(): ");
 
-  bool chainLocChecked[MAX_ARR_SIZE];
-  for(int i = 0; i<MAX_ARR_SIZE; i++)
-    chainLocChecked[i] = false;
+  bool chainLocChecked[MAX_ARR_SIZE]{};
 
   vector<Loc> buf;
   auto checkChainConsistency = [&buf,errLabel,&chainLocChecked,this](Loc loc) {
@@ -2392,13 +2094,11 @@ void Board::checkConsistency() const {
     if(data.num_liberties <= 0)
       throw StringError(errLabel + "Chain data liberties is nonpositive");
 
-    int numFoundLibs = findLiberties(loc,buf,0,0);
-    if(numFoundLibs != data.num_liberties)
+    if(int numFoundLibs = findLiberties(loc,buf,0,0); numFoundLibs != data.num_liberties)
       throw StringError(errLabel + "FindLiberties found a different number of libs");
   };
 
   Hash128 tmp_pos_hash = ZOBRIST_SIZE_X_HASH[x_size] ^ ZOBRIST_SIZE_Y_HASH[y_size];
-  // int emptyCount = 0;
   for(Loc loc = 0; loc < MAX_ARR_SIZE; loc++) {
     int x = Location::getX(loc,x_size);
     int y = Location::getY(loc,x_size);
@@ -2411,20 +2111,14 @@ void Board::checkConsistency() const {
         if(!chainLocChecked[loc])
           checkChainConsistency(loc);
         for(int i = 0; i<4; i++) {
-          Loc adj = loc + adj_offsets[i];
-          if(colors[adj] == colors[loc] && chain_head[adj] != chain_head[loc])
+          if(Loc adj = loc + adj_offsets[i]; colors[adj] == colors[loc] && chain_head[adj] != chain_head[loc])
             throw StringError(errLabel + "Adjacent stones of the same color are in different chains");
         }
-        // if(empty_list.contains(loc))
-        //   throw StringError(errLabel + "Empty list contains filled location");
 
         tmp_pos_hash ^= ZOBRIST_BOARD_HASH[loc][colors[loc]];
         tmp_pos_hash ^= ZOBRIST_BOARD_HASH[loc][C_EMPTY];
       }
       else if(colors[loc] == C_EMPTY) {
-        // if(!empty_list.contains(loc))
-        //   throw StringError(errLabel + "Empty list doesn't contain empty location");
-        // emptyCount += 1;
       }
       else
         throw StringError(errLabel + "Non-(black,white,empty) value within board legal area");
@@ -2434,22 +2128,9 @@ void Board::checkConsistency() const {
   if(pos_hash != tmp_pos_hash)
     throw StringError(errLabel + "Pos hash does not match expected");
 
-  // if(empty_list.size_ != emptyCount)
-  //   throw StringError(errLabel + "Empty list size is not the number of empty points");
-  // for(int i = 0; i<emptyCount; i++) {
-  //   Loc loc = empty_list.list_[i];
-  //   int x = Location::getX(loc,x_size);
-  //   int y = Location::getY(loc,x_size);
-  //   if(x < 0 || x >= x_size || y < 0 || y >= y_size)
-  //     throw StringError(errLabel + "Invalid empty list loc");
-  //   if(empty_list.indices_[loc] != i)
-  //     throw StringError(errLabel + "Empty list index for loc in index i is not i");
-  // }
-
   if(ko_loc != NULL_LOC) {
     int x = Location::getX(ko_loc,x_size);
-    int y = Location::getY(ko_loc,x_size);
-    if(x < 0 || x >= x_size || y < 0 || y >= y_size)
+    if(int y = Location::getY(ko_loc,x_size); x < 0 || x >= x_size || y < 0 || y >= y_size)
       throw StringError(errLabel + "Invalid simple ko loc");
     if(colors[ko_loc] != C_EMPTY)
       throw StringError(errLabel + "Simple ko loc is not empty");
@@ -2467,28 +2148,12 @@ void Board::checkConsistency() const {
 bool Board::isEqualForTesting(const Board& other, bool checkNumCaptures, bool checkSimpleKo) const {
   checkConsistency();
   other.checkConsistency();
-  if(x_size != other.x_size)
-    return false;
-  if(y_size != other.y_size)
-    return false;
-  if(checkSimpleKo && ko_loc != other.ko_loc)
-    return false;
-  if(checkNumCaptures && numBlackCaptures != other.numBlackCaptures)
-    return false;
-  if(checkNumCaptures && numWhiteCaptures != other.numWhiteCaptures)
-    return false;
-  if(pos_hash != other.pos_hash)
-    return false;
-  for(int i = 0; i<MAX_ARR_SIZE; i++) {
-    if(colors[i] != other.colors[i])
-      return false;
-  }
-  //We don't require that the chain linked lists are in the same order.
-  //Consistency check ensures that all the linked lists are consistent with colors array, which we checked.
-  return true;
+  // The consistency checks guarantee valid chain lists. Their order is immaterial.
+  return x_size == other.x_size && y_size == other.y_size &&
+    (!checkSimpleKo || ko_loc == other.ko_loc) &&
+    (!checkNumCaptures || (numBlackCaptures == other.numBlackCaptures && numWhiteCaptures == other.numWhiteCaptures)) &&
+    pos_hash == other.pos_hash && std::equal(colors,colors + MAX_ARR_SIZE,other.colors);
 }
-
-
 
 //IO FUNCS------------------------------------------------------------------------------------------
 
@@ -2537,8 +2202,7 @@ bool PlayerIO::tryParsePlayer(const string& s, Player& pla) {
 
 Player PlayerIO::parsePlayer(const string& s) {
   Player pla = C_EMPTY;
-  bool suc = tryParsePlayer(s,pla);
-  if(!suc)
+  if(!tryParsePlayer(s,pla))
     throw StringError("Could not parse player: " + s);
   return pla;
 }
@@ -2616,8 +2280,7 @@ bool Location::tryOfString(const string& str, int x_size, int y_size, Loc& resul
     int x;
     int y;
     bool sucX = Global::tryStringToInt(pieces[0],x);
-    bool sucY = Global::tryStringToInt(pieces[1],y);
-    if(!sucX || !sucY)
+    if(bool sucY = Global::tryStringToInt(pieces[1],y); !sucX || !sucY)
       return false;
     if(x < 0 || y < 0 || x >= x_size || y >= y_size)
       return false;
@@ -2642,8 +2305,7 @@ bool Location::tryOfString(const string& str, int x_size, int y_size, Loc& resul
     }
 
     int y;
-    bool sucY = Global::tryStringToInt(s,y);
-    if(!sucY)
+    if(!Global::tryStringToInt(s,y))
       return false;
     y = y_size - y;
     if(x < 0 || y < 0 || x >= x_size || y >= y_size)
@@ -2686,7 +2348,6 @@ Loc Location::ofStringAllowNull(const string& str, int x_size, int y_size) {
 Loc Location::ofString(const string& str, const Board& b) {
   return ofString(str,b.x_size,b.y_size);
 }
-
 
 Loc Location::ofStringAllowNull(const string& str, const Board& b) {
   return ofStringAllowNull(str,b.x_size,b.y_size);
@@ -2765,7 +2426,6 @@ ostream& operator<<(ostream& out, const Board& board) {
   return out;
 }
 
-
 string Board::toStringSimple(const Board& board, char lineDelimiter) {
   string s;
   for(int y = 0; y < board.y_size; y++) {
@@ -2786,8 +2446,7 @@ Board Board::parseBoard(int xSize, int ySize, const string& s, char lineDelimite
   if(lines.size() == ySize+1 && Global::isPrefix(lines[0],"A"))
     lines.erase(lines.begin());
 
-  if(lines.size() != ySize)
-    throw StringError("Board::parseBoard - string has different number of board rows than ySize");
+  StringError::raiseIf(lines.size() != ySize, "Board::parseBoard - string has different number of board rows than ySize");
 
   for(int y = 0; y<ySize; y++) {
     string line = Global::trim(lines[y]);
@@ -2803,22 +2462,17 @@ Board Board::parseBoard(int xSize, int ySize, const string& s, char lineDelimite
 
     for(int x = 0; x<xSize; x++) {
       char c;
-      if(line.length() == xSize)
-        c = line[x];
-      else
-        c = line[x*2];
+      c = line.length() == xSize ? line[x] : line[x*2];
 
       Loc loc = Location::getLoc(x,y,board.x_size);
       if(c == '.' || c == ' ' || c == '*' || c == ',' || c == '`')
         continue;
       else if(c == 'o' || c == 'O') {
-        bool suc = board.setStoneFailIfNoLibs(loc,P_WHITE);
-        if(!suc)
+        if(!board.setStoneFailIfNoLibs(loc,P_WHITE))
           throw StringError(string("Board::parseBoard - zero-liberty group near ") + Location::toString(loc,board));
       }
       else if(c == 'x' || c == 'X') {
-        bool suc = board.setStoneFailIfNoLibs(loc,P_BLACK);
-        if(!suc)
+        if(!board.setStoneFailIfNoLibs(loc,P_BLACK))
           throw StringError(string("Board::parseBoard - zero-liberty group near ") + Location::toString(loc,board));
       }
       else
@@ -2849,11 +2503,9 @@ Board Board::ofJson(const nlohmann::json& data) {
   return board;
 }
 
-
 bool Board::isAdjacentToPlaHead(Player pla, Loc loc, Loc plaHead) const {
   FOREACHADJ(
-    Loc adj = loc + ADJOFFSET;
-    if(colors[adj] == pla && chain_head[adj] == plaHead)
+    if(Loc adj = loc + ADJOFFSET; colors[adj] == pla && chain_head[adj] == plaHead)
       return true;
   );
   return false;
@@ -2877,8 +2529,7 @@ bool Board::countEmptyHelper(bool* emptyCounted, Loc initialLoc, int& count, int
   while(numExpanded < numLeft) {
     Loc loc = toExpand[numExpanded++];
     FOREACHADJ(
-      Loc adj = loc + ADJOFFSET;
-      if(colors[adj] == C_EMPTY && !emptyCounted[adj]) {
+      if(Loc adj = loc + ADJOFFSET; colors[adj] == C_EMPTY && !emptyCounted[adj]) {
         count += 1;
         emptyCounted[adj] = true;
         if(count > bound)
@@ -2914,8 +2565,7 @@ bool Board::simpleRepetitionBoundGt(Loc loc, int bound) const {
     Loc cur = loc;
     do {
       for(int i = 0; i < 4; i++) {
-        Loc lib = cur + adj_offsets[i];
-        if(colors[lib] == C_EMPTY) {
+        if(Loc lib = cur + adj_offsets[i]; colors[lib] == C_EMPTY) {
           if(countEmptyHelper(emptyCounted, lib, count, bound))
             return true;
         }

@@ -1,5 +1,8 @@
 #include "../neuralnet/desc.h"
 
+#include <type_traits>
+#include <utility>
+
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -19,12 +22,42 @@ using namespace std;
 #error Define BYTE_ORDER to be equal to either LITTLE_ENDIAN or BIG_ENDIAN
 #endif
 
-static void checkWeightFinite(float f, const string& name) {
-  if(!isfinite(f))
-    throw StringError(name + ": Nan or infinite neural net weight or parameter");
+namespace {
+// Preserve the original layer and error text. Formatting a diagnostic is
+// unnecessary on the normal path through the model reader.
+template<class... Args>
+void rejectLayer(bool invalid, const string& layer, const char* detail, Args... args) {
+  if(!invalid)
+    return;
+  if constexpr(sizeof...(args) == 0)
+    throw StringError(layer + ": " + detail);
+  else
+    throw StringError(layer + ": " + Global::strprintf(detail,args...));
 }
-#define CHECKFINITE(x, name) \
-  { checkWeightFinite((x), name); }
+
+template<class... Fields>
+void readLayerFields(istream& in, const string& layer, const char* error, Fields&... fields) {
+  (in >> ... >> fields);
+  rejectLayer(in.fail(),layer,error);
+}
+
+void readReserved(istream& in, const string& name, const char* section, const char* letters) {
+  for(; *letters != '\0'; ++letters) {
+    int unused = 0;
+    in >> unused;
+    rejectLayer(unused != 0,name,"unknown/unsupported %s option %c: %d",section,*letters,unused);
+  }
+}
+}
+
+static void checkDimensions(const string& layer, int left, int right, const char* detail) {
+  rejectLayer(left != right,layer,detail,left,right);
+}
+
+// Stringify the same expressions we compare, so the dimension names in
+// failure messages cannot drift out of sync with the actual checks.
+#define CHECK_DIMENSIONS(layer,left,right) \
+  checkDimensions(layer,(left),(right),#left " (%d) != " #right " (%d)")
 
 // Bounds on layer sizes read from a model file, far above any real model, so that a malformed file
 // cannot overflow the size computations below.
@@ -66,19 +99,15 @@ static void readFloats(istream& in, size_t numFloats, bool binaryFloats, const s
           throw StringError(name + ": could not read float weights. Invalid model - perhaps you are trying to load a .txt.gz model as a .bin.gz model?");
         }
       }
-      s += (char)in.get();
-      s += (char)in.get();
-      s += (char)in.get();
-      s += (char)in.get();
-      if(s != "BIN@")
-        throw StringError(name + ": did not find expected header for binary float block");
+      for(int i = 0; i<4; i++)
+        s += (char)in.get();
+      rejectLayer(s != "BIN@",name,"did not find expected header for binary float block");
     }
     float* data = buf.data();
     char* bytes = (char*)data;
     in.read(bytes, numFloats*sizeof(float));
 
-    if(in.fail())
-      throw StringError(name + ": did not find the expected number of floats in binary float block");
+    rejectLayer(in.fail(),name,"did not find the expected number of floats in binary float block");
 
 #if BYTE_ORDER == BIG_ENDIAN
     for(size_t i = 0; i<numFloats; i++) {
@@ -92,7 +121,7 @@ static void readFloats(istream& in, size_t numFloats, bool binaryFloats, const s
   //Flush fp32 subnormals to zero. Some model files have such values, which is negligible for behavior
   //but CPU arithmetic on them is extremely slow.
   for(size_t i = 0; i<numFloats; i++) {
-    CHECKFINITE(buf[i],name);
+    rejectLayer(!isfinite(buf[i]),name,"Nan or infinite neural net weight or parameter");
     if(std::fpclassify(buf[i]) == FP_SUBNORMAL)
       buf[i] = 0.0f;
   }
@@ -110,42 +139,27 @@ static void parseResidualBlockStack(
   std::vector<std::pair<int, unique_ptr_void>>& blocks
 );
 
-
 //-----------------------------------------------------------------------------
 
 ConvLayerDesc::ConvLayerDesc()
   : convYSize(0), convXSize(0), inChannels(0), outChannels(0), dilationY(1), dilationX(1) {}
 
 ConvLayerDesc::ConvLayerDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  in >> convYSize;
-  in >> convXSize;
-  in >> inChannels;
-  in >> outChannels;
-  in >> dilationY;
-  in >> dilationX;
+  readLayerFields(in,name,"convlayer failed to parse sizes and channels and dilations",
+    name,convYSize,convXSize,inChannels,outChannels,dilationY,dilationX);
 
-  if(in.fail())
-    throw StringError(name + ": convlayer failed to parse sizes and channels and dilations");
-
-  if(convXSize <= 0 || convYSize <= 0)
-    throw StringError(name + ": convolution filter sizes must be positive");
-  if(inChannels <= 0 || outChannels <= 0)
-    throw StringError(name + ": number of in and out channels must be positive");
-  if(dilationX <= 0 || dilationY <= 0)
-    throw StringError(name + ": dilation factors must be positive");
-  if(convXSize % 2 != 1 || convYSize % 2 != 1)
-    throw StringError(name + ": convolution filter sizes must be odd, found even sizes");
+  rejectLayer(convXSize <= 0 || convYSize <= 0,name,"convolution filter sizes must be positive");
+  rejectLayer(inChannels <= 0 || outChannels <= 0,name,"number of in and out channels must be positive");
+  rejectLayer(dilationX <= 0 || dilationY <= 0,name,"dilation factors must be positive");
+  rejectLayer(convXSize % 2 != 1 || convYSize % 2 != 1,name,"convolution filter sizes must be odd, found even sizes");
 
   // Bound the sizes before multiplying them, so that the weight count cannot overflow. Backends
   // index weights with int, so the count must also fit in an int.
-  if(convYSize > MAX_CONV_SIZE || convXSize > MAX_CONV_SIZE)
-    throw StringError(name + ": convolution filter size too large");
+  rejectLayer(convYSize > MAX_CONV_SIZE || convXSize > MAX_CONV_SIZE,name,"convolution filter size too large");
   if(inChannels > MAX_LAYER_CHANNELS || outChannels > MAX_LAYER_CHANNELS)
     throw StringError(name + ": number of in or out channels too large");
   const size_t numWeights = (size_t)convYSize * convXSize * inChannels * outChannels;
-  if(numWeights > (size_t)INT32_MAX)
-    throw StringError(name + ": too many convolution weights");
+  rejectLayer(numWeights > (size_t)INT32_MAX,name,"too many convolution weights");
 
   // Model file order is y,x,ic,oc
   // Cuda's order is oc,ic,y,x
@@ -168,24 +182,7 @@ ConvLayerDesc::ConvLayerDesc(istream& in, bool binaryFloats) {
       }
     }
   }
-  if(in.fail())
-    throw StringError(name + ": convlayer failed to expected number of float weights");
-}
-
-ConvLayerDesc::ConvLayerDesc(ConvLayerDesc&& other) {
-  *this = std::move(other);
-}
-
-ConvLayerDesc& ConvLayerDesc::operator=(ConvLayerDesc&& other) {
-  name = std::move(other.name);
-  convYSize = other.convYSize;
-  convXSize = other.convXSize;
-  inChannels = other.inChannels;
-  outChannels = other.outChannels;
-  dilationY = other.dilationY;
-  dilationX = other.dilationX;
-  weights = std::move(other.weights);
-  return *this;
+  rejectLayer(in.fail(),name,"convlayer failed to expected number of float weights");
 }
 
 double ConvLayerDesc::getSpatialConvDepth() const {
@@ -194,10 +191,6 @@ double ConvLayerDesc::getSpatialConvDepth() const {
   // 5x5 = 2
   // ...
   return (convYSize + convXSize - 2) / 4.0;
-}
-
-int64_t ConvLayerDesc::getNumParameters() const {
-  return (int64_t)weights.size();
 }
 
 void ConvLayerDesc::scaleOutputChannels(const std::vector<float>& scaling) {
@@ -224,45 +217,26 @@ void ConvLayerDesc::releaseWeights() {
 BatchNormLayerDesc::BatchNormLayerDesc() : numChannels(0), epsilon(0.001f), hasScale(false), hasBias(false) {}
 
 BatchNormLayerDesc::BatchNormLayerDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  in >> numChannels;
-  in >> epsilon;
-  in >> hasScale;
-  in >> hasBias;
-
-  if(in.fail())
-    throw StringError(name + ": bnlayer failed to parse num channels and epsilon and hasScale and hasBias");
+  readLayerFields(in,name,"bnlayer failed to parse num channels and epsilon and hasScale and hasBias",
+    name,numChannels,epsilon,hasScale,hasBias);
 
   if(numChannels < 1)
     throw StringError(name + ": numChannels (" + Global::intToString(numChannels) + ") < 1");
   if(!(epsilon > 0) || !isfinite(epsilon))
     throw StringError(name + ": epsilon (" + Global::floatToString(epsilon) + ") is not positive and finite");
 
-  vector<float> floats;
-  readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-  mean = floats;
-  readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-  variance = floats;
+  readFloats(in, (size_t)numChannels, binaryFloats, name, mean);
+  readFloats(in, (size_t)numChannels, binaryFloats, name, variance);
 
-  if(hasScale) {
-    readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-    scale = floats;
-  }
-  else {
-    scale.resize(numChannels);
-    for(int c = 0; c < numChannels; c++)
-      scale[c] = 1.0;
-  }
+  if(hasScale)
+    readFloats(in, (size_t)numChannels, binaryFloats, name, scale);
+  else
+    scale.assign(numChannels,1.0f);
 
-  if(hasBias) {
-    readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-    bias = floats;
-  }
-  else {
-    bias.resize(numChannels);
-    for(int c = 0; c < numChannels; c++)
-      bias[c] = 0.0;
-  }
+  if(hasBias)
+    readFloats(in, (size_t)numChannels, binaryFloats, name, bias);
+  else
+    bias.assign(numChannels,0.0f);
 
   if(in.fail())
     throw StringError(
@@ -270,26 +244,6 @@ BatchNormLayerDesc::BatchNormLayerDesc(istream& in, bool binaryFloats) {
 
   computeMerged();
 }
-
-BatchNormLayerDesc::BatchNormLayerDesc(BatchNormLayerDesc&& other) {
-  *this = std::move(other);
-}
-
-BatchNormLayerDesc& BatchNormLayerDesc::operator=(BatchNormLayerDesc&& other) {
-  name = std::move(other.name);
-  numChannels = other.numChannels;
-  epsilon = other.epsilon;
-  hasScale = other.hasScale;
-  hasBias = other.hasBias;
-  mean = std::move(other.mean);
-  variance = std::move(other.variance);
-  scale = std::move(other.scale);
-  bias = std::move(other.bias);
-  mergedScale = std::move(other.mergedScale);
-  mergedBias = std::move(other.mergedBias);
-  return *this;
-}
-
 
 int64_t BatchNormLayerDesc::getNumParameters() const {
   // Count the learnable scale and bias (gamma/beta); mean and variance are running
@@ -392,7 +346,6 @@ void BatchNormLayerDesc::releaseWeights() {
   std::vector<float>().swap(mergedBias);
 }
 
-
 //-----------------------------------------------------------------------------
 
 ActivationLayerDesc::ActivationLayerDesc() : name(), activation(ACTIVATION_RELU) {}
@@ -418,16 +371,6 @@ ActivationLayerDesc::ActivationLayerDesc(istream& in, int modelVersion) {
   else {
     activation = ACTIVATION_RELU;
   }
-}
-
-ActivationLayerDesc::ActivationLayerDesc(ActivationLayerDesc&& other) {
-  *this = std::move(other);
-}
-
-ActivationLayerDesc& ActivationLayerDesc::operator=(ActivationLayerDesc&& other) {
-  name = std::move(other.name);
-  activation = other.activation;
-  return *this;
 }
 
 // Scale 8 means that all activations in the relevant part of the net are divided by 8
@@ -467,20 +410,13 @@ void ActivationLayerDesc::applyScale8ToReduceActivations() {
 MatMulLayerDesc::MatMulLayerDesc() : name(), inChannels(0), outChannels(0), weights() {}
 
 MatMulLayerDesc::MatMulLayerDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  in >> inChannels;
-  in >> outChannels;
-
-  if(in.fail())
-    throw StringError(name + ": matmullayer failed to parse num channels");
-  if(inChannels <= 0 || outChannels <= 0)
-    throw StringError(name + ": number of in and out channels must be positive");
+  readLayerFields(in,name,"matmullayer failed to parse num channels",name,inChannels,outChannels);
+  rejectLayer(inChannels <= 0 || outChannels <= 0,name,"number of in and out channels must be positive");
 
   if(inChannels > MAX_LAYER_CHANNELS || outChannels > MAX_LAYER_CHANNELS)
     throw StringError(name + ": number of in or out channels too large");
   const size_t numWeights = (size_t)inChannels * outChannels;
-  if(numWeights > (size_t)INT32_MAX)
-    throw StringError(name + ": too many matmul weights");
+  rejectLayer(numWeights > (size_t)INT32_MAX,name,"too many matmul weights");
 
   // Model file order is ic,oc
   // Cublas order used is also ic,oc since we transpose
@@ -497,25 +433,7 @@ MatMulLayerDesc::MatMulLayerDesc(istream& in, bool binaryFloats) {
       weights[oc * ocStride + ic * icStride] = w;
     }
   }
-  if(in.fail())
-    throw StringError(name + ": matmullayer failed to parse expected number of matmul weights");
-}
-
-MatMulLayerDesc::MatMulLayerDesc(MatMulLayerDesc&& other) {
-  *this = std::move(other);
-}
-
-MatMulLayerDesc& MatMulLayerDesc::operator=(MatMulLayerDesc&& other) {
-  name = std::move(other.name);
-  inChannels = other.inChannels;
-  outChannels = other.outChannels;
-  weights = std::move(other.weights);
-  return *this;
-}
-
-
-int64_t MatMulLayerDesc::getNumParameters() const {
-  return (int64_t)weights.size();
+  rejectLayer(in.fail(),name,"matmullayer failed to parse expected number of matmul weights");
 }
 
 void MatMulLayerDesc::scaleOutputChannels(const std::vector<float>& scaling) {
@@ -533,43 +451,19 @@ void MatMulLayerDesc::releaseWeights() {
   std::vector<float>().swap(weights);
 }
 
-
 //-----------------------------------------------------------------------------
 
 MatBiasLayerDesc::MatBiasLayerDesc() : name(), numChannels(0), weights() {}
 
 MatBiasLayerDesc::MatBiasLayerDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  in >> numChannels;
-
-  if(in.fail())
-    throw StringError(name + ": matbiaslayer failed to parse num channels");
-  if(numChannels <= 0)
-    throw StringError(name + ": number of channels must be positive");
+  readLayerFields(in,name,"matbiaslayer failed to parse num channels",name,numChannels);
+  rejectLayer(numChannels <= 0,name,"number of channels must be positive");
 
   weights.resize(numChannels);
 
-  vector<float> floats;
-  readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-  weights = floats;
+  readFloats(in, (size_t)numChannels, binaryFloats, name, weights);
 
-  if(in.fail())
-    throw StringError(name + ": matbiaslayer failed to parse expected number of matbias weights");
-}
-
-MatBiasLayerDesc::MatBiasLayerDesc(MatBiasLayerDesc&& other) {
-  *this = std::move(other);
-}
-
-MatBiasLayerDesc& MatBiasLayerDesc::operator=(MatBiasLayerDesc&& other) {
-  name = std::move(other.name);
-  numChannels = other.numChannels;
-  weights = std::move(other.weights);
-  return *this;
-}
-
-int64_t MatBiasLayerDesc::getNumParameters() const {
-  return (int64_t)weights.size();
+  rejectLayer(in.fail(),name,"matbiaslayer failed to parse expected number of matbias weights");
 }
 
 void MatBiasLayerDesc::applyScale8ToReduceActivations() {
@@ -587,9 +481,7 @@ void MatBiasLayerDesc::releaseWeights() {
 ResidualBlockDesc::ResidualBlockDesc() {}
 
 ResidualBlockDesc::ResidualBlockDesc(istream& in, int modelVersion, bool binaryFloats) {
-  in >> name;
-  if(in.fail())
-    throw StringError(name + ": res block failed to parse name");
+  readLayerFields(in,name,"res block failed to parse name",name);
 
   preBN = BatchNormLayerDesc(in,binaryFloats);
   preActivation = ActivationLayerDesc(in,modelVersion);
@@ -598,36 +490,11 @@ ResidualBlockDesc::ResidualBlockDesc(istream& in, int modelVersion, bool binaryF
   midActivation = ActivationLayerDesc(in,modelVersion);
   finalConv = ConvLayerDesc(in,binaryFloats);
 
-  if(preBN.numChannels != regularConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": preBN.numChannels (%d) != regularConv.inChannels (%d)", preBN.numChannels, regularConv.inChannels));
-  if(midBN.numChannels != regularConv.outChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": midBN.numChannels (%d) != regularConv.outChannels (%d)", midBN.numChannels, regularConv.outChannels));
-  if(midBN.numChannels != finalConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": midBN.numChannels (%d) != finalConv.inChannels (%d)", midBN.numChannels, finalConv.inChannels));
+  CHECK_DIMENSIONS(name,preBN.numChannels,regularConv.inChannels);
+  CHECK_DIMENSIONS(name,midBN.numChannels,regularConv.outChannels);
+  CHECK_DIMENSIONS(name,midBN.numChannels,finalConv.inChannels);
 
-  if(in.fail())
-    throw StringError(name + ": res block parse failure (istream fail() return true)");
-}
-
-ResidualBlockDesc::ResidualBlockDesc(ResidualBlockDesc&& other) {
-  *this = std::move(other);
-}
-
-ResidualBlockDesc& ResidualBlockDesc::operator=(ResidualBlockDesc&& other) {
-  name = std::move(other.name);
-  preBN = std::move(other.preBN);
-  preActivation = std::move(other.preActivation);
-  regularConv = std::move(other.regularConv);
-  midBN = std::move(other.midBN);
-  midActivation = std::move(other.midActivation);
-  finalConv = std::move(other.finalConv);
-  return *this;
+  rejectLayer(in.fail(),name,"res block parse failure (istream fail() return true)");
 }
 
 void ResidualBlockDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
@@ -635,37 +502,43 @@ void ResidualBlockDesc::iterConvLayers(const std::function<void(const ConvLayerD
   f(finalConv);
 }
 
-double ResidualBlockDesc::getSpatialConvDepth() const {
-  return regularConv.getSpatialConvDepth() + finalConv.getSpatialConvDepth();
+template<class... Layers>
+static int64_t layerParameters(const Layers&... layers) {
+  return (int64_t{0} + ... + layers.getNumParameters());
+}
+
+template<class... Layers>
+static void releaseLayers(Layers&... layers) {
+  (layers.releaseWeights(), ...);
+}
+
+template<class... Layers>
+static void scaleLayersByEighth(Layers&... layers) {
+  (layers.applyScale8ToReduceActivations(), ...);
+}
+
+// Push small factors into every contributor to this normalization's input.
+template<class... Layers>
+static void foldChannelFactors(BatchNormLayerDesc& norm, Layers&... layers) {
+  std::vector<float> factors;
+  norm.extractChannelFactorsAbsLtOne(factors);
+  (layers.scaleOutputChannels(factors), ...);
 }
 
 int64_t ResidualBlockDesc::getNumParameters() const {
-  return
-    preBN.getNumParameters() +
-    regularConv.getNumParameters() +
-    midBN.getNumParameters() +
-    finalConv.getNumParameters();
+  return layerParameters(preBN,regularConv,midBN,finalConv);
 }
 
 void ResidualBlockDesc::transformToReduceActivations() {
-  // Merge in any multiplications by values less than 1.0 to happen earlier.
-  std::vector<float> channelFactors;
-  midBN.extractChannelFactorsAbsLtOne(channelFactors);
-  regularConv.scaleOutputChannels(channelFactors);
+  foldChannelFactors(midBN,regularConv);
 }
 
 void ResidualBlockDesc::applyScale8ToReduceActivations() {
-  preBN.applyScale8ToReduceActivations();
-  preActivation.applyScale8ToReduceActivations();
-  midBN.applyScale8ToReduceActivations();
-  midActivation.applyScale8ToReduceActivations();
+  scaleLayersByEighth(preBN,preActivation,midBN,midActivation);
 }
 
 void ResidualBlockDesc::releaseWeights() {
-  preBN.releaseWeights();
-  regularConv.releaseWeights();
-  midBN.releaseWeights();
-  finalConv.releaseWeights();
+  releaseLayers(preBN,regularConv,midBN,finalConv);
 }
 
 //-----------------------------------------------------------------------------
@@ -673,9 +546,7 @@ void ResidualBlockDesc::releaseWeights() {
 GlobalPoolingResidualBlockDesc::GlobalPoolingResidualBlockDesc() {}
 
 GlobalPoolingResidualBlockDesc::GlobalPoolingResidualBlockDesc(istream& in, int vrsn, bool binaryFloats) {
-  in >> name;
-  if(in.fail())
-    throw StringError(name + ": gpool res block failed to parse name");
+  readLayerFields(in,name,"gpool res block failed to parse name",name);
   modelVersion = vrsn;
   preBN = BatchNormLayerDesc(in,binaryFloats);
   preActivation = ActivationLayerDesc(in,modelVersion);
@@ -688,59 +559,19 @@ GlobalPoolingResidualBlockDesc::GlobalPoolingResidualBlockDesc(istream& in, int 
   midActivation = ActivationLayerDesc(in,modelVersion);
   finalConv = ConvLayerDesc(in,binaryFloats);
 
-  if(preBN.numChannels != regularConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": preBN.numChannels (%d) != regularConv.inChannels (%d)", preBN.numChannels, regularConv.inChannels));
-  if(preBN.numChannels != gpoolConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": preBN.numChannels (%d) != gpoolConv.inChannels (%d)", preBN.numChannels, gpoolConv.inChannels));
-  if(gpoolBN.numChannels != gpoolConv.outChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": gpoolBN.numChannels (%d) != gpoolConv.outChannels (%d)", gpoolBN.numChannels, gpoolConv.outChannels));
-  if(gpoolBN.numChannels * 3 != gpoolToBiasMul.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": gpoolBN.numChannels * 3 (%d) != gpoolToBiasMul.inChannels (%d)",
-               gpoolBN.numChannels * 3,
-               gpoolToBiasMul.inChannels));
-  if(midBN.numChannels != regularConv.outChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": midBN.numChannels (%d) != regularConv.outChannels (%d)", midBN.numChannels, regularConv.outChannels));
+  CHECK_DIMENSIONS(name,preBN.numChannels,regularConv.inChannels);
+  CHECK_DIMENSIONS(name,preBN.numChannels,gpoolConv.inChannels);
+  CHECK_DIMENSIONS(name,gpoolBN.numChannels,gpoolConv.outChannels);
+  CHECK_DIMENSIONS(name,gpoolBN.numChannels * 3,gpoolToBiasMul.inChannels);
+  CHECK_DIMENSIONS(name,midBN.numChannels,regularConv.outChannels);
   if(midBN.numChannels != gpoolToBiasMul.outChannels)
     throw StringError(
       name +
       Global::strprintf(
         ": midBN.numChannels (%d) != gpoolToBiasMul.outChannels (%d)", midBN.numChannels, gpoolToBiasMul.outChannels));
-  if(midBN.numChannels != finalConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": midBN.numChannels (%d) != finalConv.inChannels (%d)", midBN.numChannels, finalConv.inChannels));
+  CHECK_DIMENSIONS(name,midBN.numChannels,finalConv.inChannels);
 
-  if(in.fail())
-    throw StringError(name + ": gpool res block parse failure (istream fail() return true)");
-}
-
-GlobalPoolingResidualBlockDesc::GlobalPoolingResidualBlockDesc(GlobalPoolingResidualBlockDesc&& other) {
-  *this = std::move(other);
-}
-
-GlobalPoolingResidualBlockDesc& GlobalPoolingResidualBlockDesc::operator=(GlobalPoolingResidualBlockDesc&& other) {
-  name = std::move(other.name);
-  preBN = std::move(other.preBN);
-  preActivation = std::move(other.preActivation);
-  regularConv = std::move(other.regularConv);
-  gpoolConv = std::move(other.gpoolConv);
-  gpoolBN = std::move(other.gpoolBN);
-  gpoolActivation = std::move(other.gpoolActivation);
-  gpoolToBiasMul = std::move(other.gpoolToBiasMul);
-  midBN = std::move(other.midBN);
-  midActivation = std::move(other.midActivation);
-  finalConv = std::move(other.finalConv);
-  return *this;
+  rejectLayer(in.fail(),name,"gpool res block parse failure (istream fail() return true)");
 }
 
 void GlobalPoolingResidualBlockDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
@@ -749,54 +580,21 @@ void GlobalPoolingResidualBlockDesc::iterConvLayers(const std::function<void(con
   f(finalConv);
 }
 
-double GlobalPoolingResidualBlockDesc::getSpatialConvDepth() const {
-  return regularConv.getSpatialConvDepth() + finalConv.getSpatialConvDepth();
-}
-
 int64_t GlobalPoolingResidualBlockDesc::getNumParameters() const {
-  return
-    preBN.getNumParameters() +
-    regularConv.getNumParameters() +
-    gpoolConv.getNumParameters() +
-    gpoolBN.getNumParameters() +
-    gpoolToBiasMul.getNumParameters() +
-    midBN.getNumParameters() +
-    finalConv.getNumParameters();
+  return layerParameters(preBN,regularConv,gpoolConv,gpoolBN,gpoolToBiasMul,midBN,finalConv);
 }
-
 
 void GlobalPoolingResidualBlockDesc::transformToReduceActivations() {
-  // Merge in any multiplications by values less than 1.0 to happen earlier.
-  {
-    std::vector<float> channelFactors;
-    midBN.extractChannelFactorsAbsLtOne(channelFactors);
-    regularConv.scaleOutputChannels(channelFactors);
-    gpoolToBiasMul.scaleOutputChannels(channelFactors);
-  }
-  {
-    std::vector<float> channelFactors;
-    gpoolBN.extractChannelFactorsAbsLtOne(channelFactors);
-    gpoolConv.scaleOutputChannels(channelFactors);
-  }
+  foldChannelFactors(midBN,regularConv,gpoolToBiasMul);
+  foldChannelFactors(gpoolBN,gpoolConv);
 }
 
 void GlobalPoolingResidualBlockDesc::applyScale8ToReduceActivations() {
-  preBN.applyScale8ToReduceActivations();
-  preActivation.applyScale8ToReduceActivations();
-  gpoolBN.applyScale8ToReduceActivations();
-  gpoolActivation.applyScale8ToReduceActivations();
-  midBN.applyScale8ToReduceActivations();
-  midActivation.applyScale8ToReduceActivations();
+  scaleLayersByEighth(preBN,preActivation,gpoolBN,gpoolActivation,midBN,midActivation);
 }
 
 void GlobalPoolingResidualBlockDesc::releaseWeights() {
-  preBN.releaseWeights();
-  regularConv.releaseWeights();
-  gpoolConv.releaseWeights();
-  gpoolBN.releaseWeights();
-  gpoolToBiasMul.releaseWeights();
-  midBN.releaseWeights();
-  finalConv.releaseWeights();
+  releaseLayers(preBN,regularConv,gpoolConv,gpoolBN,gpoolToBiasMul,midBN,finalConv);
 }
 
 //-----------------------------------------------------------------------------
@@ -804,14 +602,9 @@ void GlobalPoolingResidualBlockDesc::releaseWeights() {
 NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc() {}
 
 NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(istream& in, int modelVersion, bool binaryFloats) {
-  in >> name;
-  if(in.fail())
-    throw StringError(name + ": res block failed to parse name");
-  in >> numBlocks;
-  if(in.fail())
-    throw StringError(name + ": nested bottleneck res block failed to parse num blocks");
-  if(numBlocks < 1)
-    throw StringError(name + ": nested bottleneck res block num blocks must be positive");
+  readLayerFields(in,name,"res block failed to parse name",name);
+  readLayerFields(in,name,"nested bottleneck res block failed to parse num blocks",numBlocks);
+  rejectLayer(numBlocks < 1,name,"nested bottleneck res block num blocks must be positive");
 
   preBN = BatchNormLayerDesc(in,binaryFloats);
   preActivation = ActivationLayerDesc(in,modelVersion);
@@ -823,65 +616,83 @@ NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(istream& in
   postActivation = ActivationLayerDesc(in,modelVersion);
   postConv = ConvLayerDesc(in,binaryFloats);
 
-  if(preBN.numChannels != preConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": preBN.numChannels (%d) != preConv.inChannels (%d)", preBN.numChannels, preConv.inChannels));
-  if(postBN.numChannels != preConv.outChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": postBN.numChannels (%d) != preConv.outChannels (%d)", postBN.numChannels, preConv.outChannels));
-  if(postBN.numChannels != postConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": postBN.numChannels (%d) != postConv.inChannels (%d)", postBN.numChannels, postConv.inChannels));
+  CHECK_DIMENSIONS(name,preBN.numChannels,preConv.inChannels);
+  CHECK_DIMENSIONS(name,postBN.numChannels,preConv.outChannels);
+  CHECK_DIMENSIONS(name,postBN.numChannels,postConv.inChannels);
 
-  if(in.fail())
-    throw StringError(name + ": nested res block parse failure (istream fail() return true)");
+  rejectLayer(in.fail(),name,"nested res block parse failure (istream fail() return true)");
 }
 
-NestedBottleneckResidualBlockDesc::NestedBottleneckResidualBlockDesc(NestedBottleneckResidualBlockDesc&& other) {
-  *this = std::move(other);
+// The model file stores an ordered mixture of convolutional and transformer
+// blocks. Decode the tag in one place and preserve constness of the owning
+// stack. The callbacks below process one level and decide when to recurse.
+namespace {
+using BlockList = std::vector<std::pair<int,unique_ptr_void>>;
+
+template<class Blocks, class ConvFn, class TransformerFn>
+void visitBlocks(Blocks& blocks, ConvFn onConv, TransformerFn onTransformer) {
+  auto invokeBlock = [](auto* ptr, auto& visitor) {
+    if constexpr(std::is_const_v<Blocks>)
+      visitor(std::as_const(*ptr));
+    else
+      visitor(*ptr);
+  };
+  for(auto& block: blocks) {
+    void* ptr = block.second.get();
+    switch(block.first) {
+      case ORDINARY_BLOCK_KIND:
+        invokeBlock(static_cast<ResidualBlockDesc*>(ptr),onConv);
+        break;
+      case GLOBAL_POOLING_BLOCK_KIND:
+        invokeBlock(static_cast<GlobalPoolingResidualBlockDesc*>(ptr),onConv);
+        break;
+      case NESTED_BOTTLENECK_BLOCK_KIND:
+        invokeBlock(static_cast<NestedBottleneckResidualBlockDesc*>(ptr),onConv);
+        break;
+      case TRANSFORMER_ATTENTION_BLOCK_KIND:
+        invokeBlock(static_cast<TransformerAttentionDesc*>(ptr),onTransformer);
+        break;
+      case TRANSFORMER_FFN_BLOCK_KIND:
+        invokeBlock(static_cast<TransformerFFNDesc*>(ptr),onTransformer);
+        break;
+      default: ASSERT_UNREACHABLE;
+    }
+  }
 }
 
-NestedBottleneckResidualBlockDesc& NestedBottleneckResidualBlockDesc::operator=(NestedBottleneckResidualBlockDesc&& other) {
-  name = std::move(other.name);
-  numBlocks = other.numBlocks;
-  preBN = std::move(other.preBN);
-  preActivation = std::move(other.preActivation);
-  preConv = std::move(other.preConv);
-  blocks = std::move(other.blocks);
-  postBN = std::move(other.postBN);
-  postActivation = std::move(other.postActivation);
-  postConv = std::move(other.postConv);
-  return *this;
+template<class Blocks, class Fn>
+void visitBlocks(Blocks& blocks, Fn visitor) {
+  visitBlocks(blocks,visitor,visitor);
+}
+
+void addBlockDepth(const BlockList& blocks, double& depth) {
+  // The existing model-size estimate counts both transformer kinds as two
+  // convolutions each, even though they have no spatial convolution layer.
+  visitBlocks(blocks,
+    [&](const auto& b) { depth += b.getSpatialConvDepth(); },
+    [&](const auto&) { depth += 2; });
+}
+
+void scaleBlockChannels(BlockList& blocks, const vector<float>& factors, const vector<float>& inverse) {
+  visitBlocks(blocks,[&](auto& block) {
+    block.preBN.scaleInputChannels(inverse);
+    if constexpr(std::is_same_v<std::decay_t<decltype(block)>,NestedBottleneckResidualBlockDesc>)
+      block.postConv.scaleOutputChannels(factors);
+    else
+      block.finalConv.scaleOutputChannels(factors);
+  },[](const auto&) { ASSERT_UNREACHABLE; });
+}
+
+void scale8Blocks(BlockList& blocks, const char* where) {
+  visitBlocks(blocks,[](auto& b) { b.applyScale8ToReduceActivations(); },[&](const auto&) {
+    throw StringError(string("applyScale8ToReduceActivations called on ") + where + " containing transformer blocks");
+  });
+}
 }
 
 void NestedBottleneckResidualBlockDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
   f(preConv);
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      const ResidualBlockDesc* desc = (const ResidualBlockDesc*)blocks[i].second.get();
-      desc->iterConvLayers(f);
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      const GlobalPoolingResidualBlockDesc* desc = (const GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->iterConvLayers(f);
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      const NestedBottleneckResidualBlockDesc* desc = (const NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->iterConvLayers(f);
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      // No conv layers in transformer attention blocks
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // No conv layers in transformer FFN blocks
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[&](const auto& b) { b.iterConvLayers(f); },[](const auto&) {});
   f(postConv);
 }
 
@@ -889,33 +700,7 @@ double NestedBottleneckResidualBlockDesc::getSpatialConvDepth() const {
   double depth = 0;
   depth += preConv.getSpatialConvDepth();
 
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      const ResidualBlockDesc* desc = (const ResidualBlockDesc*)blocks[i].second.get();
-      depth += desc->getSpatialConvDepth();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      const GlobalPoolingResidualBlockDesc* desc = (const GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      depth += desc->getSpatialConvDepth();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      const NestedBottleneckResidualBlockDesc* desc = (const NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      depth += desc->getSpatialConvDepth();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      // Transformer blocks don't technically contribute spatial conv depth but in practice
-      // we count it as 2 for things that want to get a crude idea of model size.
-      depth += 2;
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // Transformer blocks don't technically contribute spatial conv depth but in practice
-      // we count it as 2 for things that want to get a crude idea of model size.
-      depth += 2;
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  addBlockDepth(blocks,depth);
   depth += postConv.getSpatialConvDepth();
   return depth;
 }
@@ -925,31 +710,7 @@ int64_t NestedBottleneckResidualBlockDesc::getNumParameters() const {
   numParameters += preBN.getNumParameters();
   numParameters += preConv.getNumParameters();
 
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      const ResidualBlockDesc* desc = (const ResidualBlockDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      const GlobalPoolingResidualBlockDesc* desc = (const GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      const NestedBottleneckResidualBlockDesc* desc = (const NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      const TransformerAttentionDesc* desc = (const TransformerAttentionDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      const TransformerFFNDesc* desc = (const TransformerFFNDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[&](const auto& b) { numParameters += b.getNumParameters(); });
   numParameters += postBN.getNumParameters();
   numParameters += postConv.getNumParameters();
   return numParameters;
@@ -977,112 +738,24 @@ void NestedBottleneckResidualBlockDesc::transformToReduceActivations() {
     postBN.extractChannelFactorsAbsLtOneWithInverses(channelFactors,invChannelFactors);
     preConv.scaleOutputChannels(channelFactors);
 
-    for(size_t i = 0; i < blocks.size(); i++) {
-      if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-        ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-        desc->preBN.scaleInputChannels(invChannelFactors);
-        desc->finalConv.scaleOutputChannels(channelFactors);
-      }
-      else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-        GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-        desc->preBN.scaleInputChannels(invChannelFactors);
-        desc->finalConv.scaleOutputChannels(channelFactors);
-      }
-      else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-        NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-        desc->preBN.scaleInputChannels(invChannelFactors);
-        desc->postConv.scaleOutputChannels(channelFactors);
-      }
-      else {
-        ASSERT_UNREACHABLE;
-      }
-    }
+    scaleBlockChannels(blocks,channelFactors,invChannelFactors);
   }
 
   // Recurse into child blocks for their own internal optimizations
-  for(size_t i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->transformToReduceActivations();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->transformToReduceActivations();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->transformToReduceActivations();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND ||
-            blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // No internal optimization needed for transformer blocks
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[](auto& b) { b.transformToReduceActivations(); },[](const auto&) {});
 }
 
 void NestedBottleneckResidualBlockDesc::applyScale8ToReduceActivations() {
-  preBN.applyScale8ToReduceActivations();
-  preActivation.applyScale8ToReduceActivations();
+  scaleLayersByEighth(preBN,preActivation);
 
-  for(size_t i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->applyScale8ToReduceActivations();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->applyScale8ToReduceActivations();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->applyScale8ToReduceActivations();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND ||
-            blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // Should not be reached - ModelDesc::applyScale8 guards against models with transformers
-      throw StringError("applyScale8ToReduceActivations called on block stack containing transformer blocks");
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
-  postBN.applyScale8ToReduceActivations();
-  postActivation.applyScale8ToReduceActivations();
+  scale8Blocks(blocks,"block stack");
+  scaleLayersByEighth(postBN,postActivation);
 }
 
 void NestedBottleneckResidualBlockDesc::releaseWeights() {
-  preBN.releaseWeights();
-  preConv.releaseWeights();
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionDesc* desc = (TransformerAttentionDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNDesc* desc = (TransformerFFNDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
-  postBN.releaseWeights();
-  postConv.releaseWeights();
+  releaseLayers(preBN,preConv);
+  visitBlocks(blocks,[](auto& b) { b.releaseWeights(); });
+  releaseLayers(postBN,postConv);
 }
 
 //-----------------------------------------------------------------------------
@@ -1090,16 +763,11 @@ void NestedBottleneckResidualBlockDesc::releaseWeights() {
 RMSNormLayerDesc::RMSNormLayerDesc() : numChannels(0), epsilon(0), spatial(false), cgroupSize(0) {}
 
 RMSNormLayerDesc::RMSNormLayerDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  in >> numChannels;
-  in >> epsilon;
+  in >> name >> numChannels >> epsilon;
   int spatialInt;
   in >> spatialInt;
   spatial = (spatialInt != 0);
-  in >> cgroupSize;
-
-  if(in.fail())
-    throw StringError(name + ": rmsnorm layer failed to parse parameters");
+  readLayerFields(in,name,"rmsnorm layer failed to parse parameters",cgroupSize);
   if(!(epsilon > 0) || epsilon > 1.0f)
     throw StringError(name + ": rmsnorm epsilon (" + Global::doubleToString(epsilon) + ") is not positive or is too large");
   if(numChannels < 1)
@@ -1107,33 +775,10 @@ RMSNormLayerDesc::RMSNormLayerDesc(istream& in, bool binaryFloats) {
   if(cgroupSize != 0)
     throw StringError(name + ": rmsnorm cgroupSize (" + Global::intToString(cgroupSize) + ") != 0, grouped spatial RMSNorm is not supported");
 
-  vector<float> floats;
-  readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-  gamma = floats;
-  readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-  beta = floats;
+  readFloats(in, (size_t)numChannels, binaryFloats, name, gamma);
+  readFloats(in, (size_t)numChannels, binaryFloats, name, beta);
 
-  if(in.fail())
-    throw StringError(name + ": rmsnorm layer failed to parse gamma/beta weights");
-}
-
-RMSNormLayerDesc::RMSNormLayerDesc(RMSNormLayerDesc&& other) {
-  *this = std::move(other);
-}
-
-RMSNormLayerDesc& RMSNormLayerDesc::operator=(RMSNormLayerDesc&& other) {
-  name = std::move(other.name);
-  numChannels = other.numChannels;
-  epsilon = other.epsilon;
-  spatial = other.spatial;
-  cgroupSize = other.cgroupSize;
-  gamma = std::move(other.gamma);
-  beta = std::move(other.beta);
-  return *this;
-}
-
-int64_t RMSNormLayerDesc::getNumParameters() const {
-  return (int64_t)gamma.size() + (int64_t)beta.size();
+  rejectLayer(in.fail(),name,"rmsnorm layer failed to parse gamma/beta weights");
 }
 
 void RMSNormLayerDesc::releaseWeights() {
@@ -1146,39 +791,15 @@ void RMSNormLayerDesc::releaseWeights() {
 TransformerRMSNormDesc::TransformerRMSNormDesc() : numChannels(0), epsilon(0) {}
 
 TransformerRMSNormDesc::TransformerRMSNormDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  in >> numChannels;
-  in >> epsilon;
-
-  if(in.fail())
-    throw StringError(name + ": transformer rmsnorm failed to parse parameters");
+  readLayerFields(in,name,"transformer rmsnorm failed to parse parameters",name,numChannels,epsilon);
   if(numChannels < 1)
     throw StringError(name + ": transformer rmsnorm numChannels (" + Global::intToString(numChannels) + ") < 1");
   if(!(epsilon > 0) || epsilon > 1.0f)
     throw StringError(name + ": transformer rmsnorm epsilon (" + Global::doubleToString(epsilon) + ") is not positive or is too large");
 
-  vector<float> floats;
-  readFloats(in, (size_t)numChannels, binaryFloats, name, floats);
-  weight = floats;
+  readFloats(in, (size_t)numChannels, binaryFloats, name, weight);
 
-  if(in.fail())
-    throw StringError(name + ": transformer rmsnorm failed to parse weights");
-}
-
-TransformerRMSNormDesc::TransformerRMSNormDesc(TransformerRMSNormDesc&& other) {
-  *this = std::move(other);
-}
-
-TransformerRMSNormDesc& TransformerRMSNormDesc::operator=(TransformerRMSNormDesc&& other) {
-  name = std::move(other.name);
-  numChannels = other.numChannels;
-  epsilon = other.epsilon;
-  weight = std::move(other.weight);
-  return *this;
-}
-
-int64_t TransformerRMSNormDesc::getNumParameters() const {
-  return (int64_t)weight.size();
+  rejectLayer(in.fail(),name,"transformer rmsnorm failed to parse weights");
 }
 
 void TransformerRMSNormDesc::releaseWeights() {
@@ -1187,35 +808,21 @@ void TransformerRMSNormDesc::releaseWeights() {
 
 //-----------------------------------------------------------------------------
 
-TransformerAttentionDesc::TransformerAttentionDesc()
-  : numHeads(0), numKVHeads(0), qHeadDim(0), vHeadDim(0),
-    useRope(false), learnableRope(false),
-    ropeNumKVHeads(0), ropeNumPairs(0), ropeTheta(0.0f)
-{}
+TransformerAttentionDesc::TransformerAttentionDesc() = default;
 
 TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  if(in.fail())
-    throw StringError(name + ": transformer attention block failed to parse name");
+  readLayerFields(in,name,"transformer attention block failed to parse name",name);
 
-  in >> numHeads;
-  in >> numKVHeads;
-  in >> qHeadDim;
-  in >> vHeadDim;
+  in >> numHeads >> numKVHeads >> qHeadDim >> vHeadDim;
   int useRopeInt, learnableRopeInt;
-  in >> useRopeInt;
-  in >> learnableRopeInt;
+  in >> useRopeInt >> learnableRopeInt;
   useRope = (useRopeInt != 0);
   learnableRope = (learnableRopeInt != 0);
 
-  if(in.fail())
-    throw StringError(name + ": transformer attention block failed to parse header");
-  if(numHeads < 1 || numKVHeads < 1)
-    throw StringError(name + ": transformer attention numHeads and numKVHeads must be positive");
-  if(numHeads % numKVHeads != 0)
-    throw StringError(name + ": numHeads must be divisible by numKVHeads");
-  if(qHeadDim < 1 || vHeadDim < 1)
-    throw StringError(name + ": head dims must be positive");
+  rejectLayer(in.fail(),name,"transformer attention block failed to parse header");
+  rejectLayer(numHeads < 1 || numKVHeads < 1,name,"transformer attention numHeads and numKVHeads must be positive");
+  rejectLayer(numHeads % numKVHeads != 0,name,"numHeads must be divisible by numKVHeads");
+  rejectLayer(qHeadDim < 1 || vHeadDim < 1,name,"head dims must be positive");
   if(numHeads > MAX_ATTENTION_HEADS_OR_DIM || numKVHeads > MAX_ATTENTION_HEADS_OR_DIM ||
      qHeadDim > MAX_ATTENTION_HEADS_OR_DIM || vHeadDim > MAX_ATTENTION_HEADS_OR_DIM)
     throw StringError(name + ": transformer attention head count or head dim too large");
@@ -1231,24 +838,16 @@ TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloat
   vProj = MatMulLayerDesc(in, binaryFloats);
   outProj = MatMulLayerDesc(in, binaryFloats);
 
-  if(qProj.outChannels != numHeads * qHeadDim)
-    throw StringError(name + Global::strprintf(": qProj.outChannels (%d) != numHeads*qHeadDim (%d)", qProj.outChannels, numHeads * qHeadDim));
-  if(kProj.outChannels != numKVHeads * qHeadDim)
-    throw StringError(name + Global::strprintf(": kProj.outChannels (%d) != numKVHeads*qHeadDim (%d)", kProj.outChannels, numKVHeads * qHeadDim));
-  if(vProj.outChannels != numKVHeads * vHeadDim)
-    throw StringError(name + Global::strprintf(": vProj.outChannels (%d) != numKVHeads*vHeadDim (%d)", vProj.outChannels, numKVHeads * vHeadDim));
-  if(outProj.inChannels != numHeads * vHeadDim)
-    throw StringError(name + Global::strprintf(": outProj.inChannels (%d) != numHeads*vHeadDim (%d)", outProj.inChannels, numHeads * vHeadDim));
+  CHECK_DIMENSIONS(name,qProj.outChannels,numHeads*qHeadDim);
+  CHECK_DIMENSIONS(name,kProj.outChannels,numKVHeads*qHeadDim);
+  CHECK_DIMENSIONS(name,vProj.outChannels,numKVHeads*vHeadDim);
+  CHECK_DIMENSIONS(name,outProj.inChannels,numHeads*vHeadDim);
   // All of the block's inputs and its output have qProj.inChannels channels, which the enclosing
   // block stack checks against the trunk.
-  if(preLN.numChannels != qProj.inChannels)
-    throw StringError(name + Global::strprintf(": preLN.numChannels (%d) != qProj.inChannels (%d)", preLN.numChannels, qProj.inChannels));
-  if(kProj.inChannels != qProj.inChannels)
-    throw StringError(name + Global::strprintf(": kProj.inChannels (%d) != qProj.inChannels (%d)", kProj.inChannels, qProj.inChannels));
-  if(vProj.inChannels != qProj.inChannels)
-    throw StringError(name + Global::strprintf(": vProj.inChannels (%d) != qProj.inChannels (%d)", vProj.inChannels, qProj.inChannels));
-  if(outProj.outChannels != qProj.inChannels)
-    throw StringError(name + Global::strprintf(": outProj.outChannels (%d) != qProj.inChannels (%d)", outProj.outChannels, qProj.inChannels));
+  CHECK_DIMENSIONS(name,preLN.numChannels,qProj.inChannels);
+  CHECK_DIMENSIONS(name,kProj.inChannels,qProj.inChannels);
+  CHECK_DIMENSIONS(name,vProj.inChannels,qProj.inChannels);
+  CHECK_DIMENSIONS(name,outProj.outChannels,qProj.inChannels);
 
   ropeNumKVHeads = 0;
   ropeNumPairs = 0;
@@ -1257,85 +856,37 @@ TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloat
   if(useRope) {
     if(learnableRope) {
       string ropeFreqsName;
-      in >> ropeFreqsName;
-      in >> ropeNumKVHeads;
-      in >> ropeNumPairs;
+      in >> ropeFreqsName >> ropeNumKVHeads >> ropeNumPairs;
       int ropeDim2;
-      in >> ropeDim2;
-      if(in.fail())
-        throw StringError(name + ": failed to parse learnable rope freq header");
-      if(ropeNumKVHeads != numKVHeads)
-        throw StringError(name + Global::strprintf(": ropeNumKVHeads (%d) != numKVHeads (%d)", ropeNumKVHeads, numKVHeads));
-      if(ropeNumPairs != qHeadDim / 2)
-        throw StringError(name + Global::strprintf(": ropeNumPairs (%d) != qHeadDim/2 (%d)", ropeNumPairs, qHeadDim / 2));
-      if(ropeDim2 != 2)
-        throw StringError(name + ": rope freq dim2 must be 2");
+      readLayerFields(in,name,"failed to parse learnable rope freq header",ropeDim2);
+      CHECK_DIMENSIONS(name,ropeNumKVHeads,numKVHeads);
+      CHECK_DIMENSIONS(name,ropeNumPairs,qHeadDim/2);
+      rejectLayer(ropeDim2 != 2,name,"rope freq dim2 must be 2");
 
-      vector<float> floats;
-      readFloats(in, (size_t)ropeNumKVHeads * ropeNumPairs * 2, binaryFloats, name, floats);
-      ropeFreqs = floats;
+      readFloats(in, (size_t)ropeNumKVHeads * ropeNumPairs * 2, binaryFloats, name, ropeFreqs);
     }
     else {
       string ropeThetaName;
-      in >> ropeThetaName;
-      in >> ropeTheta;
-      if(in.fail())
-        throw StringError(name + ": failed to parse rope theta");
-      if(!(ropeTheta > 0.0f) || !isfinite(ropeTheta))
-        throw StringError(name + ": rope theta must be positive and finite");
+      readLayerFields(in,name,"failed to parse rope theta",ropeThetaName,ropeTheta);
+      rejectLayer(!(ropeTheta > 0.0f) || !isfinite(ropeTheta),name,"rope theta must be positive and finite");
     }
   }
 
-  if(in.fail())
-    throw StringError(name + ": transformer attention block parse failure (istream fail() return true)");
-}
-
-TransformerAttentionDesc::TransformerAttentionDesc(TransformerAttentionDesc&& other) {
-  *this = std::move(other);
-}
-
-TransformerAttentionDesc& TransformerAttentionDesc::operator=(TransformerAttentionDesc&& other) {
-  name = std::move(other.name);
-  numHeads = other.numHeads;
-  numKVHeads = other.numKVHeads;
-  qHeadDim = other.qHeadDim;
-  vHeadDim = other.vHeadDim;
-  useRope = other.useRope;
-  learnableRope = other.learnableRope;
-  preLN = std::move(other.preLN);
-  qProj = std::move(other.qProj);
-  kProj = std::move(other.kProj);
-  vProj = std::move(other.vProj);
-  outProj = std::move(other.outProj);
-  ropeNumKVHeads = other.ropeNumKVHeads;
-  ropeNumPairs = other.ropeNumPairs;
-  ropeFreqs = std::move(other.ropeFreqs);
-  ropeTheta = other.ropeTheta;
-  return *this;
+  rejectLayer(in.fail(),name,"transformer attention block parse failure (istream fail() return true)");
 }
 
 int64_t TransformerAttentionDesc::getNumParameters() const {
-  return
-    preLN.getNumParameters() +
-    qProj.getNumParameters() +
-    kProj.getNumParameters() +
-    vProj.getNumParameters() +
-    outProj.getNumParameters() +
-    (int64_t)ropeFreqs.size();  // learnable RoPE frequencies, empty for fixed/no RoPE
+  // learnable RoPE frequencies, empty for fixed/no RoPE
+  return layerParameters(preLN,qProj,kProj,vProj,outProj) + (int64_t)ropeFreqs.size();
 }
 
 void TransformerAttentionDesc::releaseWeights() {
-  preLN.releaseWeights();
-  qProj.releaseWeights();
-  kProj.releaseWeights();
-  vProj.releaseWeights();
-  outProj.releaseWeights();
+  releaseLayers(preLN,qProj,kProj,vProj,outProj);
   std::vector<float>().swap(ropeFreqs);
 }
 
 void TransformerAttentionDesc::computeRopeCosSin(int nnXLen, int nnYLen, int paddedNNXYLen, std::vector<float>& cosTable, std::vector<float>& sinTable) const {
-  if(!useRope)
-    throw StringError("TransformerAttentionDesc::computeRopeCosSin called but useRope is false");
+  StringError::raiseIf(!useRope, "TransformerAttentionDesc::computeRopeCosSin called but useRope is false");
 
   int numPairs = qHeadDim / 2;
 
@@ -1400,25 +951,18 @@ void TransformerAttentionDesc::computeRopeCosSin(int nnXLen, int nnYLen, int pad
 
 //-----------------------------------------------------------------------------
 
-TransformerFFNDesc::TransformerFFNDesc()
-  : numChannels(0), ffnChannels(0), useSwiGLU(false)
-{}
+TransformerFFNDesc::TransformerFFNDesc() = default;
 
 TransformerFFNDesc::TransformerFFNDesc(istream& in, bool binaryFloats) {
-  in >> name;
-  if(in.fail())
-    throw StringError(name + ": transformer ffn block failed to parse name");
+  readLayerFields(in,name,"transformer ffn block failed to parse name",name);
 
-  in >> numChannels;
-  in >> ffnChannels;
+  in >> numChannels >> ffnChannels;
   int useSwiGLUInt;
   in >> useSwiGLUInt;
   useSwiGLU = (useSwiGLUInt != 0);
 
-  if(in.fail())
-    throw StringError(name + ": transformer ffn block failed to parse header");
-  if(numChannels < 1 || ffnChannels < 1)
-    throw StringError(name + ": transformer ffn channels must be positive");
+  rejectLayer(in.fail(),name,"transformer ffn block failed to parse header");
+  rejectLayer(numChannels < 1 || ffnChannels < 1,name,"transformer ffn channels must be positive");
 
   preLN = TransformerRMSNormDesc(in, binaryFloats);
   linear1 = MatMulLayerDesc(in, binaryFloats);
@@ -1427,54 +971,26 @@ TransformerFFNDesc::TransformerFFNDesc(istream& in, bool binaryFloats) {
   }
   linear2 = MatMulLayerDesc(in, binaryFloats);
 
-  if(preLN.numChannels != numChannels)
-    throw StringError(name + Global::strprintf(": preLN.numChannels (%d) != numChannels (%d)", preLN.numChannels, numChannels));
-  if(linear1.inChannels != numChannels)
-    throw StringError(name + Global::strprintf(": linear1.inChannels (%d) != numChannels (%d)", linear1.inChannels, numChannels));
-  if(linear1.outChannels != ffnChannels)
-    throw StringError(name + Global::strprintf(": linear1.outChannels (%d) != ffnChannels (%d)", linear1.outChannels, ffnChannels));
+  CHECK_DIMENSIONS(name,preLN.numChannels,numChannels);
+  CHECK_DIMENSIONS(name,linear1.inChannels,numChannels);
+  CHECK_DIMENSIONS(name,linear1.outChannels,ffnChannels);
   if(useSwiGLU && linearGate.inChannels != numChannels)
     throw StringError(name + Global::strprintf(": linearGate.inChannels (%d) != numChannels (%d)", linearGate.inChannels, numChannels));
   if(useSwiGLU && linearGate.outChannels != ffnChannels)
     throw StringError(name + Global::strprintf(": linearGate.outChannels (%d) != ffnChannels (%d)", linearGate.outChannels, ffnChannels));
-  if(linear2.inChannels != ffnChannels)
-    throw StringError(name + Global::strprintf(": linear2.inChannels (%d) != ffnChannels (%d)", linear2.inChannels, ffnChannels));
-  if(linear2.outChannels != numChannels)
-    throw StringError(name + Global::strprintf(": linear2.outChannels (%d) != numChannels (%d)", linear2.outChannels, numChannels));
+  CHECK_DIMENSIONS(name,linear2.inChannels,ffnChannels);
+  CHECK_DIMENSIONS(name,linear2.outChannels,numChannels);
 
-  if(in.fail())
-    throw StringError(name + ": transformer ffn block parse failure (istream fail() return true)");
-}
-
-TransformerFFNDesc::TransformerFFNDesc(TransformerFFNDesc&& other) {
-  *this = std::move(other);
-}
-
-TransformerFFNDesc& TransformerFFNDesc::operator=(TransformerFFNDesc&& other) {
-  name = std::move(other.name);
-  numChannels = other.numChannels;
-  ffnChannels = other.ffnChannels;
-  useSwiGLU = other.useSwiGLU;
-  preLN = std::move(other.preLN);
-  linear1 = std::move(other.linear1);
-  linearGate = std::move(other.linearGate);
-  linear2 = std::move(other.linear2);
-  return *this;
+  rejectLayer(in.fail(),name,"transformer ffn block parse failure (istream fail() return true)");
 }
 
 int64_t TransformerFFNDesc::getNumParameters() const {
-  return
-    preLN.getNumParameters() +
-    linear1.getNumParameters() +
-    linearGate.getNumParameters() +  // empty when not using SwiGLU
-    linear2.getNumParameters();
+  // empty when not using SwiGLU
+  return layerParameters(preLN,linear1,linearGate,linear2);
 }
 
 void TransformerFFNDesc::releaseWeights() {
-  preLN.releaseWeights();
-  linear1.releaseWeights();
-  linearGate.releaseWeights();
-  linear2.releaseWeights();
+  releaseLayers(preLN,linear1,linearGate,linear2);
 }
 
 //-----------------------------------------------------------------------------
@@ -1490,27 +1006,15 @@ static void parseResidualBlockStack(
 ) {
   string kind;
   for(int i = 0; i < numBlocks; i++) {
-    in >> kind;
-    if(in.fail())
-      throw StringError(name + ": failed to parse block kind");
+    readLayerFields(in,name,"failed to parse block kind",kind);
     if(kind == "ordinary_block") {
       unique_ptr_void descPtr = make_unique_void(new ResidualBlockDesc(in,modelVersion,binaryFloats));
       ResidualBlockDesc& desc = *((ResidualBlockDesc*)descPtr.get());
 
-      if(desc.preBN.numChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s preBN.numChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.preBN.numChannels,
-                   trunkNumChannels));
-      if(desc.finalConv.outChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s finalConv.outChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.finalConv.outChannels,
-                   trunkNumChannels));
+      rejectLayer(desc.preBN.numChannels != trunkNumChannels,name,
+        "%s preBN.numChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.preBN.numChannels, trunkNumChannels);
+      rejectLayer(desc.finalConv.outChannels != trunkNumChannels,name,
+        "%s finalConv.outChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.finalConv.outChannels, trunkNumChannels);
 
       blocks.emplace_back(ORDINARY_BLOCK_KIND, std::move(descPtr));
     }
@@ -1518,20 +1022,10 @@ static void parseResidualBlockStack(
       unique_ptr_void descPtr = make_unique_void(new GlobalPoolingResidualBlockDesc(in, modelVersion, binaryFloats));
       GlobalPoolingResidualBlockDesc& desc = *((GlobalPoolingResidualBlockDesc*)descPtr.get());
 
-      if(desc.preBN.numChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s preBN.numChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.preBN.numChannels,
-                   trunkNumChannels));
-      if(desc.finalConv.outChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s finalConv.outChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.finalConv.outChannels,
-                   trunkNumChannels));
+      rejectLayer(desc.preBN.numChannels != trunkNumChannels,name,
+        "%s preBN.numChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.preBN.numChannels, trunkNumChannels);
+      rejectLayer(desc.finalConv.outChannels != trunkNumChannels,name,
+        "%s finalConv.outChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.finalConv.outChannels, trunkNumChannels);
 
       blocks.emplace_back(GLOBAL_POOLING_BLOCK_KIND, std::move(descPtr));
     }
@@ -1539,20 +1033,10 @@ static void parseResidualBlockStack(
       unique_ptr_void descPtr = make_unique_void(new NestedBottleneckResidualBlockDesc(in,modelVersion,binaryFloats));
       NestedBottleneckResidualBlockDesc& desc = *((NestedBottleneckResidualBlockDesc*)descPtr.get());
 
-      if(desc.preBN.numChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s preBN.numChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.preBN.numChannels,
-                   trunkNumChannels));
-      if(desc.postConv.outChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s postConv.outChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.postConv.outChannels,
-                   trunkNumChannels));
+      rejectLayer(desc.preBN.numChannels != trunkNumChannels,name,
+        "%s preBN.numChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.preBN.numChannels, trunkNumChannels);
+      rejectLayer(desc.postConv.outChannels != trunkNumChannels,name,
+        "%s postConv.outChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.postConv.outChannels, trunkNumChannels);
 
       blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND, std::move(descPtr));
     }
@@ -1560,20 +1044,10 @@ static void parseResidualBlockStack(
       unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats));
       TransformerAttentionDesc& desc = *((TransformerAttentionDesc*)descPtr.get());
 
-      if(desc.qProj.inChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s qProj.inChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.qProj.inChannels,
-                   trunkNumChannels));
-      if(desc.outProj.outChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s outProj.outChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.outProj.outChannels,
-                   trunkNumChannels));
+      rejectLayer(desc.qProj.inChannels != trunkNumChannels,name,
+        "%s qProj.inChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.qProj.inChannels, trunkNumChannels);
+      rejectLayer(desc.outProj.outChannels != trunkNumChannels,name,
+        "%s outProj.outChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.outProj.outChannels, trunkNumChannels);
 
       blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(descPtr));
     }
@@ -1581,21 +1055,15 @@ static void parseResidualBlockStack(
       unique_ptr_void descPtr = make_unique_void(new TransformerFFNDesc(in, binaryFloats));
       TransformerFFNDesc& desc = *((TransformerFFNDesc*)descPtr.get());
 
-      if(desc.numChannels != trunkNumChannels)
-        throw StringError(
-          name + Global::strprintf(
-                   ": %s numChannels (%d) != trunkNumChannels (%d)",
-                   desc.name.c_str(),
-                   desc.numChannels,
-                   trunkNumChannels));
+      rejectLayer(desc.numChannels != trunkNumChannels,name,
+        "%s numChannels (%d) != trunkNumChannels (%d)",desc.name.c_str(), desc.numChannels, trunkNumChannels);
 
       blocks.emplace_back(TRANSFORMER_FFN_BLOCK_KIND, std::move(descPtr));
     }
     else
       throw StringError(name + ": found unknown block kind: " + kind);
 
-    if(in.fail())
-      throw StringError(name + ": trunk istream fail after parsing block");
+    rejectLayer(in.fail(),name,"trunk istream fail after parsing block");
   }
 }
 
@@ -1607,21 +1075,13 @@ SGFMetadataEncoderDesc::SGFMetadataEncoderDesc()
 {}
 
 SGFMetadataEncoderDesc::SGFMetadataEncoderDesc(istream& in, int modelVersion, int metaEncVersion, bool binaryFloats) {
-  in >> name;
-
-  if(in.fail())
-    throw StringError(name + ": sgf metadata encoder failed to parse name");
+  readLayerFields(in,name,"sgf metadata encoder failed to parse name",name);
 
   metaEncoderVersion = metaEncVersion;
-  in >> numInputMetaChannels;
-
-  if(in.fail())
-    throw StringError(name + ": sgf metadata encoder failed to parse num input channels");
+  readLayerFields(in,name,"sgf metadata encoder failed to parse num input channels",numInputMetaChannels);
   int expectedNumInputMetaChannels = NNModelVersion::getNumInputMetaChannels(metaEncoderVersion);
-  if(numInputMetaChannels != expectedNumInputMetaChannels)
-    throw StringError(
-      name + Global::strprintf(": number of in channels (%d) did not match expected (%d)", numInputMetaChannels, expectedNumInputMetaChannels)
-    );
+  rejectLayer(numInputMetaChannels != expectedNumInputMetaChannels,name,
+    "number of in channels (%d) did not match expected (%d)",numInputMetaChannels, expectedNumInputMetaChannels);
 
   mul1 = MatMulLayerDesc(in,binaryFloats);
   bias1 = MatBiasLayerDesc(in,binaryFloats);
@@ -1631,18 +1091,14 @@ SGFMetadataEncoderDesc::SGFMetadataEncoderDesc(istream& in, int modelVersion, in
   act2 = ActivationLayerDesc(in,modelVersion);
   mul3 = MatMulLayerDesc(in,binaryFloats);
 
-  if(in.fail())
-    throw StringError(name + ": sgf metadata encoder istream fail after parsing layers");
+  rejectLayer(in.fail(),name,"sgf metadata encoder istream fail after parsing layers");
 
   if(mul1.outChannels != bias1.numChannels)
     throw StringError(
       name +
       Global::strprintf(": mul1.outChannels (%d) != bias1.numChannels (%d)", mul1.outChannels, bias1.numChannels));
 
-  if(mul2.inChannels != mul1.outChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": mul2.inChannels (%d) != mul1.outChannels (%d)", mul2.inChannels, mul1.outChannels));
+  CHECK_DIMENSIONS(name,mul2.inChannels,mul1.outChannels);
 
   if(mul2.outChannels != bias2.numChannels)
     throw StringError(
@@ -1654,257 +1110,85 @@ SGFMetadataEncoderDesc::SGFMetadataEncoderDesc(istream& in, int modelVersion, in
       Global::strprintf(": mul2.outChannels (%d) != mul3.inChannels (%d)", mul2.outChannels, mul3.inChannels));
 }
 
-SGFMetadataEncoderDesc::~SGFMetadataEncoderDesc() {}
-
-SGFMetadataEncoderDesc::SGFMetadataEncoderDesc(SGFMetadataEncoderDesc&& other) {
-  *this = std::move(other);
-}
-
-SGFMetadataEncoderDesc& SGFMetadataEncoderDesc::operator=(SGFMetadataEncoderDesc&& other) {
-  name = std::move(other.name);
-  metaEncoderVersion = other.metaEncoderVersion;
-  numInputMetaChannels = other.numInputMetaChannels;
-  mul1 = std::move(other.mul1);
-  bias1 = std::move(other.bias1);
-  act1 = std::move(other.act1);
-  mul2 = std::move(other.mul2);
-  bias2 = std::move(other.bias2);
-  act2 = std::move(other.act2);
-  mul3 = std::move(other.mul3);
-  return *this;
-}
-
 int64_t SGFMetadataEncoderDesc::getNumParameters() const {
-  return
-    mul1.getNumParameters() +
-    bias1.getNumParameters() +
-    mul2.getNumParameters() +
-    bias2.getNumParameters() +
-    mul3.getNumParameters();
+  return layerParameters(mul1,bias1,mul2,bias2,mul3);
 }
 
 void SGFMetadataEncoderDesc::releaseWeights() {
-  mul1.releaseWeights();
-  bias1.releaseWeights();
-  mul2.releaseWeights();
-  bias2.releaseWeights();
-  mul3.releaseWeights();
+  releaseLayers(mul1,bias1,mul2,bias2,mul3);
 }
 
 //-----------------------------------------------------------------------------
 
-TrunkDesc::TrunkDesc()
-  : modelVersion(-1),
-    numBlocks(0),
-    trunkNumChannels(0),
-    midNumChannels(0),
-    regularNumChannels(0),
-    gpoolNumChannels(0),
-    metaEncoderVersion(0),
-    trunkNormKind(TRUNK_NORM_KIND_STANDARD)
-{}
+TrunkDesc::TrunkDesc() = default;
 
 TrunkDesc::TrunkDesc(istream& in, int vrsn, bool binaryFloats, int metaEncVersion) {
   in >> name;
   modelVersion = vrsn;
-  in >> numBlocks;
-  in >> trunkNumChannels;
-  in >> midNumChannels;
-  in >> regularNumChannels;
+  in >> numBlocks >> trunkNumChannels >> midNumChannels >> regularNumChannels;
   int dilatedNumChannels; //unused
-  in >> dilatedNumChannels;
-  in >> gpoolNumChannels;
+  in >> dilatedNumChannels >> gpoolNumChannels;
 
   metaEncoderVersion = metaEncVersion;
 
   trunkNormKind = TRUNK_NORM_KIND_STANDARD;
   if(modelVersion >= 15) {
-    int unused = 0;
     in >> trunkNormKind;
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option B: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option C: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option D: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option E: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported trunk option F: " + Global::intToString(unused));
-    if(in.fail())
-      throw StringError(name + ": trunk failed to parse trunk norm kind / unused params");
+    readReserved(in,name,"trunk","BCDEF");
+    rejectLayer(in.fail(),name,"trunk failed to parse trunk norm kind / unused params");
     if(trunkNormKind != TRUNK_NORM_KIND_STANDARD && trunkNormKind != TRUNK_NORM_KIND_RMSNORM)
       throw StringError(name + ": unknown or unsupported trunk norm kind: " + Global::intToString(trunkNormKind));
   }
 
-  if(in.fail())
-    throw StringError(name + ": trunk failed to parse num blocks or various channel parameters");
-  if(numBlocks < 1)
-    throw StringError(name + ": trunk num blocks must be positive");
+  rejectLayer(in.fail(),name,"trunk failed to parse num blocks or various channel parameters");
+  rejectLayer(numBlocks < 1,name,"trunk num blocks must be positive");
   if(
     trunkNumChannels <= 0 || midNumChannels <= 0 || regularNumChannels <= 0 ||
     gpoolNumChannels <= 0)
     throw StringError(name + ": all numbers of channels must be positive");
 
   initialConv = ConvLayerDesc(in,binaryFloats);
-  if(initialConv.outChannels != trunkNumChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": %s initialConv.outChannels (%d) != trunkNumChannels (%d)",
-               initialConv.name.c_str(),
-               initialConv.outChannels,
-               trunkNumChannels));
+  rejectLayer(initialConv.outChannels != trunkNumChannels,name,
+    "%s initialConv.outChannels (%d) != trunkNumChannels (%d)",initialConv.name.c_str(), initialConv.outChannels, trunkNumChannels);
 
   initialMatMul = MatMulLayerDesc(in,binaryFloats);
-  if(initialMatMul.outChannels != trunkNumChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": %s initialMatMul.outChannels (%d) != trunkNumChannels (%d)",
-               initialMatMul.name.c_str(),
-               initialMatMul.outChannels,
-               trunkNumChannels));
+  rejectLayer(initialMatMul.outChannels != trunkNumChannels,name,
+    "%s initialMatMul.outChannels (%d) != trunkNumChannels (%d)",initialMatMul.name.c_str(), initialMatMul.outChannels, trunkNumChannels);
 
   if(metaEncoderVersion > 0) {
     sgfMetadataEncoder = SGFMetadataEncoderDesc(in,modelVersion,metaEncoderVersion,binaryFloats);
     int numInputMetaChannels = NNModelVersion::getNumInputMetaChannels(metaEncoderVersion);
-    if(numInputMetaChannels != sgfMetadataEncoder.mul1.inChannels)
-      throw StringError(
-        name + Global::strprintf(
-               ": %s sgfMetadataEncoder.mul1.inChannels (%d) != numInputMetaChannels (%d)",
-               sgfMetadataEncoder.name.c_str(),
-               sgfMetadataEncoder.mul1.inChannels,
-               numInputMetaChannels));
-    if(sgfMetadataEncoder.mul3.outChannels != trunkNumChannels)
-      throw StringError(
-        name + Global::strprintf(
-               ": %s sgfMetadataEncoder.mul3.outChannels (%d) != trunkNumChannels (%d)",
-               sgfMetadataEncoder.name.c_str(),
-               sgfMetadataEncoder.mul3.outChannels,
-               trunkNumChannels));
+    rejectLayer(numInputMetaChannels != sgfMetadataEncoder.mul1.inChannels,name,
+      "%s sgfMetadataEncoder.mul1.inChannels (%d) != numInputMetaChannels (%d)",sgfMetadataEncoder.name.c_str(), sgfMetadataEncoder.mul1.inChannels, numInputMetaChannels);
+    rejectLayer(sgfMetadataEncoder.mul3.outChannels != trunkNumChannels,name,
+      "%s sgfMetadataEncoder.mul3.outChannels (%d) != trunkNumChannels (%d)",sgfMetadataEncoder.name.c_str(), sgfMetadataEncoder.mul3.outChannels, trunkNumChannels);
   }
 
   parseResidualBlockStack(in, modelVersion, binaryFloats, name, numBlocks, trunkNumChannels, blocks);
 
   if(trunkNormKind == TRUNK_NORM_KIND_STANDARD) {
     trunkTipBN = BatchNormLayerDesc(in,binaryFloats);
-    if(trunkTipBN.numChannels != trunkNumChannels)
-      throw StringError(
-        name + Global::strprintf(
-                 ": trunkTipBN.numChannels (%d) != trunkNumChannels (%d)", trunkTipBN.numChannels, trunkNumChannels));
+    CHECK_DIMENSIONS(name,trunkTipBN.numChannels,trunkNumChannels);
   }
   else {
     trunkTipRMSNorm = RMSNormLayerDesc(in,binaryFloats);
-    if(trunkTipRMSNorm.numChannels != trunkNumChannels)
-      throw StringError(
-        name + Global::strprintf(
-                 ": trunkTipRMSNorm.numChannels (%d) != trunkNumChannels (%d)", trunkTipRMSNorm.numChannels, trunkNumChannels));
+    CHECK_DIMENSIONS(name,trunkTipRMSNorm.numChannels,trunkNumChannels);
   }
   trunkTipActivation = ActivationLayerDesc(in,modelVersion);
 
-  if(in.fail())
-    throw StringError(name + ": trunk istream fail after parsing tip");
-}
-
-TrunkDesc::~TrunkDesc() {
-}
-
-TrunkDesc::TrunkDesc(TrunkDesc&& other) {
-  name = std::move(other.name);
-  modelVersion = other.modelVersion;
-  numBlocks = other.numBlocks;
-  trunkNumChannels = other.trunkNumChannels;
-  midNumChannels = other.midNumChannels;
-  regularNumChannels = other.regularNumChannels;
-  gpoolNumChannels = other.gpoolNumChannels;
-  metaEncoderVersion = other.metaEncoderVersion;
-  trunkNormKind = other.trunkNormKind;
-  initialConv = std::move(other.initialConv);
-  initialMatMul = std::move(other.initialMatMul);
-  sgfMetadataEncoder = std::move(other.sgfMetadataEncoder);
-  blocks = std::move(other.blocks);
-  trunkTipBN = std::move(other.trunkTipBN);
-  trunkTipRMSNorm = std::move(other.trunkTipRMSNorm);
-  trunkTipActivation = std::move(other.trunkTipActivation);
-}
-
-TrunkDesc& TrunkDesc::operator=(TrunkDesc&& other) {
-  name = std::move(other.name);
-  modelVersion = other.modelVersion;
-  numBlocks = other.numBlocks;
-  trunkNumChannels = other.trunkNumChannels;
-  midNumChannels = other.midNumChannels;
-  regularNumChannels = other.regularNumChannels;
-  gpoolNumChannels = other.gpoolNumChannels;
-  metaEncoderVersion = other.metaEncoderVersion;
-  trunkNormKind = other.trunkNormKind;
-  initialConv = std::move(other.initialConv);
-  initialMatMul = std::move(other.initialMatMul);
-  sgfMetadataEncoder = std::move(other.sgfMetadataEncoder);
-  blocks = std::move(other.blocks);
-  trunkTipBN = std::move(other.trunkTipBN);
-  trunkTipRMSNorm = std::move(other.trunkTipRMSNorm);
-  trunkTipActivation = std::move(other.trunkTipActivation);
-  return *this;
+  rejectLayer(in.fail(),name,"trunk istream fail after parsing tip");
 }
 
 void TrunkDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
   f(initialConv);
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->iterConvLayers(f);
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->iterConvLayers(f);
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->iterConvLayers(f);
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      // No conv layers in transformer attention blocks
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // No conv layers in transformer FFN blocks
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[&](const auto& b) { b.iterConvLayers(f); },[](const auto&) {});
 }
 
 double TrunkDesc::getSpatialConvDepth() const {
   double depth = 0;
   depth += initialConv.getSpatialConvDepth();
 
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      const ResidualBlockDesc* desc = (const ResidualBlockDesc*)blocks[i].second.get();
-      depth += desc->getSpatialConvDepth();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      const GlobalPoolingResidualBlockDesc* desc = (const GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      depth += desc->getSpatialConvDepth();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      const NestedBottleneckResidualBlockDesc* desc = (const NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      depth += desc->getSpatialConvDepth();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      // Transformer blocks don't technically contribute spatial conv depth but in practice
-      // we count it as 2 for things that want to get a crude idea of model size.
-      depth += 2;
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // Transformer blocks don't technically contribute spatial conv depth but in practice
-      // we count it as 2 for things that want to get a crude idea of model size.
-      depth += 2;
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  addBlockDepth(blocks,depth);
   return depth;
 }
 
@@ -1915,31 +1199,7 @@ int64_t TrunkDesc::getNumParameters() const {
   if(metaEncoderVersion > 0)
     numParameters += sgfMetadataEncoder.getNumParameters();
 
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      const ResidualBlockDesc* desc = (const ResidualBlockDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      const GlobalPoolingResidualBlockDesc* desc = (const GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      const NestedBottleneckResidualBlockDesc* desc = (const NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      const TransformerAttentionDesc* desc = (const TransformerAttentionDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      const TransformerFFNDesc* desc = (const TransformerFFNDesc*)blocks[i].second.get();
-      numParameters += desc->getNumParameters();
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[&](const auto& b) { numParameters += b.getNumParameters(); });
   // Whichever trunk tip norm is unused has empty parameter vectors, so summing both is safe.
   numParameters += trunkTipBN.getNumParameters();
   numParameters += trunkTipRMSNorm.getNumParameters();
@@ -1963,56 +1223,15 @@ void TrunkDesc::transformToReduceActivations() {
       sgfMetadataEncoder.mul3.scaleOutputChannels(channelFactors);
     }
 
-    for(size_t i = 0; i < blocks.size(); i++) {
-      if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-        ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-        desc->preBN.scaleInputChannels(invChannelFactors);
-        desc->finalConv.scaleOutputChannels(channelFactors);
-      }
-      else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-        GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-        desc->preBN.scaleInputChannels(invChannelFactors);
-        desc->finalConv.scaleOutputChannels(channelFactors);
-      }
-      else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-        NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-        desc->preBN.scaleInputChannels(invChannelFactors);
-        desc->postConv.scaleOutputChannels(channelFactors);
-      }
-      else {
-        ASSERT_UNREACHABLE;
-      }
-    }
+    scaleBlockChannels(blocks,channelFactors,invChannelFactors);
   }
 
   // Always recurse into child blocks for their own internal optimizations
-  for(size_t i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->transformToReduceActivations();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->transformToReduceActivations();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->transformToReduceActivations();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND ||
-            blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // No internal optimization needed for transformer blocks
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[](auto& b) { b.transformToReduceActivations(); },[](const auto&) {});
 }
 
 void TrunkDesc::applyScale8ToReduceActivations() {
-  std::vector<float> channelFactors(trunkNumChannels);
-  for(int i = 0; i<trunkNumChannels; i++)
-    channelFactors[i] = 0.125f;
+  const std::vector<float> channelFactors(trunkNumChannels,0.125f);
 
   initialConv.scaleOutputChannels(channelFactors);
   initialMatMul.scaleOutputChannels(channelFactors);
@@ -2020,66 +1239,18 @@ void TrunkDesc::applyScale8ToReduceActivations() {
     sgfMetadataEncoder.mul3.scaleOutputChannels(channelFactors);
   }
 
-  trunkTipBN.applyScale8ToReduceActivations();
-  trunkTipActivation.applyScale8ToReduceActivations();
+  scaleLayersByEighth(trunkTipBN,trunkTipActivation);
 
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->applyScale8ToReduceActivations();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->applyScale8ToReduceActivations();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->applyScale8ToReduceActivations();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND ||
-            blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      // Should not be reached - ModelDesc::applyScale8 guards against models with transformers
-      throw StringError("applyScale8ToReduceActivations called on trunk containing transformer blocks");
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  scale8Blocks(blocks,"trunk");
 }
 
 void TrunkDesc::releaseWeights() {
-  initialConv.releaseWeights();
-  initialMatMul.releaseWeights();
+  releaseLayers(initialConv,initialMatMul);
   if(metaEncoderVersion > 0)
     sgfMetadataEncoder.releaseWeights();
-  for(int i = 0; i < blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* desc = (ResidualBlockDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* desc = (GlobalPoolingResidualBlockDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* desc = (NestedBottleneckResidualBlockDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionDesc* desc = (TransformerAttentionDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNDesc* desc = (TransformerFFNDesc*)blocks[i].second.get();
-      desc->releaseWeights();
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  visitBlocks(blocks,[](auto& b) { b.releaseWeights(); });
   // Whichever trunk tip norm is unused has empty parameter vectors, so releasing both is safe.
-  trunkTipBN.releaseWeights();
-  trunkTipRMSNorm.releaseWeights();
+  releaseLayers(trunkTipBN,trunkTipRMSNorm);
 }
 
 //-----------------------------------------------------------------------------
@@ -2090,13 +1261,10 @@ PolicyHeadDesc::PolicyHeadDesc(istream& in, int vrsn, bool binaryFloats) {
   in >> name;
   modelVersion = vrsn;
 
-  if(in.fail())
-    throw StringError(name + ": policy head failed to parse name");
+  rejectLayer(in.fail(),name,"policy head failed to parse name");
 
   if(modelVersion >= 17) {
-    in >> policyOutChannels;
-    if(in.fail())
-      throw StringError(name + ": policy head failed to parse policyOutChannels");
+    readLayerFields(in,name,"policy head failed to parse policyOutChannels",policyOutChannels);
     // version 17 supports q value predictions based on whether channels are 2 (optimistic policy only) or 4 (optimistic policy + q winloss and score)
     if(policyOutChannels != 2 && policyOutChannels != 4)
       throw StringError(name + ": policy head got invalid policyOutChannels " + Global::intToString(policyOutChannels));
@@ -2109,15 +1277,8 @@ PolicyHeadDesc::PolicyHeadDesc(istream& in, int vrsn, bool binaryFloats) {
     policyOutChannels = 1;
 
   if(modelVersion >= 17) {
-    int unused = 0;
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported policy option A: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported policy option B: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported policy option C: " + Global::intToString(unused));
-    if(in.fail())
-      throw StringError(name + ": model failed to parse unused params");
+    readReserved(in,name,"policy","ABC");
+    rejectLayer(in.fail(),name,"model failed to parse unused params");
   }
 
   p1Conv = ConvLayerDesc(in,binaryFloats);
@@ -2140,8 +1301,7 @@ PolicyHeadDesc::PolicyHeadDesc(istream& in, int vrsn, bool binaryFloats) {
     gpoolToPassMul2 = MatMulLayerDesc();
   }
 
-  if(in.fail())
-    throw StringError(name + ": policy head istream fail after parsing layers");
+  rejectLayer(in.fail(),name,"policy head istream fail after parsing layers");
 
   if(p1Conv.outChannels != p1BN.numChannels)
     throw StringError(
@@ -2151,12 +1311,7 @@ PolicyHeadDesc::PolicyHeadDesc(istream& in, int vrsn, bool binaryFloats) {
     throw StringError(
       name +
       Global::strprintf(": g1Conv.outChannels (%d) != g1BN.numChannels (%d)", g1Conv.outChannels, g1BN.numChannels));
-  if(gpoolToBiasMul.inChannels != g1BN.numChannels * 3)
-    throw StringError(
-      name + Global::strprintf(
-               ": gpoolToBiasMul.inChannels (%d) != g1BN.numChannels*3 (%d)",
-               gpoolToBiasMul.inChannels,
-               g1BN.numChannels * 3));
+  CHECK_DIMENSIONS(name,gpoolToBiasMul.inChannels,g1BN.numChannels*3);
   if(gpoolToBiasMul.outChannels != p1BN.numChannels)
     throw StringError(
       name +
@@ -2166,55 +1321,22 @@ PolicyHeadDesc::PolicyHeadDesc(istream& in, int vrsn, bool binaryFloats) {
     throw StringError(
       name +
       Global::strprintf(": p2Conv.inChannels (%d) != p1BN.numChannels (%d)", p2Conv.inChannels, p1BN.numChannels));
-  if(gpoolToPassMul.inChannels != g1BN.numChannels * 3)
-    throw StringError(
-      name + Global::strprintf(
-               ": gpoolToPassMul.inChannels (%d) != g1BN.numChannels*3 (%d)",
-               gpoolToPassMul.inChannels,
-               g1BN.numChannels * 3));
+  CHECK_DIMENSIONS(name,gpoolToPassMul.inChannels,g1BN.numChannels*3);
   if(modelVersion >= 15) {
-    if(p2Conv.outChannels != policyOutChannels)
-      throw StringError(name + Global::strprintf(": p2Conv.outChannels (%d) != %d", p2Conv.outChannels, policyOutChannels));
-    if(gpoolToPassMul.outChannels != gpoolToPassBias.numChannels)
-      throw StringError(name + Global::strprintf(": gpoolToPassMul.outChannels (%d) != gpoolToPassBias.numChannels (%d)", gpoolToPassMul.outChannels, gpoolToPassBias.numChannels));
-    if(gpoolToPassMul.outChannels != gpoolToPassMul2.inChannels)
-      throw StringError(name + Global::strprintf(": gpoolToPassMul.outChannels (%d) != gpoolToPassMul2.inChannels (%d)", gpoolToPassMul.outChannels, gpoolToPassMul2.inChannels));
-    if(gpoolToPassMul.outChannels != p1Conv.outChannels)
-      throw StringError(name + Global::strprintf(": gpoolToPassMul.outChannels (%d) != p1Conv.outChannels (%d)", gpoolToPassMul.outChannels, p1Conv.outChannels));
-    if(gpoolToPassMul2.outChannels != policyOutChannels)
-      throw StringError(name + Global::strprintf(": gpoolToPassMul2.outChannels (%d) != %d", gpoolToPassMul2.outChannels, policyOutChannels));
+    rejectLayer(p2Conv.outChannels != policyOutChannels,name,
+      "p2Conv.outChannels (%d) != %d",p2Conv.outChannels, policyOutChannels);
+    CHECK_DIMENSIONS(name,gpoolToPassMul.outChannels,gpoolToPassBias.numChannels);
+    CHECK_DIMENSIONS(name,gpoolToPassMul.outChannels,gpoolToPassMul2.inChannels);
+    CHECK_DIMENSIONS(name,gpoolToPassMul.outChannels,p1Conv.outChannels);
+    rejectLayer(gpoolToPassMul2.outChannels != policyOutChannels,name,
+      "gpoolToPassMul2.outChannels (%d) != %d",gpoolToPassMul2.outChannels, policyOutChannels);
   }
   else {
-    if(p2Conv.outChannels != policyOutChannels)
-      throw StringError(name + Global::strprintf(": p2Conv.outChannels (%d) != %d", p2Conv.outChannels, policyOutChannels));
-    if(gpoolToPassMul.outChannels != policyOutChannels)
-      throw StringError(name + Global::strprintf(": gpoolToPassMul.outChannels (%d) != %d", gpoolToPassMul.outChannels, policyOutChannels));
+    rejectLayer(p2Conv.outChannels != policyOutChannels,name,
+      "p2Conv.outChannels (%d) != %d",p2Conv.outChannels, policyOutChannels);
+    rejectLayer(gpoolToPassMul.outChannels != policyOutChannels,name,
+      "gpoolToPassMul.outChannels (%d) != %d",gpoolToPassMul.outChannels, policyOutChannels);
   }
-}
-
-PolicyHeadDesc::~PolicyHeadDesc() {}
-
-PolicyHeadDesc::PolicyHeadDesc(PolicyHeadDesc&& other) {
-  *this = std::move(other);
-}
-
-PolicyHeadDesc& PolicyHeadDesc::operator=(PolicyHeadDesc&& other) {
-  name = std::move(other.name);
-  modelVersion = other.modelVersion;
-  policyOutChannels = other.policyOutChannels;
-  p1Conv = std::move(other.p1Conv);
-  g1Conv = std::move(other.g1Conv);
-  g1BN = std::move(other.g1BN);
-  g1Activation = std::move(other.g1Activation);
-  gpoolToBiasMul = std::move(other.gpoolToBiasMul);
-  p1BN = std::move(other.p1BN);
-  p1Activation = std::move(other.p1Activation);
-  p2Conv = std::move(other.p2Conv);
-  gpoolToPassMul = std::move(other.gpoolToPassMul);
-  gpoolToPassBias = std::move(other.gpoolToPassBias);
-  passActivation = std::move(other.passActivation);
-  gpoolToPassMul2 = std::move(other.gpoolToPassMul2);
-  return *this;
 }
 
 void PolicyHeadDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
@@ -2224,53 +1346,21 @@ void PolicyHeadDesc::iterConvLayers(const std::function<void(const ConvLayerDesc
 }
 
 int64_t PolicyHeadDesc::getNumParameters() const {
-  return
-    p1Conv.getNumParameters() +
-    g1Conv.getNumParameters() +
-    g1BN.getNumParameters() +
-    gpoolToBiasMul.getNumParameters() +
-    p1BN.getNumParameters() +
-    p2Conv.getNumParameters() +
-    gpoolToPassMul.getNumParameters() +
-    gpoolToPassBias.getNumParameters() +
-    gpoolToPassMul2.getNumParameters();  // empty for older model versions
+  // empty for older model versions
+  return layerParameters(p1Conv,g1Conv,g1BN,gpoolToBiasMul,p1BN,p2Conv,gpoolToPassMul,gpoolToPassBias,gpoolToPassMul2);
 }
 
-
 void PolicyHeadDesc::transformToReduceActivations() {
-  // Merge in any multiplications by values less than 1.0 to happen earlier.
-  {
-    std::vector<float> channelFactors;
-    p1BN.extractChannelFactorsAbsLtOne(channelFactors);
-    p1Conv.scaleOutputChannels(channelFactors);
-    gpoolToBiasMul.scaleOutputChannels(channelFactors);
-  }
-  {
-    std::vector<float> channelFactors;
-    g1BN.extractChannelFactorsAbsLtOne(channelFactors);
-    g1Conv.scaleOutputChannels(channelFactors);
-  }
+  foldChannelFactors(p1BN,p1Conv,gpoolToBiasMul);
+  foldChannelFactors(g1BN,g1Conv);
 }
 
 void PolicyHeadDesc::applyScale8ToReduceActivations() {
-  g1BN.applyScale8ToReduceActivations();
-  g1Activation.applyScale8ToReduceActivations();
-  p1BN.applyScale8ToReduceActivations();
-  p1Activation.applyScale8ToReduceActivations();
-  gpoolToPassBias.applyScale8ToReduceActivations();
-  passActivation.applyScale8ToReduceActivations();
+  scaleLayersByEighth(g1BN,g1Activation,p1BN,p1Activation,gpoolToPassBias,passActivation);
 }
 
 void PolicyHeadDesc::releaseWeights() {
-  p1Conv.releaseWeights();
-  g1Conv.releaseWeights();
-  g1BN.releaseWeights();
-  gpoolToBiasMul.releaseWeights();
-  p1BN.releaseWeights();
-  p2Conv.releaseWeights();
-  gpoolToPassMul.releaseWeights();
-  gpoolToPassBias.releaseWeights();
-  gpoolToPassMul2.releaseWeights();
+  releaseLayers(p1Conv,g1Conv,g1BN,gpoolToBiasMul,p1BN,p2Conv,gpoolToPassMul,gpoolToPassBias,gpoolToPassMul2);
 }
 
 //-----------------------------------------------------------------------------
@@ -2281,19 +1371,11 @@ ValueHeadDesc::ValueHeadDesc(istream& in, int vrsn, bool binaryFloats) {
   in >> name;
   modelVersion = vrsn;
 
-  if(in.fail())
-    throw StringError(name + ": value head failed to parse name");
+  rejectLayer(in.fail(),name,"value head failed to parse name");
 
   if(modelVersion >= 17) {
-    int unused = 0;
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported value option A: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported value option B: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported value option C: " + Global::intToString(unused));
-    if(in.fail())
-      throw StringError(name + ": model failed to parse unused params");
+    readReserved(in,name,"value","ABC");
+    rejectLayer(in.fail(),name,"model failed to parse unused params");
   }
 
   v1Conv = ConvLayerDesc(in,binaryFloats);
@@ -2309,18 +1391,14 @@ ValueHeadDesc::ValueHeadDesc(istream& in, int vrsn, bool binaryFloats) {
   sv3Bias = MatBiasLayerDesc(in,binaryFloats);
   vOwnershipConv = ConvLayerDesc(in,binaryFloats);
 
-  if(in.fail())
-    throw StringError(name + ": value head istream fail after parsing layers");
+  rejectLayer(in.fail(),name,"value head istream fail after parsing layers");
 
   if(v1Conv.outChannels != v1BN.numChannels)
     throw StringError(
       name +
       Global::strprintf(": v1Conv.outChannels (%d) != v1BN.numChannels (%d)", v1Conv.outChannels, v1BN.numChannels));
 
-  if(v2Mul.inChannels != v1BN.numChannels * 3)
-    throw StringError(
-      name + Global::strprintf(
-               ": v2Mul.inChannels (%d) != v1BN.numChannels*3 (%d)", v2Mul.inChannels, v1BN.numChannels * 3));
+  CHECK_DIMENSIONS(name,v2Mul.inChannels,v1BN.numChannels*3);
 
   if(v2Mul.outChannels != v2Bias.numChannels)
     throw StringError(
@@ -2330,10 +1408,8 @@ ValueHeadDesc::ValueHeadDesc(istream& in, int vrsn, bool binaryFloats) {
     throw StringError(
       name +
       Global::strprintf(": v2Mul.outChannels (%d) != v3Mul.inChannels (%d)", v2Mul.outChannels, v3Mul.inChannels));
-  if(v3Mul.outChannels != 3)
-    throw StringError(name + Global::strprintf(": v3Mul.outChannels (%d) != 3", v3Mul.outChannels));
-  if(v3Bias.numChannels != 3)
-    throw StringError(name + Global::strprintf(": v3Bias.numChannels (%d) != 3", v3Bias.numChannels));
+  rejectLayer(v3Mul.outChannels != 3,name,"v3Mul.outChannels (%d) != 3",v3Mul.outChannels);
+  rejectLayer(v3Bias.numChannels != 3,name,"v3Bias.numChannels (%d) != 3",v3Bias.numChannels);
 
   if(sv3Mul.inChannels != v2Mul.outChannels)
     throw StringError(
@@ -2341,61 +1417,25 @@ ValueHeadDesc::ValueHeadDesc(istream& in, int vrsn, bool binaryFloats) {
       Global::strprintf(": sv3Mul.inChannels (%d) != v2Mul.outChannels (%d)", sv3Mul.inChannels, v2Mul.outChannels));
 
   if(modelVersion >= 9) {
-    if(sv3Mul.outChannels != 6)
-      throw StringError(name + Global::strprintf(": sv3Mul.outChannels (%d) != 6", sv3Mul.outChannels));
-    if(sv3Bias.numChannels != 6)
-      throw StringError(name + Global::strprintf(": sv3Bias.numChannels (%d) != 6", sv3Bias.numChannels));
+    rejectLayer(sv3Mul.outChannels != 6,name,"sv3Mul.outChannels (%d) != 6",sv3Mul.outChannels);
+    rejectLayer(sv3Bias.numChannels != 6,name,"sv3Bias.numChannels (%d) != 6",sv3Bias.numChannels);
   }
   else if(modelVersion >= 8) {
-    if(sv3Mul.outChannels != 4)
-      throw StringError(name + Global::strprintf(": sv3Mul.outChannels (%d) != 4", sv3Mul.outChannels));
-    if(sv3Bias.numChannels != 4)
-      throw StringError(name + Global::strprintf(": sv3Bias.numChannels (%d) != 4", sv3Bias.numChannels));
+    rejectLayer(sv3Mul.outChannels != 4,name,"sv3Mul.outChannels (%d) != 4",sv3Mul.outChannels);
+    rejectLayer(sv3Bias.numChannels != 4,name,"sv3Bias.numChannels (%d) != 4",sv3Bias.numChannels);
   }
   else if(modelVersion >= 4) {
-    if(sv3Mul.outChannels != 2)
-      throw StringError(name + Global::strprintf(": sv3Mul.outChannels (%d) != 2", sv3Mul.outChannels));
-    if(sv3Bias.numChannels != 2)
-      throw StringError(name + Global::strprintf(": sv3Bias.numChannels (%d) != 2", sv3Bias.numChannels));
+    rejectLayer(sv3Mul.outChannels != 2,name,"sv3Mul.outChannels (%d) != 2",sv3Mul.outChannels);
+    rejectLayer(sv3Bias.numChannels != 2,name,"sv3Bias.numChannels (%d) != 2",sv3Bias.numChannels);
   }
   else {
-    if(sv3Mul.outChannels != 1)
-      throw StringError(name + Global::strprintf(": sv3Mul.outChannels (%d) != 1", sv3Mul.outChannels));
-    if(sv3Bias.numChannels != 1)
-      throw StringError(name + Global::strprintf(": sv3Bias.numChannels (%d) != 1", sv3Bias.numChannels));
+    rejectLayer(sv3Mul.outChannels != 1,name,"sv3Mul.outChannels (%d) != 1",sv3Mul.outChannels);
+    rejectLayer(sv3Bias.numChannels != 1,name,"sv3Bias.numChannels (%d) != 1",sv3Bias.numChannels);
   }
 
-  if(vOwnershipConv.inChannels != v1Conv.outChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": vOwnershipConv.outChannels (%d) != v1Conv.outChannels (%d)",
-               vOwnershipConv.inChannels,
-               v1Conv.outChannels));
-  if(vOwnershipConv.outChannels != 1)
-    throw StringError(name + Global::strprintf(": vOwnershipConv.outChannels (%d) != 1", vOwnershipConv.outChannels));
-}
-
-ValueHeadDesc::~ValueHeadDesc() {}
-
-ValueHeadDesc::ValueHeadDesc(ValueHeadDesc&& other) {
-  *this = std::move(other);
-}
-
-ValueHeadDesc& ValueHeadDesc::operator=(ValueHeadDesc&& other) {
-  name = std::move(other.name);
-  modelVersion = other.modelVersion;
-  v1Conv = std::move(other.v1Conv);
-  v1BN = std::move(other.v1BN);
-  v1Activation = std::move(other.v1Activation);
-  v2Mul = std::move(other.v2Mul);
-  v2Bias = std::move(other.v2Bias);
-  v2Activation = std::move(other.v2Activation);
-  v3Mul = std::move(other.v3Mul);
-  v3Bias = std::move(other.v3Bias);
-  sv3Mul = std::move(other.sv3Mul);
-  sv3Bias = std::move(other.sv3Bias);
-  vOwnershipConv = std::move(other.vOwnershipConv);
-  return *this;
+  rejectLayer(vOwnershipConv.inChannels != v1Conv.outChannels,name,
+    "vOwnershipConv.outChannels (%d) != v1Conv.outChannels (%d)",vOwnershipConv.inChannels, v1Conv.outChannels);
+  rejectLayer(vOwnershipConv.outChannels != 1,name,"vOwnershipConv.outChannels (%d) != 1",vOwnershipConv.outChannels);
 }
 
 void ValueHeadDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
@@ -2404,99 +1444,41 @@ void ValueHeadDesc::iterConvLayers(const std::function<void(const ConvLayerDesc&
 }
 
 int64_t ValueHeadDesc::getNumParameters() const {
-  return
-    v1Conv.getNumParameters() +
-    v1BN.getNumParameters() +
-    v2Mul.getNumParameters() +
-    v2Bias.getNumParameters() +
-    v3Mul.getNumParameters() +
-    v3Bias.getNumParameters() +
-    sv3Mul.getNumParameters() +
-    sv3Bias.getNumParameters() +
-    vOwnershipConv.getNumParameters();
+  return layerParameters(v1Conv,v1BN,v2Mul,v2Bias,v3Mul,v3Bias,sv3Mul,sv3Bias,vOwnershipConv);
 }
 
 void ValueHeadDesc::transformToReduceActivations() {
-  // Merge in any multiplications by values less than 1.0 to happen earlier.
-  std::vector<float> channelFactors;
-  v1BN.extractChannelFactorsAbsLtOne(channelFactors);
-  v1Conv.scaleOutputChannels(channelFactors);
+  foldChannelFactors(v1BN,v1Conv);
 }
 
-
 void ValueHeadDesc::applyScale8ToReduceActivations() {
-  v1BN.applyScale8ToReduceActivations();
-  v1Activation.applyScale8ToReduceActivations();
-  v2Bias.applyScale8ToReduceActivations();
-  v2Activation.applyScale8ToReduceActivations();
-  v3Bias.applyScale8ToReduceActivations();
-  sv3Bias.applyScale8ToReduceActivations();
+  scaleLayersByEighth(v1BN,v1Activation,v2Bias,v2Activation,v3Bias,sv3Bias);
 }
 
 void ValueHeadDesc::releaseWeights() {
-  v1Conv.releaseWeights();
-  v1BN.releaseWeights();
-  v2Mul.releaseWeights();
-  v2Bias.releaseWeights();
-  v3Mul.releaseWeights();
-  v3Bias.releaseWeights();
-  sv3Mul.releaseWeights();
-  sv3Bias.releaseWeights();
-  vOwnershipConv.releaseWeights();
+  releaseLayers(v1Conv,v1BN,v2Mul,v2Bias,v3Mul,v3Bias,sv3Mul,sv3Bias,vOwnershipConv);
 }
 
 //-----------------------------------------------------------------------------
 
-ModelPostProcessParams::ModelPostProcessParams()
-  : tdScoreMultiplier(20.0),
-    scoreMeanMultiplier(20.0),
-    scoreStdevMultiplier(20.0),
-    leadMultiplier(20.0),
-    varianceTimeMultiplier(40.0),
-    shorttermValueErrorMultiplier(0.25),
-    shorttermScoreErrorMultiplier(30.0),
-    outputScaleMultiplier(1.0f)
-{}
-ModelPostProcessParams::~ModelPostProcessParams()
-{}
+ModelPostProcessParams::ModelPostProcessParams() = default;
 
 //-----------------------------------------------------------------------------
 
 void ModelDesc::checkNameValid(const string& name) {
-  if(name.size() <= 0)
-    throw StringError("Model name is empty, a nonempty model name is required");
+  StringError::raiseIf(name.size() <= 0, "Model name is empty, a nonempty model name is required");
   if(name.size() > 96)
     throw StringError("Model name is too long (" + Global::intToString((int)name.size()) + " chars, max 96): " + name);
   for(char c : name) {
-    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-    if(!ok)
+    if(!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
       throw StringError("Model name must contain only alphanumeric characters, underscores, and hyphens: " + name);
   }
 }
 
 ModelDesc::ArchSummary::ArchSummary()
-  : present(false),
-    trunkSpatialConvDepth(0.0),
-    numParameters(0),
-    hasAnyTransformerBlocks(false),
-    hasAnyNestedBottleneckBlocks(false)
 {}
 
-ModelDesc::ModelDesc()
-  : modelVersion(-1),
-    numInputChannels(0),
-    numInputGlobalChannels(0),
-    numInputMetaChannels(0),
-    numPolicyChannels(0),
-    numValueChannels(0),
-    numScoreValueChannels(0),
-    numOwnershipChannels(0),
-    metaEncoderVersion(0),
-    preferPassAliveUnderSuicideRules(false),
-    preferExcludeTerritoryAdjacentToAtari(false),
-    postProcessParams(),
-    archSummary()
-{}
+ModelDesc::ModelDesc() = default;
 
 ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
   in >> name;
@@ -2514,52 +1496,39 @@ ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
   if(modelVersion > NNModelVersion::latestModelVersionImplemented)
     throw StringError("This neural net requires a newer KataGo version. Obtain a newer KataGo at https://github.com/lightvector/KataGo. Model version: " + Global::intToString(modelVersion));
 
-  in >> numInputChannels;
-  if(in.fail())
-    throw StringError(name + ": model failed to parse numInputChannels");
-  if(numInputChannels <= 0)
-    throw StringError(name + ": model numInputChannels must be positive");
+  readLayerFields(in,name,"model failed to parse numInputChannels",numInputChannels);
+  rejectLayer(numInputChannels <= 0,name,"model numInputChannels must be positive");
 
-  in >> numInputGlobalChannels;
-  if(in.fail())
-    throw StringError(name + ": model failed to parse numInputGlobalChannels");
-  if(numInputGlobalChannels <= 0)
-    throw StringError(name + ": model numInputGlobalChannels must be positive");
+  readLayerFields(in,name,"model failed to parse numInputGlobalChannels",numInputGlobalChannels);
+  rejectLayer(numInputGlobalChannels <= 0,name,"model numInputGlobalChannels must be positive");
 
   if(modelVersion >= 13) {
     in >> postProcessParams.tdScoreMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse tdScoreMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse tdScoreMultiplier");
     if(!(postProcessParams.tdScoreMultiplier > 0) || !isfinite(postProcessParams.tdScoreMultiplier))
       throw StringError(name + ": model tdScoreMultiplier must be positive");
     in >> postProcessParams.scoreMeanMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse scoreMeanMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse scoreMeanMultiplier");
     if(!(postProcessParams.scoreMeanMultiplier > 0) || !isfinite(postProcessParams.scoreMeanMultiplier))
       throw StringError(name + ": model scoreMeanMultiplier must be positive");
     in >> postProcessParams.scoreStdevMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse scoreStdevMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse scoreStdevMultiplier");
     if(!(postProcessParams.scoreStdevMultiplier > 0) || !isfinite(postProcessParams.scoreStdevMultiplier))
       throw StringError(name + ": model scoreStdevMultiplier must be positive");
     in >> postProcessParams.leadMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse leadMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse leadMultiplier");
     if(!(postProcessParams.leadMultiplier > 0) || !isfinite(postProcessParams.leadMultiplier))
       throw StringError(name + ": model leadMultiplier must be positive");
     in >> postProcessParams.varianceTimeMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse varianceTimeMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse varianceTimeMultiplier");
     if(!(postProcessParams.varianceTimeMultiplier > 0) || !isfinite(postProcessParams.varianceTimeMultiplier))
       throw StringError(name + ": model varianceTimeMultiplier must be positive");
     in >> postProcessParams.shorttermValueErrorMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse shorttermValueErrorMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse shorttermValueErrorMultiplier");
     if(!(postProcessParams.shorttermValueErrorMultiplier > 0) || !isfinite(postProcessParams.shorttermValueErrorMultiplier))
       throw StringError(name + ": model shorttermValueErrorMultiplier must be positive");
     in >> postProcessParams.shorttermScoreErrorMultiplier;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse shorttermScoreErrorMultiplier");
+    rejectLayer(in.fail(),name,"model failed to parse shorttermScoreErrorMultiplier");
     if(!(postProcessParams.shorttermScoreErrorMultiplier > 0) || !isfinite(postProcessParams.shorttermScoreErrorMultiplier))
       throw StringError(name + ": model shorttermScoreErrorMultiplier must be positive");
   }
@@ -2568,9 +1537,7 @@ ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
   }
 
   if(modelVersion >= 15) {
-    in >> metaEncoderVersion;
-    if(in.fail())
-      throw StringError(name + ": model failed to parse metaEncoderVersion");
+    readLayerFields(in,name,"model failed to parse metaEncoderVersion",metaEncoderVersion);
     if(metaEncoderVersion < 0)
       throw StringError(name + ": model metaEncoderVersion unexpected value: " + Global::intToString(metaEncoderVersion));
     if(metaEncoderVersion > 1)
@@ -2596,8 +1563,7 @@ ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
       preferPassAliveUnderSuicideRules = true;
     else
       throw StringError(name + ": model preferPassAliveUnderSuicideRules unexpected value: " + Global::intToString(preferPassAliveInt));
-    if(in.fail())
-      throw StringError(name + ": model failed to parse preferPassAliveUnderSuicideRules");
+    rejectLayer(in.fail(),name,"model failed to parse preferPassAliveUnderSuicideRules");
 
     //Whether the model expects territory scoring with no seki tax to exclude points adjacent to atari (rules v3).
     int preferExcludeTerritoryAdjAtariInt = 0;
@@ -2608,27 +1574,15 @@ ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
       preferExcludeTerritoryAdjacentToAtari = true;
     else
       throw StringError(name + ": model preferExcludeTerritoryAdjacentToAtari unexpected value: " + Global::intToString(preferExcludeTerritoryAdjAtariInt));
-    if(in.fail())
-      throw StringError(name + ": model failed to parse preferExcludeTerritoryAdjacentToAtari");
+    rejectLayer(in.fail(),name,"model failed to parse preferExcludeTerritoryAdjacentToAtari");
 
     //Spare slots for future model options. Claiming one means updating everything else that has to
     //carry the option alongside the model: export_model_pytorch.py writes this same slot layout,
     //and the ONNX metadata block needs a matching required "katago." key in onnxmodelbuilder.cpp
     //plus a row in docs/ONNX_Model_Files.md. A .onnx model has no header to parse, so an option
     //left out of that block reads as its default instead of failing the way a spare slot does here.
-    int unused = 0;
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported model option D: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported model option E: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported model option F: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported model option G: " + Global::intToString(unused));
-    in >> unused;
-    if(unused != 0) throw StringError(name + ": unknown/unsupported model option H: " + Global::intToString(unused));
-    if(in.fail())
-      throw StringError(name + ": model failed to parse unused params");
+    readReserved(in,name,"model","DEFGH");
+    rejectLayer(in.fail(),name,"model failed to parse unused params");
   }
   else {
     metaEncoderVersion = 0;
@@ -2646,69 +1600,18 @@ ModelDesc::ModelDesc(istream& in, const string& sha256_, bool binaryFloats) {
   numScoreValueChannels = valueHead.sv3Mul.outChannels;
   numOwnershipChannels = valueHead.vOwnershipConv.outChannels;
 
-  if(in.fail())
-    throw StringError(name + ": model desc istream fail after parsing model");
+  rejectLayer(in.fail(),name,"model desc istream fail after parsing model");
 
-  if(numInputChannels != trunk.initialConv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": numInputChannels (%d) != trunk.initialConv.inChannels (%d)",
-               numInputChannels,
-               trunk.initialConv.inChannels));
-  if(numInputGlobalChannels != trunk.initialMatMul.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": numInputChannels (%d) != trunk.initialMatMul.inChannels (%d)",
-               numInputGlobalChannels,
-               trunk.initialMatMul.inChannels));
+  CHECK_DIMENSIONS(name,numInputChannels,trunk.initialConv.inChannels);
+  rejectLayer(numInputGlobalChannels != trunk.initialMatMul.inChannels,name,
+    "numInputChannels (%d) != trunk.initialMatMul.inChannels (%d)",numInputGlobalChannels, trunk.initialMatMul.inChannels);
 
-  if(trunk.trunkNumChannels != policyHead.p1Conv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": trunk.trunkNumChannels (%d) != policyHead.p1Conv.inChannels (%d)",
-               trunk.trunkNumChannels,
-               policyHead.p1Conv.inChannels));
-  if(trunk.trunkNumChannels != policyHead.g1Conv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": trunk.trunkNumChannels (%d) != policyHead.g1Conv.inChannels (%d)",
-               trunk.trunkNumChannels,
-               policyHead.g1Conv.inChannels));
-  if(trunk.trunkNumChannels != valueHead.v1Conv.inChannels)
-    throw StringError(
-      name + Global::strprintf(
-               ": trunk.trunkNumChannels (%d) != valueHead.v1Conv.inChannels (%d)",
-               trunk.trunkNumChannels,
-               valueHead.v1Conv.inChannels));
+  CHECK_DIMENSIONS(name,trunk.trunkNumChannels,policyHead.p1Conv.inChannels);
+  CHECK_DIMENSIONS(name,trunk.trunkNumChannels,policyHead.g1Conv.inChannels);
+  CHECK_DIMENSIONS(name,trunk.trunkNumChannels,valueHead.v1Conv.inChannels);
 }
 
-ModelDesc::~ModelDesc() {}
-
-ModelDesc::ModelDesc(ModelDesc&& other) {
-  *this = std::move(other);
-}
-
-ModelDesc& ModelDesc::operator=(ModelDesc&& other) {
-  name = std::move(other.name);
-  sha256 = std::move(other.sha256);
-  modelVersion = other.modelVersion;
-  numInputChannels = other.numInputChannels;
-  numInputGlobalChannels = other.numInputGlobalChannels;
-  numInputMetaChannels = other.numInputMetaChannels;
-  numPolicyChannels = other.numPolicyChannels;
-  numValueChannels = other.numValueChannels;
-  numScoreValueChannels = other.numScoreValueChannels;
-  numOwnershipChannels = other.numOwnershipChannels;
-  metaEncoderVersion = other.metaEncoderVersion;
-  preferPassAliveUnderSuicideRules = other.preferPassAliveUnderSuicideRules;
-  preferExcludeTerritoryAdjacentToAtari = other.preferExcludeTerritoryAdjacentToAtari;
-  postProcessParams = other.postProcessParams;
-  archSummary = other.archSummary;
-  trunk = std::move(other.trunk);
-  policyHead = std::move(other.policyHead);
-  valueHead = std::move(other.valueHead);
-  return *this;
-}
+#undef CHECK_DIMENSIONS
 
 void ModelDesc::iterConvLayers(const std::function<void(const ConvLayerDesc& desc)>& f) const {
   trunk.iterConvLayers(f);
@@ -2796,9 +1699,7 @@ void ModelDesc::checkMaxBatchSizeFits(
 }
 
 double ModelDesc::getTrunkSpatialConvDepth() const {
-  if(archSummary.present)
-    return archSummary.trunkSpatialConvDepth;
-  return trunk.getSpatialConvDepth();
+  return archSummary.present ? archSummary.trunkSpatialConvDepth : trunk.getSpatialConvDepth();
 }
 
 int64_t ModelDesc::getNumParameters() const {
@@ -2855,9 +1756,7 @@ bool TrunkDesc::hasAnyTransformerBlocks() const {
   return blocksContainTransformerRecursive(blocks);
 }
 bool ModelDesc::hasAnyTransformerBlocks() const {
-  if(archSummary.present)
-    return archSummary.hasAnyTransformerBlocks;
-  return trunk.hasAnyTransformerBlocks();
+  return archSummary.present ? archSummary.hasAnyTransformerBlocks : trunk.hasAnyTransformerBlocks();
 }
 
 bool ModelDesc::canApplyScale8ToReduceActivations() const {
@@ -2879,18 +1778,14 @@ bool ModelDesc::applyScale8ToReduceActivations() {
   if(!canApplyScale8ToReduceActivations())
     return false;
 
-  trunk.applyScale8ToReduceActivations();
-  policyHead.applyScale8ToReduceActivations();
-  valueHead.applyScale8ToReduceActivations();
+  scaleLayersByEighth(trunk,policyHead,valueHead);
 
   postProcessParams.outputScaleMultiplier *= 8.0f;
   return true;
 }
 
 void ModelDesc::releaseWeights() {
-  trunk.releaseWeights();
-  policyHead.releaseWeights();
-  valueHead.releaseWeights();
+  releaseLayers(trunk,policyHead,valueHead);
 }
 
 struct NonCopyingStreamBuf : public std::streambuf
@@ -2969,7 +1864,6 @@ void ModelDesc::loadFromFileMaybeGZipped(const string& fileName, ModelDesc& desc
     throw StringError("Error loading or parsing model file " + fileName + ": " + e.what());
   }
 }
-
 
 Rules ModelDesc::getSupportedRules(const Rules& desiredRules, bool& supported) const {
   Rules rules = desiredRules;

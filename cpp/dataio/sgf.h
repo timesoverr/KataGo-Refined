@@ -25,11 +25,11 @@ struct SgfNode {
   SgfNode& operator=(SgfNode&&) noexcept;
 
   bool hasProperty(const char* key) const;
-  bool hasProperty(const std::string& key) const;
+  bool hasProperty(const std::string& key) const { return hasProperty(key.c_str()); }
   std::string getSingleProperty(const char* key) const;
-  std::string getSingleProperty(const std::string& key) const;
+  std::string getSingleProperty(const std::string& key) const { return getSingleProperty(key.c_str()); }
   const std::vector<std::string> getProperties(const char* key) const;
-  const std::vector<std::string> getProperties(const std::string& key) const;
+  const std::vector<std::string> getProperties(const std::string& key) const { return getProperties(key.c_str()); }
 
   void addProperty(const std::string& key, const std::string& value);
   void appendComment(const std::string& value);
@@ -219,6 +219,12 @@ struct Sgf {
   void getMovesHelper(std::vector<Move>& moves, int xSize, int ySize, std::vector<Loc>* passForKoLocs) const;
 
 
+  void startPositionTraversal(
+    std::set<Hash128>& uniqueHashes, bool requireUnique, bool hashComments, bool hashParent,
+    bool flipIfPassOrWFirst, bool allowGameOver, Rand* rand,
+    const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f, bool tolerateIllegalMoves
+  ) const;
+
   void iterAllPositionsHelper(
     Board& board, BoardHistory& hist, Player nextPla,
     const Rules& rules, int xSize, int ySize,
@@ -252,17 +258,17 @@ struct Sgf {
 
 struct CompactSgf {
   std::string fileName;
-  SgfNode rootNode;
-  std::vector<Move> placements;
-  std::vector<Move> moves;
+  SgfNode rootNode{};
+  std::vector<Move> placements{};
+  std::vector<Move> moves{};
   //Parallel to moves. For a pass marked as a pass for ko, the marked location, else Board::NULL_LOC.
   //The setup and playMoves functions below replay such a pass as a move at that location, which is how BoardHistory
   //represents a pass for ko, but only if it is a legal pass for ko in the replayed position.
-  std::vector<Loc> passForKoLocs;
-  int xSize;
-  int ySize;
-  int64_t depth;
-  Player sgfWinner;
+  std::vector<Loc> passForKoLocs{};
+  int xSize{};
+  int ySize{};
+  int64_t depth{};
+  Player sgfWinner{};
   Hash128 hash;
 
   CompactSgf(const Sgf& sgf);
@@ -276,7 +282,7 @@ struct CompactSgf {
   static std::unique_ptr<CompactSgf> loadFile(const std::string& file);
   static std::vector<std::unique_ptr<CompactSgf>> loadFiles(const std::vector<std::string>& files);
 
-  bool hasRules() const;
+  bool hasRules() const { return rootNode.hasProperty("RU"); }
   Rules getRulesOrFail() const;
   Rules getRulesOrFailAllowUnspecified(const Rules& defaultRules) const;
   Rules getRulesOrWarn(const Rules& defaultRules, const std::function<void(const std::string& msg)>& f) const;

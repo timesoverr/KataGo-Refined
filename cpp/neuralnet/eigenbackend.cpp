@@ -17,6 +17,10 @@
 #include "../neuralnet/modelversion.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/nnoutputbatch.h"
+#include "../neuralnet/winogradweights.h"
+#include "../neuralnet/backendblocks.h"
+#include <type_traits>
 #include "../neuralnet/activations.h"
 #include "../neuralnet/eigenkernels.h"
 
@@ -94,30 +98,7 @@ static void eigenDebugPrint2D(const string& name, const float* data, int nSize, 
 
 // LoadedModel / ModelDesc ---------------------------------------------------------------------------------------------
 
-struct LoadedModel {
-  ModelDesc modelDesc;
-
-  LoadedModel(const string& fileName, const string& expectedSha256) {
-    ModelDesc::loadFromFileMaybeGZipped(fileName,modelDesc,expectedSha256);
-  }
-
-  LoadedModel() = delete;
-  LoadedModel(const LoadedModel&) = delete;
-  LoadedModel& operator=(const LoadedModel&) = delete;
-};
-
-LoadedModel* NeuralNet::loadModelFile(const string& file, const string& expectedSha256) {
-  LoadedModel* loadedModel = new LoadedModel(file,expectedSha256);
-  return loadedModel;
-}
-
-void NeuralNet::freeLoadedModel(LoadedModel* loadedModel) {
-  delete loadedModel;
-}
-
-const ModelDesc& NeuralNet::getModelDesc(const LoadedModel* loadedModel) {
-  return loadedModel->modelDesc;
-}
+#include "../neuralnet/nativemodel.inc"
 
 
 // Helpers --------------------------------------------------------------------------------------------------------------
@@ -224,9 +205,7 @@ struct ComputeContext {
   std::map<std::string,std::shared_ptr<const Model>> cachedModels;
   std::map<std::string,int> cachedModelsRefCount;
 
-  ComputeContext() = delete;
-  ComputeContext(const ComputeContext&) = delete;
-  ComputeContext& operator=(const ComputeContext&) = delete;
+  KATAGO_DISABLE_COPY(ComputeContext);
 
   ComputeContext(int nnX, int nnY)
     : nnXLen(nnX),
@@ -269,9 +248,7 @@ struct ScratchBuffers {
 
   SimpleAllocator<float*>* allocator;
 
-  ScratchBuffers() = delete;
-  ScratchBuffers(const ScratchBuffers&) = delete;
-  ScratchBuffers& operator=(const ScratchBuffers&) = delete;
+  KATAGO_DISABLE_COPY(ScratchBuffers);
 
   ScratchBuffers(int maxBatchSize, int nnXLen, int nnYLen)
     : batchXYBytes((size_t)maxBatchSize * nnXLen * nnYLen * sizeof(float)),
@@ -324,9 +301,7 @@ struct ConvLayer {
   int inTileXYSize;
   int outTileXYSize;
 
-  ConvLayer() = delete;
-  ConvLayer(const ConvLayer&) = delete;
-  ConvLayer& operator=(const ConvLayer&) = delete;
+  KATAGO_DISABLE_COPY(ConvLayer);
 
   ConvLayer(const ConvLayerDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -360,67 +335,7 @@ struct ConvLayer {
       inTileXYSize = inTileXSize * inTileYSize;
       outTileXYSize = outTileXSize * outTileYSize;
 
-      static constexpr int maxTileXSize = 6;
-      static constexpr int maxTileYSize = 6;
-
-      //INTILE_YSIZE, INTILE_XSIZE, ic, oc
-      vector<float> transWeights(inTileXYSize * inChannels * outChannels);
-      auto transform3x3_6 = [](float& a0, float& a1, float& a2, float& a3, float& a4, float& a5) {
-        float z0 = a0; float z1 = a1; float z2 = a2;
-        a0 = 0.25f * z0;
-        a1 = (float)( (1.0 / 6.0) * (-z0 - z1 - z2) );
-        a2 = (float)( (1.0 / 6.0) * (-z0 + z1 - z2) );
-        a3 = (float)( (1.0 / 24.0) * (z0 + 2.0*z1 + 4.0*z2) );
-        a4 = (float)( (1.0 / 24.0) * (z0 - 2.0*z1 + 4.0*z2) );
-        a5 = 1.0f * z2;
-      };
-      auto transform5x5_6 = [](float& a0, float& a1, float& a2, float& a3, float& a4, float& a5) {
-        float z0 = a0; float z1 = a1; float z2 = a2; float z3 = a3; float z4 = a4;
-        a0 = 0.25f * z0;
-        a1 = (float)( (1.0 / 6.0) * (-z0 - z1 - z2 - z3 - z4) );
-        a2 = (float)( (1.0 / 6.0) * (-z0 + z1 - z2 + z3 - z4) );
-        a3 = (float)( (1.0 / 24.0) * (z0 + 2.0*z1 + 4.0*z2 + 8.0*z3 + 16.0*z4) );
-        a4 = (float)( (1.0 / 24.0) * (z0 - 2.0*z1 + 4.0*z2 - 8.0*z3 + 16.0*z4) );
-        a5 = 1.0f * z4;
-      };
-
-      for(int oc = 0; oc < outChannels; oc++) {
-        for(int ic = 0; ic < inChannels; ic++) {
-          float tmp[maxTileYSize][maxTileXSize];
-          for(int subY = 0; subY < convYSize; subY++) {
-            for(int subX = 0; subX < convXSize; subX++) {
-              if(oc < outChannels && ic < inChannels)
-                tmp[subY][subX] = desc.weights[((oc * inChannels + ic) * convYSize + subY) * convXSize + subX];
-              else
-                tmp[subY][subX] = 0.0f;
-            }
-          }
-
-          if(convXSize == 3) {
-            for(int subY = 0; subY < convYSize; subY++)
-              transform3x3_6(tmp[subY][0], tmp[subY][1], tmp[subY][2], tmp[subY][3], tmp[subY][4], tmp[subY][5]);
-          }
-          else if(convXSize == 5) {
-            for(int subY = 0; subY < convYSize; subY++)
-              transform5x5_6(tmp[subY][0], tmp[subY][1], tmp[subY][2], tmp[subY][3], tmp[subY][4], tmp[subY][5]);
-          }
-
-          if(convYSize == 3) {
-            for(int subX = 0; subX < inTileXSize; subX++)
-              transform3x3_6(tmp[0][subX], tmp[1][subX], tmp[2][subX], tmp[3][subX], tmp[4][subX], tmp[5][subX]);
-          }
-          else if(convYSize == 5) {
-            for(int subX = 0; subX < inTileXSize; subX++)
-              transform5x5_6(tmp[0][subX], tmp[1][subX], tmp[2][subX], tmp[3][subX], tmp[4][subX], tmp[5][subX]);
-          }
-
-          for(int subY = 0; subY < inTileYSize; subY++) {
-            for(int subX = 0; subX < inTileXSize; subX++) {
-              transWeights[((subY*inTileXSize + subX)*inChannels + ic)*outChannels + oc] = tmp[subY][subX];
-            }
-          }
-        }
-      }
+      auto transWeights = WinogradWeights::pack(desc,inTileXSize,inTileYSize,inChannels,outChannels);
 
       const size_t packedSize = EigenKernels::gemmPackedSize(inChannels,outChannels);
       winogradKernel = EigenKernels::AlignedBuffer(packedSize * inTileXYSize);
@@ -537,8 +452,7 @@ struct ConvLayer {
     }
   }
 
-  void apply(ComputeHandleInternal* handle, CONSTTENSORMAP4* input, TENSORMAP4* output, float* convWorkspace, bool accumulate) const {
-    (void)handle;
+  void apply(ComputeHandleInternal* /*handle*/, CONSTTENSORMAP4* input, TENSORMAP4* output, float* convWorkspace, bool accumulate) const {
     assert(output->dimension(0) == outChannels);
     assert(input->dimension(0) == inChannels);
     assert(input->dimension(1) == nnXLen);
@@ -583,9 +497,7 @@ struct BatchNormLayer {
   vector<float> mergedScale;
   vector<float> mergedBias;
 
-  BatchNormLayer() = delete;
-  BatchNormLayer(const BatchNormLayer&) = delete;
-  BatchNormLayer& operator=(const BatchNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(BatchNormLayer);
 
   BatchNormLayer(
     const BatchNormLayerDesc& desc,
@@ -653,9 +565,7 @@ struct ActivationLayer {
   const string name;
   const int activation;
 
-  ActivationLayer() = delete;
-  ActivationLayer(const ActivationLayer&) = delete;
-  ActivationLayer& operator=(const ActivationLayer&) = delete;
+  KATAGO_DISABLE_COPY(ActivationLayer);
 
   ActivationLayer(const ActivationLayerDesc& desc)
     : name(desc.name),
@@ -703,9 +613,7 @@ struct MatMulLayer {
 
   EigenKernels::PackedMatrix weights;
 
-  MatMulLayer() = delete;
-  MatMulLayer(const MatMulLayer&) = delete;
-  MatMulLayer& operator=(const MatMulLayer&) = delete;
+  KATAGO_DISABLE_COPY(MatMulLayer);
 
   MatMulLayer(const MatMulLayerDesc& desc)
     : MatMulLayer(desc, [](int oc) { return oc; })
@@ -736,9 +644,7 @@ struct MatBiasLayer {
   const string name;
   const std::vector<float> weights;
 
-  MatBiasLayer() = delete;
-  MatBiasLayer(const MatBiasLayer&) = delete;
-  MatBiasLayer& operator=(const MatBiasLayer&) = delete;
+  KATAGO_DISABLE_COPY(MatBiasLayer);
 
   MatBiasLayer(const MatBiasLayerDesc& desc)
     : name(desc.name),
@@ -763,9 +669,7 @@ struct TransformerRMSNormLayer {
   const float epsilon;
   vector<float> weight;
 
-  TransformerRMSNormLayer() = delete;
-  TransformerRMSNormLayer(const TransformerRMSNormLayer&) = delete;
-  TransformerRMSNormLayer& operator=(const TransformerRMSNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(TransformerRMSNormLayer);
 
   TransformerRMSNormLayer(const TransformerRMSNormDesc& desc)
     : name(desc.name),
@@ -808,9 +712,7 @@ struct RMSNormLayer {
   vector<float> gamma;
   vector<float> beta;
 
-  RMSNormLayer() = delete;
-  RMSNormLayer(const RMSNormLayer&) = delete;
-  RMSNormLayer& operator=(const RMSNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(RMSNormLayer);
 
   RMSNormLayer(const RMSNormLayerDesc& desc, int activation_)
     : name(desc.name),
@@ -832,9 +734,8 @@ struct RMSNormLayer {
     CONSTTENSORMAP4* input,
     TENSORMAP4* output,
     CONSTTENSORMAP3* mask,
-    const float* maskSum
+    const float* /*maskSum*/
   ) const {
-    (void)maskSum;
     if(activation == ACTIVATION_RELU)
       applyRows<EigenKernels::ActRelu>(input, output, mask);
     else if(activation == ACTIVATION_MISH)
@@ -900,11 +801,7 @@ struct NormActConv {
   const int inChannels;
   const int outChannels;
 
-  NormActConv() = delete;
-  NormActConv(const NormActConv&) = delete;
-  NormActConv& operator=(const NormActConv&) = delete;
-
-  ~NormActConv(){}
+  KATAGO_DISABLE_COPY(NormActConv);
 
   NormActConv(
     const BatchNormLayerDesc& normDesc,
@@ -964,11 +861,7 @@ struct ResidualBlock final : public ResidualBlockIntf {
   const NormActConv normActConv1;
   const NormActConv normActConv2;
 
-  ResidualBlock() = delete;
-  ResidualBlock(const ResidualBlock&) = delete;
-  ResidualBlock& operator=(const ResidualBlock&) = delete;
-
-  ~ResidualBlock(){}
+  KATAGO_DISABLE_COPY(ResidualBlock);
 
   ResidualBlock(const ResidualBlockDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -989,10 +882,9 @@ struct ResidualBlock final : public ResidualBlockIntf {
     TENSORMAP4* trunk,
     TENSORMAP4* trunkScratch,
     CONSTTENSORMAP3* mask,
-    const float* maskSum,
+    const float* /*maskSum*/,
     float* convWorkspace
   ) const override {
-    (void)maskSum;
     int batchSize = trunk->dimension(3);
     SizedBuf<float*> midInBuf(scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
     SizedBuf<float*> midScratchBuf(scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
@@ -1015,11 +907,7 @@ struct GlobalPoolingResidualBlock final : public ResidualBlockIntf {
   const MatMulLayer gpoolToBiasMul;
   const NormActConv normActConv2;
 
-  GlobalPoolingResidualBlock() = delete;
-  GlobalPoolingResidualBlock(const GlobalPoolingResidualBlock&) = delete;
-  GlobalPoolingResidualBlock& operator=(const GlobalPoolingResidualBlock&) = delete;
-
-  ~GlobalPoolingResidualBlock(){}
+  KATAGO_DISABLE_COPY(GlobalPoolingResidualBlock);
 
   GlobalPoolingResidualBlock(const GlobalPoolingResidualBlockDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -1094,9 +982,7 @@ struct BlockStack {
   const int numBlocks;
   vector<pair<int, std::unique_ptr<ResidualBlockIntf>>> blocks;
 
-  BlockStack() = delete;
-  BlockStack(const BlockStack&) = delete;
-  BlockStack& operator=(const BlockStack&) = delete;
+  KATAGO_DISABLE_COPY(BlockStack);
 
   BlockStack(
     const std::vector<std::pair<int, unique_ptr_void>>& descBlocks,
@@ -1128,11 +1014,7 @@ struct NestedBottleneckResidualBlock final : public ResidualBlockIntf {
   const BlockStack blocks;
   const NormActConv normActConv2;
 
-  NestedBottleneckResidualBlock() = delete;
-  NestedBottleneckResidualBlock(const NestedBottleneckResidualBlock&) = delete;
-  NestedBottleneckResidualBlock& operator=(const NestedBottleneckResidualBlock&) = delete;
-
-  ~NestedBottleneckResidualBlock(){}
+  KATAGO_DISABLE_COPY(NestedBottleneckResidualBlock);
 
   NestedBottleneckResidualBlock(const NestedBottleneckResidualBlockDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -1196,11 +1078,7 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
   vector<float> ropeSinTable;
   int ropeNumPairs;
 
-  TransformerAttentionBlock() = delete;
-  TransformerAttentionBlock(const TransformerAttentionBlock&) = delete;
-  TransformerAttentionBlock& operator=(const TransformerAttentionBlock&) = delete;
-
-  ~TransformerAttentionBlock(){}
+  KATAGO_DISABLE_COPY(TransformerAttentionBlock);
 
   TransformerAttentionBlock(const TransformerAttentionDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -1270,8 +1148,7 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
     }
   }
 
-  size_t requiredConvWorkspaceElts(size_t maxBatchSize) const override {
-    (void)maxBatchSize;
+  size_t requiredConvWorkspaceElts(size_t /*maxBatchSize*/) const override {
     return 0;
   }
 
@@ -1437,11 +1314,7 @@ struct TransformerFFNBlock final : public ResidualBlockIntf {
   std::unique_ptr<MatMulLayer> linearGate;
   const MatMulLayer linear2;
 
-  TransformerFFNBlock() = delete;
-  TransformerFFNBlock(const TransformerFFNBlock&) = delete;
-  TransformerFFNBlock& operator=(const TransformerFFNBlock&) = delete;
-
-  ~TransformerFFNBlock(){}
+  KATAGO_DISABLE_COPY(TransformerFFNBlock);
 
   TransformerFFNBlock(const TransformerFFNDesc& desc)
     : name(desc.name),
@@ -1455,13 +1328,10 @@ struct TransformerFFNBlock final : public ResidualBlockIntf {
     if(useSwiGLU) {
       linearGate = std::make_unique<MatMulLayer>(desc.linearGate);
     }
-    if(!useSwiGLU) {
-      throw StringError("Non-SwiGLU transformer FFN is not yet supported in Eigen backend");
-    }
+    StringError::raiseIf(!useSwiGLU, "Non-SwiGLU transformer FFN is not yet supported in Eigen backend");
   }
 
-  size_t requiredConvWorkspaceElts(size_t maxBatchSize) const override {
-    (void)maxBatchSize;
+  size_t requiredConvWorkspaceElts(size_t /*maxBatchSize*/) const override {
     return 0;
   }
 
@@ -1540,6 +1410,10 @@ struct TransformerFFNBlock final : public ResidualBlockIntf {
 
 // --------------------------------------------------------------------------------------------------------------
 
+using RuntimeBlocks = BackendBlocks<
+  ResidualBlock,GlobalPoolingResidualBlock,NestedBottleneckResidualBlock,TransformerAttentionBlock,TransformerFFNBlock
+>;
+
 BlockStack::BlockStack(
   const std::vector<std::pair<int, unique_ptr_void>>& descBlocks,
   int nBlocks,
@@ -1548,40 +1422,17 @@ BlockStack::BlockStack(
 ) :
   numBlocks(nBlocks)
 {
-  for (int i = 0; i < numBlocks; ++i) {
-    if (descBlocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* blockDesc = (ResidualBlockDesc*)descBlocks[i].second.get();
-      std::unique_ptr<ResidualBlockIntf> block = std::make_unique<ResidualBlock>(*blockDesc,nnX,nnY);
-      blocks.emplace_back(ORDINARY_BLOCK_KIND, std::move(block));
-    }
-    else if (descBlocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* blockDesc = (GlobalPoolingResidualBlockDesc*)descBlocks[i].second.get();
-      std::unique_ptr<GlobalPoolingResidualBlock> block = std::make_unique<GlobalPoolingResidualBlock>(*blockDesc,nnX,nnY);
-      blocks.emplace_back(GLOBAL_POOLING_BLOCK_KIND, std::move(block));
-    }
-    else if (descBlocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* blockDesc = (NestedBottleneckResidualBlockDesc*)descBlocks[i].second.get();
-      std::unique_ptr<NestedBottleneckResidualBlock> block = std::make_unique<NestedBottleneckResidualBlock>(*blockDesc,nnX,nnY);
-      blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND, std::move(block));
-    }
-    else if(descBlocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionDesc* blockDesc = (TransformerAttentionDesc*)descBlocks[i].second.get();
-      std::unique_ptr<TransformerAttentionBlock> block = std::make_unique<TransformerAttentionBlock>(*blockDesc,nnX,nnY);
-      blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(block));
-    }
-    else if(descBlocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNDesc* blockDesc = (TransformerFFNDesc*)descBlocks[i].second.get();
-      std::unique_ptr<TransformerFFNBlock> block = std::make_unique<TransformerFFNBlock>(*blockDesc);
-      blocks.emplace_back(TRANSFORMER_FFN_BLOCK_KIND, std::move(block));
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  testAssert(descBlocks.size() == (size_t)numBlocks);
+  RuntimeBlocks::build(descBlocks,blocks,[&](auto types, const auto* desc) {
+    using Layer = typename decltype(types)::Layer;
+    if constexpr(std::is_same_v<Layer,TransformerFFNBlock>)
+      return std::make_unique<Layer>(*desc);
+    else
+      return std::make_unique<Layer>(*desc,nnX,nnY);
+  });
 }
 
-BlockStack::~BlockStack() {
-}
+BlockStack::~BlockStack() = default;
 
 size_t BlockStack::requiredConvWorkspaceElts(size_t maxBatchSize) const {
   size_t maxElts = 0;
@@ -1641,9 +1492,7 @@ struct SGFMetadataEncoder {
   const ActivationLayer act2;
   const MatMulLayer mul3;
 
-  SGFMetadataEncoder() = delete;
-  SGFMetadataEncoder(const SGFMetadataEncoder&) = delete;
-  SGFMetadataEncoder& operator=(const SGFMetadataEncoder&) = delete;
+  KATAGO_DISABLE_COPY(SGFMetadataEncoder);
 
   SGFMetadataEncoder(const SGFMetadataEncoderDesc& desc)
     : name(desc.name),
@@ -1692,9 +1541,7 @@ struct Trunk {
   std::unique_ptr<BatchNormLayer> trunkTipBN;
   std::unique_ptr<RMSNormLayer> trunkTipRMSNorm;
 
-  Trunk() = delete;
-  Trunk(const Trunk&) = delete;
-  Trunk& operator=(const Trunk&) = delete;
+  KATAGO_DISABLE_COPY(Trunk);
 
   Trunk(const TrunkDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -1714,9 +1561,6 @@ struct Trunk {
       sgfMetadataEncoder = std::make_unique<SGFMetadataEncoder>(desc.sgfMetadataEncoder);
       testAssert(sgfMetadataEncoder->mul3.outChannels == initialMatMul.outChannels);
     }
-  }
-
-  ~Trunk() {
   }
 
   size_t requiredConvWorkspaceElts(size_t maxBatchSize) const {
@@ -1782,9 +1626,7 @@ struct PolicyHead {
   const ActivationLayer passActivation;
   const MatMulLayer gpoolToPassMul2;
 
-  PolicyHead() = delete;
-  PolicyHead(const PolicyHead&) = delete;
-  PolicyHead& operator=(const PolicyHead&) = delete;
+  KATAGO_DISABLE_COPY(PolicyHead);
 
   PolicyHead(const PolicyHeadDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -1871,9 +1713,7 @@ struct ValueHead {
   const MatBiasLayer sv3Bias;
   const ConvLayer vOwnershipConv;
 
-  ValueHead() = delete;
-  ValueHead(const ValueHead&) = delete;
-  ValueHead& operator=(const ValueHead&) = delete;
+  KATAGO_DISABLE_COPY(ValueHead);
 
   ValueHead(const ValueHeadDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -1952,9 +1792,7 @@ struct Model {
   const PolicyHead policyHead;
   const ValueHead valueHead;
 
-  Model() = delete;
-  Model(const Model&) = delete;
-  Model& operator=(const Model&) = delete;
+  KATAGO_DISABLE_COPY(Model);
 
   Model(const ModelDesc& desc, int nnX, int nnY)
     : name(desc.name),
@@ -2076,65 +1914,22 @@ struct Buffers {
 
 //--------------------------------------------------------------
 
-struct InputBuffers {
-  int maxBatchSize;
-
-  size_t singleInputElts;
-  size_t singleInputGlobalElts;
-  size_t singleInputMetaElts;
-
-  size_t singlePolicyPassResultElts;
-  size_t singlePolicyResultElts;
-  size_t singleValueResultElts;
-  size_t singleScoreValueResultElts;
-  size_t singleOwnershipResultElts;
-
+struct InputBuffers : NNOutputBatch::Shape {
   std::vector<float> spatialInput;
   std::vector<float> globalInput;
   std::vector<float> metaInput;
 
   InputBuffers(const LoadedModel* loadedModel, int maxBatchSz, int nnXLen, int nnYLen) {
     const ModelDesc& m = loadedModel->modelDesc;
+    initShape(m,maxBatchSz,nnXLen,nnYLen);
 
-    maxBatchSize = maxBatchSz;
-    singleInputElts = m.numInputChannels * nnXLen * nnYLen;
-    singleInputGlobalElts = m.numInputGlobalChannels;
-    singleInputMetaElts = m.numInputMetaChannels;
-
-    singlePolicyPassResultElts = (size_t)(m.numPolicyChannels);
-    singlePolicyResultElts = (size_t)(m.numPolicyChannels * nnXLen * nnYLen);
-    singleValueResultElts = (size_t)m.numValueChannels;
-    singleScoreValueResultElts = (size_t)m.numScoreValueChannels;
-    singleOwnershipResultElts = (size_t)m.numOwnershipChannels * nnXLen * nnYLen;
-
-    testAssert(NNModelVersion::getNumSpatialFeatures(m.modelVersion) == m.numInputChannels);
-    testAssert(NNModelVersion::getNumGlobalFeatures(m.modelVersion) == m.numInputGlobalChannels);
-    if(m.numInputMetaChannels > 0) {
-      testAssert(SGFMetadata::METADATA_INPUT_NUM_CHANNELS == m.numInputMetaChannels);
-    }
-
-    spatialInput = vector<float>(m.numInputChannels * nnXLen * nnYLen * maxBatchSize);
-    globalInput = vector<float>(m.numInputGlobalChannels * maxBatchSize);
-    if(m.numInputMetaChannels > 0)
-      metaInput = vector<float>(m.numInputMetaChannels * maxBatchSize);
-    else
-      metaInput = vector<float>(1);
+    spatialInput = vector<float>(spatialShape.total);
+    globalInput = vector<float>(globalShape.total);
+    metaInput = m.numInputMetaChannels > 0 ? vector<float>(metaShape.total) : vector<float>(1);
   }
 
-  ~InputBuffers() { }
-
-  InputBuffers() = delete;
-  InputBuffers(const InputBuffers&) = delete;
-  InputBuffers& operator=(const InputBuffers&) = delete;
+  KATAGO_DISABLE_COPY(InputBuffers);
 };
-
-InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
-  return new InputBuffers(loadedModel, maxBatchSize, nnXLen, nnYLen);
-}
-void NeuralNet::freeInputBuffers(InputBuffers* inputBuffers) {
-  delete inputBuffers;
-}
-
 
 // NeuralNet -----------------------------------------------------------------------------------------------------------
 
@@ -2150,20 +1945,15 @@ void NeuralNet::globalCleanup() {
 //------------------------------------------------------------------------------
 
 ComputeContext* NeuralNet::createComputeContext(
-  const std::vector<int>& gpuIdxs,
-  Logger* logger,
+  const std::vector<int>& /*gpuIdxs*/,
+  Logger* /*logger*/,
   int nnXLen,
   int nnYLen,
-  const string& homeDataDirOverride,
+  const string& /*homeDataDirOverride*/,
   enabled_t useFP16Mode,
-  const LoadedModel* loadedModel,
-  ConfigParser& cfg
+  const LoadedModel* /*loadedModel*/,
+  ConfigParser& /*cfg*/
 ) {
-  (void)gpuIdxs;
-  (void)logger;
-  (void)homeDataDirOverride;
-  (void)loadedModel;
-  (void)cfg;
 
   bool useFP16 = useFP16Mode == enabled_t::True ? true : false;
 
@@ -2172,10 +1962,6 @@ ComputeContext* NeuralNet::createComputeContext(
 
   ComputeContext* context = new ComputeContext(nnXLen,nnYLen);
   return context;
-}
-
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  delete computeContext;
 }
 
 //------------------------------------------------------------------------------
@@ -2189,9 +1975,7 @@ struct ComputeHandle {
   std::unique_ptr<ScratchBuffers> scratch;
   std::unique_ptr<Buffers> buffers;
 
-  ComputeHandle() = delete;
-  ComputeHandle(const ComputeHandle&) = delete;
-  ComputeHandle& operator=(const ComputeHandle&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandle);
 
   ComputeHandle(ComputeContext* ctx, const LoadedModel& loadedModel, int maxBatchSize, bool iNHWC)
     : context(ctx),
@@ -2229,9 +2013,9 @@ ComputeHandle* NeuralNet::createComputeHandle(
   const LoadedModel* loadedModel,
   Logger* logger,
   int maxBatchSize,
-  bool requireExactNNLen,
+  bool /*requireExactNNLen*/,
   bool inputsUseNHWC,
-  int gpuIdxForThisThread,
+  int /*gpuIdxForThisThread*/,
   int serverThreadIdx
 ) {
   if(logger != NULL) {
@@ -2239,32 +2023,15 @@ ComputeHandle* NeuralNet::createComputeHandle(
     logger->write("Eigen (CPU) backend thread " + Global::intToString(serverThreadIdx) + ": Model name: " + loadedModel->modelDesc.name + " (" + loadedModel->modelDesc.getShortInfoString() + ")");
   }
 
-  (void)requireExactNNLen; //We don't bother with mask optimizations if we know exact sizes right now.
-  (void)gpuIdxForThisThread; //Doesn't matter
+  //We don't bother with mask optimizations if we know exact sizes right now.
+  //Doesn't matter
 
-  if(!inputsUseNHWC)
-    throw StringError("Eigen backend: inputsUseNHWC = false unsupported");
+  StringError::raiseIf(!inputsUseNHWC, "Eigen backend: inputsUseNHWC = false unsupported");
   return new ComputeHandle(context, *loadedModel, maxBatchSize, inputsUseNHWC);
 }
 
-void NeuralNet::freeComputeHandle(ComputeHandle* gpuHandle) {
-  delete gpuHandle;
-}
-
-bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
-  (void)handle;
+bool NeuralNet::isUsingFP16(const ComputeHandle* /*handle*/) {
   return false;
-}
-
-bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
-  (void)handle;
-  (void)isWarmup;
-  return false;
-}
-
-NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) {
-  (void)handle;
-  return WarmupConfig();
 }
 
 void NeuralNet::getOutput(
@@ -2283,32 +2050,17 @@ void NeuralNet::getOutput(
 
   const int numSpatialFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
   const int numGlobalFeatures = NNModelVersion::getNumGlobalFeatures(modelVersion);
-  const int numMetaFeatures = inputBuffers->singleInputMetaElts;
+  const int numMetaFeatures = inputBuffers->metaShape.row;
   assert(numSpatialFeatures == computeHandle->model->numInputChannels);
-  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->singleInputElts);
-  assert(numGlobalFeatures == inputBuffers->singleInputGlobalElts);
+  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->spatialShape.row);
+  assert(numGlobalFeatures == inputBuffers->globalShape.row);
   const int numPolicyChannels = computeHandle->model->numPolicyChannels;
 
-  for(int nIdx = 0; nIdx<batchSize; nIdx++) {
-    float* rowSpatialInput = inputBuffers->spatialInput.data() + (inputBuffers->singleInputElts * nIdx);
-    float* rowGlobalInput = inputBuffers->globalInput.data() + (inputBuffers->singleInputGlobalElts * nIdx);
-    float* rowMetaInput = inputBuffers->metaInput.data() + (inputBuffers->singleInputMetaElts * nIdx);
-
-    const float* rowGlobal = inputBufs[nIdx]->rowGlobalBuf.data();
-    const float* rowSpatial = inputBufs[nIdx]->rowSpatialBuf.data();
-    const float* rowMeta = inputBufs[nIdx]->rowMetaBuf.data();
-    const bool hasRowMeta = inputBufs[nIdx]->hasRowMeta;
-    std::copy(rowGlobal,rowGlobal+numGlobalFeatures,rowGlobalInput);
-    if(numMetaFeatures > 0) {
-      testAssert(rowMeta != NULL);
-      testAssert(hasRowMeta);
-      std::copy(rowMeta,rowMeta+numMetaFeatures,rowMetaInput);
-    }
-    else {
-      testAssert(!hasRowMeta);
-    }
-    SymmetryHelpers::copyInputsWithSymmetry(rowSpatial, rowSpatialInput, 1, nnYLen, nnXLen, numSpatialFeatures, computeHandle->inputsUseNHWC, inputBufs[nIdx]->symmetry);
-  }
+  const NNOutputBatch::Features features{
+    inputBuffers->spatialInput.data(),inputBuffers->globalInput.data(),
+    inputBuffers->metaInput.data(),nullptr
+  };
+  NNOutputBatch::pack(*inputBuffers,features,inputBufs,batchSize,nnXLen,nnYLen,numSpatialFeatures,computeHandle->inputsUseNHWC);
 
   Buffers& buffers = *(computeHandle->buffers);
 
@@ -2348,129 +2100,32 @@ void NeuralNet::getOutput(
     convWorkspace.data()
   );
 
-  assert(inputBuffers->singlePolicyPassResultElts == numPolicyChannels);
-  assert(inputBuffers->singlePolicyResultElts == numPolicyChannels * nnXLen * nnYLen);
+  assert(inputBuffers->passShape.row == numPolicyChannels);
+  assert(inputBuffers->policyShape.row == numPolicyChannels * nnXLen * nnYLen);
 
   assert(outputs.size() == batchSize);
 
-  float policyProbsTmp[NNPos::MAX_NN_POLICY_SIZE];
-
-  float* policyPassData = policyPass.data();
-  float* policyData = policy.data();
-  float* valueData = value.data();
-  float* scoreValueData = scoreValue.data();
-  float* ownershipData = ownership.data();
-
-  for(int row = 0; row < batchSize; row++) {
-    NNOutput* output = outputs[row];
-    assert(output->nnXLen == nnXLen);
-    assert(output->nnYLen == nnYLen);
-    float policyOptimism = (float)inputBufs[row]->policyOptimism;
-
-    const float* policyPassSrcBuf = policyPassData + row * numPolicyChannels;
-    const float* policySrcBuf = policyData + row * numPolicyChannels * nnXLen * nnYLen;
-    float* policyProbs = output->policyProbs;
-
-    // These are in logits, the client does the postprocessing to turn them into
-    // policy probabilities and white game outcome probabilities
-    // Also we don't fill in the nnHash here either
-    // Handle version >= 12 policy optimism
-    if(numPolicyChannels == 2 || (numPolicyChannels == 4 && modelVersion >= 16)) {
-      // Eigen is all NHWC
-      for(int i = 0; i<nnXLen*nnYLen; i++) {
-        float p = policySrcBuf[i*numPolicyChannels];
-        float pOpt = policySrcBuf[i*numPolicyChannels+1];
-        policyProbsTmp[i] = p + (pOpt-p) * policyOptimism;
-      }
-      SymmetryHelpers::copyOutputsWithSymmetry(policyProbsTmp, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[nnXLen*nnYLen] = policyPassSrcBuf[0] + (policyPassSrcBuf[1] - policyPassSrcBuf[0]) * policyOptimism;
-    }
-    else {
-      assert(numPolicyChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(policySrcBuf, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[inputBuffers->singlePolicyResultElts] = policyPassSrcBuf[0];
-    }
-
-    int numValueChannels = computeHandle->model->numValueChannels;
-    assert(numValueChannels == 3);
-    output->whiteWinProb = valueData[row * numValueChannels];
-    output->whiteLossProb = valueData[row * numValueChannels + 1];
-    output->whiteNoResultProb = valueData[row * numValueChannels + 2];
-
-    //As above, these are NOT actually from white's perspective, but rather the player to move.
-    //As usual the client does the postprocessing.
-    if(output->whiteOwnerMap != NULL) {
-      const float* ownershipSrcBuf = ownershipData + row * nnXLen * nnYLen;
-      assert(computeHandle->model->numOwnershipChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(ownershipSrcBuf, output->whiteOwnerMap, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-    }
-
-    if(modelVersion >= 9) {
-      int numScoreValueChannels = computeHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 6);
-      output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = scoreValueData[row * numScoreValueChannels + 1];
-      output->whiteLead = scoreValueData[row * numScoreValueChannels + 2];
-      output->varTimeLeft = scoreValueData[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = scoreValueData[row * numScoreValueChannels + 4];
-      output->shorttermScoreError = scoreValueData[row * numScoreValueChannels + 5];
-    }
-    else if(modelVersion >= 8) {
-      int numScoreValueChannels = computeHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 4);
-      output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = scoreValueData[row * numScoreValueChannels + 1];
-      output->whiteLead = scoreValueData[row * numScoreValueChannels + 2];
-      output->varTimeLeft = scoreValueData[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else if(modelVersion >= 4) {
-      int numScoreValueChannels = computeHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 2);
-      output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = scoreValueData[row * numScoreValueChannels + 1];
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else if(modelVersion >= 3) {
-      int numScoreValueChannels = computeHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 1);
-      output->whiteScoreMean = scoreValueData[row * numScoreValueChannels];
-      //Version 3 neural nets don't have any second moment output, implicitly already folding it in, so we just use the mean squared
-      output->whiteScoreMeanSq = output->whiteScoreMean * output->whiteScoreMean;
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  // Decode host results.
+  assert(computeHandle->model->numOwnershipChannels == 1);
+  NNOutputBatch::Heads heads{policy.data(),policyPass.data(),value.data(),scoreValue.data(),ownership.data()};
+  NNOutputBatch::decode(
+    heads,modelVersion,numPolicyChannels,computeHandle->model->numValueChannels,computeHandle->model->numScoreValueChannels,
+    NNOutputBatch::Layout::NHWC,
+    nnXLen,nnYLen,batchSize,inputBufs,outputs
+  );
 }
 
 
 void NeuralNet::printDevices() {
 }
 
-std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
-  (void)cfg;
-  return std::string();
-}
-
-NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
-  (void)cfg;
+NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& /*cfg*/) {
   return NeuralNet::BatchPolicy::CpuLocal;
 }
 
-int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
+int NeuralNet::getNumEffectiveDevices(ConfigParser& /*cfg*/, const std::vector<int>& /*gpuIdxByServerThread*/) {
   // There are no devices to select - the server threads are CPU workers on the one machine - so
   // ignore any gpu/device config keys rather than letting stray ones inflate the count.
-  (void)cfg;
-  (void)gpuIdxByServerThread;
   return 1;
 }
 
@@ -2535,115 +2190,44 @@ bool NeuralNet::testEvaluateBatchNorm(
   return true;
 }
 
-bool NeuralNet::testEvaluateResidualBlock(
-  const ResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer
+template<typename Layer, typename Desc>
+static bool evaluateTestBlock(
+  const Desc* desc, int batchSize, int nnXLen, int nnYLen, bool useFP16, bool useNHWC,
+  const std::vector<float>& inputBuffer, const std::vector<float>& maskBuffer, std::vector<float>& outputBuffer
 ) {
   if(!useNHWC || useFP16)
     return false;
-  ResidualBlock block(*desc,nnXLen,nnYLen);
-  TENSORMAP4 inTensor((float*)inputBuffer.data(), desc->preBN.numChannels, nnXLen, nnYLen, batchSize);
-  TENSORMAP3 mask((float*)maskBuffer.data(), nnXLen, nnYLen, batchSize);
-  size_t convWorkspaceElts = block.requiredConvWorkspaceElts(batchSize);
-  vector<float> convWorkspace(convWorkspaceElts);
-
-  TENSOR4 trunkBuf(desc->preBN.numChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 trunkScratchBuf(desc->preBN.numChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 midBuf(desc->finalConv.inChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 midScratchBuf(desc->finalConv.inChannels, nnXLen, nnYLen, batchSize);
-
+  Layer block(*desc,nnXLen,nnYLen);
+  const int channels = desc->preBN.numChannels;
+  const size_t maskSize = (size_t)batchSize * nnXLen * nnYLen;
+  StringError::raiseIf(inputBuffer.size() != maskSize * channels, "testEvaluateResidualBlock: unexpected input buffer size");
+  StringError::raiseIf(maskBuffer.size() != maskSize, "testEvaluateResidualBlock: unexpected mask buffer size");
+  TENSORMAP4 input((float*)inputBuffer.data(),channels,nnXLen,nnYLen,batchSize);
+  TENSORMAP3 mask((float*)maskBuffer.data(),nnXLen,nnYLen,batchSize);
+  vector<float> workspace(block.requiredConvWorkspaceElts(batchSize));
+  TENSOR4 trunkBuf(channels,nnXLen,nnYLen,batchSize);
+  TENSOR4 scratchBuf(channels,nnXLen,nnYLen,batchSize);
   TENSORMAP4 trunk(trunkBuf);
-  TENSORMAP4 trunkScratch(trunkScratchBuf);
-  TENSORMAP4 mid(midBuf);
-  TENSORMAP4 midScratch(midScratchBuf);
+  TENSORMAP4 trunkScratch(scratchBuf);
 
-  trunk = inTensor;
-
+  vector<float> maskSum;
+  if constexpr(std::is_same_v<Layer,GlobalPoolingResidualBlock>) {
+    maskSum.resize(batchSize);
+    computeMaskSum(&mask,maskSum.data());
+  }
+  trunk = input;
   ComputeContext ctx(nnXLen,nnYLen);
   ComputeHandleInternal handle(&ctx);
-  ScratchBuffers scratch(batchSize, nnXLen, nnYLen);
-  block.apply(
-    &handle,
-    &scratch,
-    &trunk,
-    &trunkScratch,
-    &mask,
-    NULL,
-    convWorkspace.data()
-  );
+  ScratchBuffers scratch(batchSize,nnXLen,nnYLen);
+  block.apply(&handle,&scratch,&trunk,&trunkScratch,&mask,maskSum.empty() ? nullptr : maskSum.data(),workspace.data());
 
   outputBuffer.resize(trunk.size());
-  memcpy(outputBuffer.data(), trunk.data(), sizeof(SCALAR) * trunk.size());
+  memcpy(outputBuffer.data(),trunk.data(),sizeof(SCALAR) * trunk.size());
   return true;
 }
 
-bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
-  const GlobalPoolingResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer) {
-  if(!useNHWC || useFP16)
-    return false;
+#include "../neuralnet/blocktests.inc"
 
-  GlobalPoolingResidualBlock block(*desc,nnXLen,nnYLen);
-
-  TENSORMAP4 inTensor((float*)inputBuffer.data(), desc->preBN.numChannels, nnXLen, nnYLen, batchSize);
-  TENSORMAP3 mask((float*)maskBuffer.data(), nnXLen, nnYLen, batchSize);
-  size_t convWorkspaceElts = block.requiredConvWorkspaceElts(batchSize);
-  vector<float> convWorkspace(convWorkspaceElts);
-
-  TENSOR4 trunkBuf(desc->preBN.numChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 trunkScratchBuf(desc->preBN.numChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 regularOutBuf(desc->finalConv.inChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 regularScratchBuf(desc->finalConv.inChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 gpoolOutBuf(desc->gpoolConv.outChannels, nnXLen, nnYLen, batchSize);
-  TENSOR4 gpoolOut2Buf(desc->gpoolConv.outChannels, nnXLen, nnYLen, batchSize);
-  TENSOR2 gpoolConcatBuf(desc->gpoolConv.outChannels*3, batchSize);
-  TENSOR2 gpoolBiasBuf(desc->gpoolToBiasMul.outChannels, batchSize);
-
-  TENSORMAP4 trunk(trunkBuf);
-  TENSORMAP4 trunkScratch(trunkScratchBuf);
-  TENSORMAP4 regularOut(regularOutBuf);
-  TENSORMAP4 regularScratch(regularScratchBuf);
-  TENSORMAP4 gpoolOut(gpoolOutBuf);
-  TENSORMAP4 gpoolOut2(gpoolOut2Buf);
-  TENSORMAP2 gpoolConcat(gpoolConcatBuf);
-  TENSORMAP2 gpoolBias(gpoolBiasBuf);
-
-  std::vector<float> maskSum(batchSize);
-  computeMaskSum(&mask,maskSum.data());
-
-  trunk = inTensor;
-
-  ComputeContext ctx(nnXLen,nnYLen);
-  ComputeHandleInternal handle(&ctx);
-  ScratchBuffers scratch(batchSize, nnXLen, nnYLen);
-  block.apply(
-    &handle,
-    &scratch,
-    &trunk,
-    &trunkScratch,
-    &mask,
-    maskSum.data(),
-    convWorkspace.data()
-  );
-
-  outputBuffer.resize(trunk.size());
-  memcpy(outputBuffer.data(), trunk.data(), sizeof(SCALAR) * trunk.size());
-
-  return true;
-}
+#include "../neuralnet/backenddefaults.inc"
 
 #endif  // USE_EIGEN_BACKEND

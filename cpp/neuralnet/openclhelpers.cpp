@@ -1,6 +1,7 @@
 #ifdef USE_OPENCL_BACKEND
 
 #include "../neuralnet/openclhelpers.h"
+#include "../neuralnet/openclhandles.h"
 
 #include "../core/test.h"
 #include "../neuralnet/opencltuner.h"
@@ -140,54 +141,26 @@ bool OpenCLHelpers::tryCompileProgram(
   return true;
 }
 
-cl_mem OpenCLHelpers::createReadOnlyBuffer(cl_context clContext, vector<float>& data) {
+template<class T>
+static cl_mem copyToDevice(cl_context context, cl_mem_flags access, vector<T>& data) {
   cl_int err;
   cl_mem buf = clCreateBuffer(
-    clContext,
-    CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-    byteSizeofVectorContents(data),
-    data.data(),
-    &err
-  );
-  CHECK_ERR(err);
-  return buf;
-}
-cl_mem OpenCLHelpers::createReadOnlyBuffer(cl_context clContext, vector<half_t>& data) {
-  cl_int err;
-  cl_mem buf = clCreateBuffer(
-    clContext,
-    CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
-    byteSizeofVectorContents(data),
-    data.data(),
-    &err
-  );
+    context,access | CL_MEM_COPY_HOST_PTR,byteSizeofVectorContents(data),data.data(),&err);
   CHECK_ERR(err);
   return buf;
 }
 
-cl_mem OpenCLHelpers::createReadWriteBuffer(cl_context clContext, vector<float>& data) {
-  cl_int err;
-  cl_mem buf = clCreateBuffer(
-    clContext,
-    CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-    byteSizeofVectorContents(data),
-    data.data(),
-    &err
-  );
-  CHECK_ERR(err);
-  return buf;
+cl_mem OpenCLHelpers::createReadOnlyBuffer(cl_context context, vector<float>& data) {
+  return copyToDevice(context,CL_MEM_READ_ONLY,data);
 }
-cl_mem OpenCLHelpers::createReadWriteBuffer(cl_context clContext, vector<half_t>& data) {
-  cl_int err;
-  cl_mem buf = clCreateBuffer(
-    clContext,
-    CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-    byteSizeofVectorContents(data),
-    data.data(),
-    &err
-  );
-  CHECK_ERR(err);
-  return buf;
+cl_mem OpenCLHelpers::createReadOnlyBuffer(cl_context context, vector<half_t>& data) {
+  return copyToDevice(context,CL_MEM_READ_ONLY,data);
+}
+cl_mem OpenCLHelpers::createReadWriteBuffer(cl_context context, vector<float>& data) {
+  return copyToDevice(context,CL_MEM_READ_WRITE,data);
+}
+cl_mem OpenCLHelpers::createReadWriteBuffer(cl_context context, vector<half_t>& data) {
+  return copyToDevice(context,CL_MEM_READ_WRITE,data);
 }
 
 cl_mem OpenCLHelpers::createReadWriteBufferFloatZeros(cl_context clContext, size_t numElts) {
@@ -203,67 +176,40 @@ cl_mem OpenCLHelpers::createReadWriteBufferHalfZeros(cl_context clContext, size_
 // Some kernels never write the padding cells of a spatial plane while later kernels still read them
 // (e.g. residual adds over the padded length), so the padding must start out as finite values.
 cl_mem OpenCLHelpers::createReadWriteBufferFloat(cl_context clContext, size_t numElts) {
-  //Minimum allocation size, just in case, to avoid allocations of size 0
-  if(numElts < 32)
-    numElts = 32;
-  return createReadWriteBufferFloatZeros(clContext, numElts);
+  return createReadWriteBufferFloatZeros(clContext,std::max<size_t>(numElts,32));
 }
-cl_mem OpenCLHelpers::createReadWriteBufferHalf(cl_context clContext, size_t numElts) {
-  //Minimum allocation size, just in case, to avoid allocations of size 0
-  if(numElts < 32)
-    numElts = 32;
-  return createReadWriteBufferHalfZeros(clContext, numElts);
+cl_mem OpenCLHelpers::createReadWriteBufferHalf(cl_context context, size_t numElts) {
+  return createReadWriteBufferHalfZeros(context,std::max<size_t>(numElts,32));
 }
-cl_mem OpenCLHelpers::createReadWriteBufferBytes(cl_context clContext, size_t numBytes) {
-  //Minimum allocation size, just in case, to avoid allocations of size 0
-  if(numBytes < 64)
-    numBytes = 64;
-  std::vector<char> zeros(numBytes, 0);
-  cl_int err;
-  cl_mem buf = clCreateBuffer(
-    clContext,
-    CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR,
-    numBytes,
-    zeros.data(),
-    &err
-  );
-  CHECK_ERR(err);
-  return buf;
+cl_mem OpenCLHelpers::createReadWriteBufferBytes(cl_context context, size_t numBytes) {
+  vector<char> zeros(std::max<size_t>(numBytes,64),0);
+  return copyToDevice(context,CL_MEM_READ_WRITE,zeros);
 }
 
+template<class T>
+static void readFromDevice(cl_command_queue queue, cl_mem src, size_t count, T* dst) {
+  CHECK_ERR(clEnqueueReadBuffer(queue,src,CL_TRUE,0,count*sizeof(T),dst,0,nullptr,nullptr));
+}
 
-void OpenCLHelpers::blockingReadBuffer(cl_command_queue commandQueue, cl_mem srcBuf, size_t numElts, std::vector<float>& dstBuf) {
-  dstBuf.resize(numElts);
-  cl_bool blocking = CL_TRUE;
-  cl_int err;
-  err = clEnqueueReadBuffer(commandQueue, srcBuf, blocking, 0, byteSizeofVectorContents(dstBuf), dstBuf.data(), 0, NULL, NULL);
-  CHECK_ERR(err);
+void OpenCLHelpers::blockingReadBuffer(cl_command_queue queue, cl_mem src, size_t count, vector<float>& dst) {
+  dst.resize(count);
+  readFromDevice(queue,src,count,dst.data());
 }
-void OpenCLHelpers::blockingReadBuffer(cl_command_queue commandQueue, cl_mem srcBuf, size_t numElts, float* dstBuf) {
-  cl_bool blocking = CL_TRUE;
-  cl_int err;
-  err = clEnqueueReadBuffer(commandQueue, srcBuf, blocking, 0, numElts * sizeof(float), dstBuf, 0, NULL, NULL);
-  CHECK_ERR(err);
+void OpenCLHelpers::blockingReadBuffer(cl_command_queue queue, cl_mem src, size_t count, float* dst) {
+  readFromDevice(queue,src,count,dst);
 }
-void OpenCLHelpers::blockingReadBuffer(cl_command_queue commandQueue, cl_mem srcBuf, size_t numElts, std::vector<half_t>& dstBuf) {
-  dstBuf.resize(numElts);
-  cl_bool blocking = CL_TRUE;
-  cl_int err;
-  err = clEnqueueReadBuffer(commandQueue, srcBuf, blocking, 0, byteSizeofVectorContents(dstBuf), dstBuf.data(), 0, NULL, NULL);
-  CHECK_ERR(err);
+void OpenCLHelpers::blockingReadBuffer(cl_command_queue queue, cl_mem src, size_t count, vector<half_t>& dst) {
+  dst.resize(count);
+  readFromDevice(queue,src,count,dst.data());
 }
-void OpenCLHelpers::blockingReadBufferHalfToFloat(cl_command_queue commandQueue, cl_mem srcBuf, size_t numElts, std::vector<float>& dstBuf) {
-  vector<half_t> tmpHalf;
-  blockingReadBuffer(commandQueue, srcBuf, numElts, tmpHalf);
-  dstBuf.resize(numElts);
-  for(size_t i = 0; i<numElts; i++)
-    dstBuf[i] = tmpHalf[i];
+void OpenCLHelpers::blockingReadBufferHalfToFloat(cl_command_queue queue, cl_mem src, size_t count, vector<float>& dst) {
+  dst.resize(count);
+  blockingReadBufferHalfToFloat(queue,src,count,dst.data());
 }
-void OpenCLHelpers::blockingReadBufferHalfToFloat(cl_command_queue commandQueue, cl_mem srcBuf, size_t numElts, float* dstBuf) {
-  vector<half_t> tmpHalf;
-  blockingReadBuffer(commandQueue, srcBuf, numElts, tmpHalf);
-  for(size_t i = 0; i<numElts; i++)
-    dstBuf[i] = tmpHalf[i];
+void OpenCLHelpers::blockingReadBufferHalfToFloat(cl_command_queue queue, cl_mem src, size_t count, float* dst) {
+  vector<half_t> tmp(count);
+  readFromDevice(queue,src,count,tmp.data());
+  std::copy(tmp.begin(),tmp.end(),dst);
 }
 void OpenCLHelpers::blockingReadBuffer(cl_command_queue commandQueue, cl_mem srcBuf, size_t numElts, std::vector<float>& dstBuf, bool useFP16) {
   if(useFP16)
@@ -316,15 +262,13 @@ vector<DeviceInfo> DeviceInfo::getAllDeviceInfosOnSystem(Logger* logger) {
     // rather than stopping devices on other platforms from being used.
     auto getPlatformString = [&](cl_platform_info param, string& ret) {
       size_t sizeRet = 0;
-      cl_int infoErr = clGetPlatformInfo(platformId, param, bufLen, buf.data(), &sizeRet);
-      if(infoErr != CL_SUCCESS) {
+      if(cl_int infoErr = clGetPlatformInfo(platformId, param, bufLen, buf.data(), &sizeRet); infoErr != CL_SUCCESS) {
         skipPlatform(
           "could not query OpenCL platform " + Global::uint32ToString(platformIdx) +
           " (" + OpenCLHelpers::getErrorMessage(infoErr) + ")");
         return false;
       }
-      if(sizeRet >= bufLen-1)
-        throw StringError("OpenCL: platform/device info string unexpectedly long, buffer too small");
+      StringError::raiseIf(sizeRet >= bufLen-1, "OpenCL: platform/device info string unexpectedly long, buffer too small");
       ret = string(buf.data());
       return true;
     };
@@ -380,14 +324,12 @@ vector<DeviceInfo> DeviceInfo::getAllDeviceInfosOnSystem(Logger* logger) {
     size_t sizeRet;
 
     err = clGetDeviceInfo(deviceIds[gpuIdx], CL_DEVICE_NAME, bufLen, buf.data(), &sizeRet);
-    if(sizeRet >= bufLen-1)
-      throw StringError("OpenCL: platform/device info string unexpectedly long, buffer too small");
+    StringError::raiseIf(sizeRet >= bufLen-1, "OpenCL: platform/device info string unexpectedly long, buffer too small");
     CHECK_ERR(err);
     string name = string(buf.data());
 
     err = clGetDeviceInfo(deviceIds[gpuIdx], CL_DEVICE_VENDOR, bufLen, buf.data(), &sizeRet);
-    if(sizeRet >= bufLen-1)
-      throw StringError("OpenCL: platform/device info string unexpectedly long, buffer too small");
+    StringError::raiseIf(sizeRet >= bufLen-1, "OpenCL: platform/device info string unexpectedly long, buffer too small");
     CHECK_ERR(err);
     string vendor = string(buf.data());
 
@@ -404,14 +346,12 @@ vector<DeviceInfo> DeviceInfo::getAllDeviceInfosOnSystem(Logger* logger) {
     CHECK_ERR(err);
 
     err = clGetDeviceInfo(deviceIds[gpuIdx], CL_DEVICE_VERSION, bufLen, buf.data(), &sizeRet);
-    if(sizeRet >= bufLen-1)
-      throw StringError("OpenCL: platform/device info string unexpectedly long, buffer too small");
+    StringError::raiseIf(sizeRet >= bufLen-1, "OpenCL: platform/device info string unexpectedly long, buffer too small");
     CHECK_ERR(err);
     string openCLVersion = string(buf.data());
 
     err = clGetDeviceInfo(deviceIds[gpuIdx], CL_DEVICE_EXTENSIONS, bufLen, buf.data(), &sizeRet);
-    if(sizeRet >= bufLen-1)
-      throw StringError("OpenCL: platform/device info string unexpectedly long, buffer too small");
+    StringError::raiseIf(sizeRet >= bufLen-1, "OpenCL: platform/device info string unexpectedly long, buffer too small");
     CHECK_ERR(err);
     string extensions = string(buf.data());
 
@@ -514,8 +454,7 @@ DevicesContext::DevicesContext(const vector<DeviceInfo>& allDeviceInfos, const v
   }
 
   vector<cl_device_id> deviceIdsToUse;
-  for(size_t i = 0; i<gpuIdxsToUse.size(); i++) {
-    int gpuIdx = gpuIdxsToUse[i];
+  for(int gpuIdx: gpuIdxsToUse) {
     if(gpuIdx < 0 || gpuIdx >= allDeviceInfos.size()) {
       if(allDeviceInfos.size() <= 0) {
         throw StringError(
@@ -535,8 +474,7 @@ DevicesContext::DevicesContext(const vector<DeviceInfo>& allDeviceInfos, const v
   //In practice, doing this for NVIDIA introduces a false dependency where only one GPU will get
   //used at a time, each one locking out the others when used. Separate contexts for the same
   //platform is a workaround.
-  for(size_t i = 0; i<gpuIdxsToUse.size(); i++) {
-    int gpuIdx = gpuIdxsToUse[i];
+  for(int gpuIdx: gpuIdxsToUse) {
     const DeviceInfo& deviceInfo = allDeviceInfos[gpuIdx];
     cl_device_id deviceId = deviceInfo.deviceId;
     cl_platform_id platformId = deviceInfo.platformId;
@@ -614,8 +552,7 @@ DevicesContext::DevicesContext(const vector<DeviceInfo>& allDeviceInfos, const v
 }
 
 DevicesContext::~DevicesContext() {
-  for(int i = 0; i<devicesToUse.size(); i++) {
-    InitializedDevice* device = devicesToUse[i];
+  for(InitializedDevice* device: devicesToUse) {
     clFlush(device->commandQueue);
     clFinish(device->commandQueue);
     clReleaseCommandQueue(device->commandQueue);
@@ -699,38 +636,23 @@ cl_int OpenCLHelpers::doBatchedXGemm_KM_KN_NM(
   int numBatchElts,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 1, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&A);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 6, sizeof(cl_mem), (void *)&B);
-  clSetKernelArg(kernel, 7, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 9, sizeof(cl_mem), (void *)&C);
-  clSetKernelArg(kernel,10, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel,11, sizeof(int), (void *)&N);
+  if(cl_int status = setKernelArgs(kernel,M,N,K,A,M,K,B,N,K,C,M,N); status != CL_SUCCESS)
+    return status;
 
   // Always check these
   testAssert(M % tuneParams.MWG == 0);
   testAssert(N % tuneParams.NWG == 0);
   testAssert(K % tuneParams.KWG == 0);
 
-  static constexpr int nKernelDims = 3;
   const size_t MDIMC = tuneParams.MDIMC;
   const size_t NDIMC = tuneParams.NDIMC;
   const size_t MWG = tuneParams.MWG;
   const size_t NWG = tuneParams.NWG;
 
-  size_t globalSizes[nKernelDims] = {M * MDIMC / MWG, N * NDIMC / NWG, (size_t)numBatchElts};
-  size_t localSizes[nKernelDims] = {MDIMC, NDIMC, 1};
+  size_t globalSizes[3] = {M * MDIMC / MWG, N * NDIMC / NWG, (size_t)numBatchElts};
+  size_t localSizes[3] = {MDIMC, NDIMC, 1};
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doBatchedHGemmWmma_KM_KN_NM(
@@ -742,12 +664,8 @@ cl_int OpenCLHelpers::doBatchedHGemmWmma_KM_KN_NM(
   int numBatchElts,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 1, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&A);
-  clSetKernelArg(kernel, 4, sizeof(cl_mem), (void *)&B);
-  clSetKernelArg(kernel, 5, sizeof(cl_mem), (void *)&C);
+  if(cl_int status = setKernelArgs(kernel,M,N,K,A,B,C); status != CL_SUCCESS)
+    return status;
 
   // Always check these
   testAssert(M % tuneParams.hGemmWmma.MWG == 0);
@@ -760,7 +678,6 @@ cl_int OpenCLHelpers::doBatchedHGemmWmma_KM_KN_NM(
   assert(tuneParams.hGemmWmma.MWG % 8 == 0);
   assert(tuneParams.hGemmWmma.NWG % 8 == 0);
 
-  static constexpr int nKernelDims = 3;
   const size_t MWAVE = tuneParams.hGemmWmma.MWAVE;
   const size_t NWAVE = tuneParams.hGemmWmma.NWAVE;
   const size_t MWARP = tuneParams.hGemmWmma.MWARP;
@@ -769,14 +686,10 @@ cl_int OpenCLHelpers::doBatchedHGemmWmma_KM_KN_NM(
   const size_t NWG = tuneParams.hGemmWmma.NWG;
   const size_t WARP_SIZE = 32;
 
-  size_t globalSizes[nKernelDims] = {M * MWAVE / MWG / MWARP * WARP_SIZE, N * NWAVE / NWG / NWARP, (size_t)numBatchElts};
-  size_t localSizes[nKernelDims] = {MWAVE/MWARP * WARP_SIZE, NWAVE/NWARP, 1};
+  size_t globalSizes[3] = {M * MWAVE / MWG / MWARP * WARP_SIZE, N * NWAVE / NWG / NWARP, (size_t)numBatchElts};
+  size_t localSizes[3] = {MWAVE/MWARP * WARP_SIZE, NWAVE/NWARP, 1};
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doHGemmWmma_NCHW_ICOC(
@@ -799,7 +712,6 @@ cl_int OpenCLHelpers::doHGemmWmma_NCHW_ICOC(
   assert(tuneParams.hGemmWmmaNCHW.MWG % 8 == 0);
   assert(tuneParams.hGemmWmmaNCHW.NWG % 8 == 0);
 
-  static constexpr int nKernelDims = 3;
   const size_t MWAVE = tuneParams.hGemmWmmaNCHW.MWAVE;
   const size_t NWAVE = tuneParams.hGemmWmmaNCHW.NWAVE;
   const size_t MWARP = tuneParams.hGemmWmmaNCHW.MWARP;
@@ -810,23 +722,32 @@ cl_int OpenCLHelpers::doHGemmWmma_NCHW_ICOC(
 
   int hwSizePadded = (int)roundUpToMultiple(hwSize, MWG);
 
-  clSetKernelArg(kernel, 0, sizeof(int), (void *)&cSize);
-  clSetKernelArg(kernel, 1, sizeof(int), (void *)&hwSize);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&ocSize);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&paddedA);
-  clSetKernelArg(kernel, 4, sizeof(cl_mem), (void *)&B);
-  clSetKernelArg(kernel, 5, sizeof(cl_mem), (void *)&C);
+  if(cl_int status = setKernelArgs(kernel,cSize,hwSize,ocSize,paddedA,B,C); status != CL_SUCCESS)
+    return status;
 
   // Dispatch enough workgroups to cover hwSizePadded (rounded up to MWG).
   // The kernel skips WMMA fragments that extend past hwSize.
-  size_t globalSizes[nKernelDims] = {(size_t)hwSizePadded * MWAVE / MWG / MWARP * WARP_SIZE, ocSize * NWAVE / NWG / NWARP, (size_t)batchSize};
-  size_t localSizes[nKernelDims] = {MWAVE/MWARP * WARP_SIZE, NWAVE/NWARP, 1};
+  size_t globalSizes[3] = {(size_t)hwSizePadded * MWAVE / MWG / MWARP * WARP_SIZE, ocSize * NWAVE / NWG / NWARP, (size_t)batchSize};
+  size_t localSizes[3] = {MWAVE/MWARP * WARP_SIZE, NWAVE/NWARP, 1};
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
+}
+
+static cl_int enqueueDirectGemm(
+  cl_kernel kernel, cl_command_queue commandQueue, const OpenCLTuneParams& tuneParams,
+  int M, int N, int numBatchElts, cl_event* eventBuf
+) {
+  const size_t WGD = tuneParams.xGemmDirect.WGD;
+  const size_t MDIMCD = tuneParams.xGemmDirect.MDIMCD;
+  const size_t NDIMCD = tuneParams.xGemmDirect.NDIMCD;
+
+  size_t mCeiled = OpenCLHelpers::roundUpToMultiple(M,WGD);
+  size_t nCeiled = OpenCLHelpers::roundUpToMultiple(N,WGD);
+
+  size_t globalSizes[3] = {mCeiled * MDIMCD / WGD, nCeiled * NDIMCD / WGD, (size_t)numBatchElts};
+  size_t localSizes[3] = {MDIMCD, NDIMCD, 1};
+
+  return OpenCLHelpers::enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doBatchedXGemmDirect_KM_KN_NM(
@@ -840,33 +761,10 @@ cl_int OpenCLHelpers::doBatchedXGemmDirect_KM_KN_NM(
 ) {
   int cTranspose = 0;
 
-  clSetKernelArg(kernel, 0, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 1, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&A);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 5, sizeof(cl_mem), (void *)&B);
-  clSetKernelArg(kernel, 6, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 7, sizeof(cl_mem), (void *)&C);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 9, sizeof(int), (void *)&cTranspose);
+  if(cl_int status = setKernelArgs(kernel,M,N,K,A,M,B,N,C,M,cTranspose); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 3;
-  const size_t WGD = tuneParams.xGemmDirect.WGD;
-  const size_t MDIMCD = tuneParams.xGemmDirect.MDIMCD;
-  const size_t NDIMCD = tuneParams.xGemmDirect.NDIMCD;
-
-  size_t mCeiled = roundUpToMultiple(M,WGD);
-  size_t nCeiled = roundUpToMultiple(N,WGD);
-
-  size_t globalSizes[nKernelDims] = {mCeiled * MDIMCD / WGD, nCeiled * NDIMCD / WGD, (size_t)numBatchElts};
-  size_t localSizes[nKernelDims] = {MDIMCD, NDIMCD, 1};
-
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueDirectGemm(kernel,commandQueue,tuneParams,M,N,numBatchElts,eventBuf);
 }
 
 cl_int OpenCLHelpers::doStridedBatchedXGemmDirect_KM_KN_NM(
@@ -881,36 +779,10 @@ cl_int OpenCLHelpers::doStridedBatchedXGemmDirect_KM_KN_NM(
 ) {
   int cTranspose = 0;
 
-  clSetKernelArg(kernel, 0, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 1, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&A);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&aStride);
-  clSetKernelArg(kernel, 6, sizeof(cl_mem), (void *)&B);
-  clSetKernelArg(kernel, 7, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&bStride);
-  clSetKernelArg(kernel, 9, sizeof(cl_mem), (void *)&C);
-  clSetKernelArg(kernel,10, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel,11, sizeof(int), (void *)&cStride);
-  clSetKernelArg(kernel,12, sizeof(int), (void *)&cTranspose);
+  if(cl_int status = setKernelArgs(kernel,M,N,K,A,M,aStride,B,N,bStride,C,M,cStride,cTranspose); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 3;
-  const size_t WGD = tuneParams.xGemmDirect.WGD;
-  const size_t MDIMCD = tuneParams.xGemmDirect.MDIMCD;
-  const size_t NDIMCD = tuneParams.xGemmDirect.NDIMCD;
-
-  size_t mCeiled = roundUpToMultiple(M,WGD);
-  size_t nCeiled = roundUpToMultiple(N,WGD);
-
-  size_t globalSizes[nKernelDims] = {mCeiled * MDIMCD / WGD, nCeiled * NDIMCD / WGD, (size_t)numBatchElts};
-  size_t localSizes[nKernelDims] = {MDIMCD, NDIMCD, 1};
-
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueDirectGemm(kernel,commandQueue,tuneParams,M,N,numBatchElts,eventBuf);
 }
 
 cl_int OpenCLHelpers::doBatchedXGemmDirect_MK_NK_MN(
@@ -924,33 +796,27 @@ cl_int OpenCLHelpers::doBatchedXGemmDirect_MK_NK_MN(
 ) {
   int cTranspose = 1;
 
-  clSetKernelArg(kernel, 0, sizeof(int), (void *)&M);
-  clSetKernelArg(kernel, 1, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&A);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 5, sizeof(cl_mem), (void *)&B);
-  clSetKernelArg(kernel, 6, sizeof(int), (void *)&K);
-  clSetKernelArg(kernel, 7, sizeof(cl_mem), (void *)&C);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&N);
-  clSetKernelArg(kernel, 9, sizeof(int), (void *)&cTranspose);
+  if(cl_int status = setKernelArgs(kernel,M,N,K,A,K,B,K,C,N,cTranspose); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 3;
-  const size_t WGD = tuneParams.xGemmDirect.WGD;
-  const size_t MDIMCD = tuneParams.xGemmDirect.MDIMCD;
-  const size_t NDIMCD = tuneParams.xGemmDirect.NDIMCD;
+  return enqueueDirectGemm(kernel,commandQueue,tuneParams,M,N,numBatchElts,eventBuf);
+}
 
-  size_t mCeiled = roundUpToMultiple(M,WGD);
-  size_t nCeiled = roundUpToMultiple(N,WGD);
+static cl_int enqueueTransform(
+  cl_kernel kernel, cl_command_queue commandQueue, const OpenCLTuneParams& tuneParams,
+  int convSize, int batchNumTilesPadded, int inChannelsPadded, cl_event* eventBuf
+) {
+  size_t localSizes[2] = {
+    (size_t)(convSize == 3 ? tuneParams.conv3x3.transLocalSize0 : tuneParams.conv5x5.transLocalSize0),
+    (size_t)(convSize == 3 ? tuneParams.conv3x3.transLocalSize1 : tuneParams.conv5x5.transLocalSize1),
+  };
 
-  size_t globalSizes[nKernelDims] = {mCeiled * MDIMCD / WGD, nCeiled * NDIMCD / WGD, (size_t)numBatchElts};
-  size_t localSizes[nKernelDims] = {MDIMCD, NDIMCD, 1};
+  size_t globalSizes[2] = {
+    OpenCLHelpers::roundUpToMultiple(batchNumTilesPadded, localSizes[0]),
+    OpenCLHelpers::roundUpToMultiple(inChannelsPadded,localSizes[1])
+  };
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return OpenCLHelpers::enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doWinogradTransform(
@@ -967,34 +833,13 @@ cl_int OpenCLHelpers::doWinogradTransform(
   int inChannelsPadded = roundUpToMultipleInt(inChannels, inChannelsPadMultiple);
   int batchNumTilesPadded = roundUpToMultipleInt(batchSize * numTilesX * numTilesY, batchNumTilesPadMultiple);
 
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (void *)&input);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (void *)&convWorkspace);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&batchSize);
-  clSetKernelArg(kernel, 3, sizeof(int), (void *)&nnXLen);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&nnYLen);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&numTilesX);
-  clSetKernelArg(kernel, 6, sizeof(int), (void *)&numTilesY);
-  clSetKernelArg(kernel, 7, sizeof(int), (void *)&inChannels);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&inChannelsPadded);
-  clSetKernelArg(kernel, 9, sizeof(int), (void *)&batchNumTilesPadded);
-  clSetKernelArg(kernel, 10, sizeof(int), (void *)&xyStride);
+  if(cl_int status = setKernelArgs(
+    kernel,input,convWorkspace,batchSize,nnXLen,nnYLen,numTilesX,numTilesY,inChannels,inChannelsPadded,
+    batchNumTilesPadded,xyStride
+  ); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 2;
-  size_t localSizes[nKernelDims] = {
-    (size_t)(convSize == 3 ? tuneParams.conv3x3.transLocalSize0 : tuneParams.conv5x5.transLocalSize0),
-    (size_t)(convSize == 3 ? tuneParams.conv3x3.transLocalSize1 : tuneParams.conv5x5.transLocalSize1),
-  };
-
-  size_t globalSizes[nKernelDims] = {
-    roundUpToMultiple(batchNumTilesPadded, localSizes[0]),
-    roundUpToMultiple(inChannelsPadded,localSizes[1])
-  };
-
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueTransform(kernel,commandQueue,tuneParams,convSize,batchNumTilesPadded,inChannelsPadded,eventBuf);
 }
 
 cl_int OpenCLHelpers::doWinogradTransformWithBNAct(
@@ -1012,37 +857,13 @@ cl_int OpenCLHelpers::doWinogradTransformWithBNAct(
   int inChannelsPadded = roundUpToMultipleInt(inChannels, inChannelsPadMultiple);
   int batchNumTilesPadded = roundUpToMultipleInt(batchSize * numTilesX * numTilesY, batchNumTilesPadMultiple);
 
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (void *)&input);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (void *)&convWorkspace);
-  clSetKernelArg(kernel, 2, sizeof(cl_mem), (void *)&scaleBuf);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&biasBuf);
-  clSetKernelArg(kernel, 4, sizeof(cl_mem), (void *)&mask);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&batchSize);
-  clSetKernelArg(kernel, 6, sizeof(int), (void *)&nnXLen);
-  clSetKernelArg(kernel, 7, sizeof(int), (void *)&nnYLen);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&numTilesX);
-  clSetKernelArg(kernel, 9, sizeof(int), (void *)&numTilesY);
-  clSetKernelArg(kernel, 10, sizeof(int), (void *)&inChannels);
-  clSetKernelArg(kernel, 11, sizeof(int), (void *)&inChannelsPadded);
-  clSetKernelArg(kernel, 12, sizeof(int), (void *)&batchNumTilesPadded);
-  clSetKernelArg(kernel, 13, sizeof(int), (void *)&xyStride);
+  if(cl_int status = setKernelArgs(
+    kernel,input,convWorkspace,scaleBuf,biasBuf,mask,batchSize,nnXLen,nnYLen,numTilesX,numTilesY,
+    inChannels,inChannelsPadded,batchNumTilesPadded,xyStride
+  ); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 2;
-  size_t localSizes[nKernelDims] = {
-    (size_t)(convSize == 3 ? tuneParams.conv3x3.transLocalSize0 : tuneParams.conv5x5.transLocalSize0),
-    (size_t)(convSize == 3 ? tuneParams.conv3x3.transLocalSize1 : tuneParams.conv5x5.transLocalSize1),
-  };
-
-  size_t globalSizes[nKernelDims] = {
-    roundUpToMultiple(batchNumTilesPadded, localSizes[0]),
-    roundUpToMultiple(inChannelsPadded,localSizes[1])
-  };
-
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueTransform(kernel,commandQueue,tuneParams,convSize,batchNumTilesPadded,inChannelsPadded,eventBuf);
 }
 
 cl_int OpenCLHelpers::doWinogradUntransform(
@@ -1059,38 +880,45 @@ cl_int OpenCLHelpers::doWinogradUntransform(
   int outChannelsPadded = roundUpToMultipleInt(outChannels, outChannelsPadMultiple);
   int batchNumTilesPadded = roundUpToMultipleInt(batchSize * numTilesX * numTilesY, batchNumTilesPadMultiple);
 
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (void *)&convWorkspace2);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (void *)&output);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&batchSize);
-  clSetKernelArg(kernel, 3, sizeof(int), (void *)&nnXLen);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&nnYLen);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&numTilesX);
-  clSetKernelArg(kernel, 6, sizeof(int), (void *)&numTilesY);
-  clSetKernelArg(kernel, 7, sizeof(int), (void *)&outChannels);
-  clSetKernelArg(kernel, 8, sizeof(int), (void *)&outChannelsPadded);
-  clSetKernelArg(kernel, 9, sizeof(int), (void *)&batchNumTilesPadded);
-  clSetKernelArg(kernel, 10, sizeof(int), (void *)&xyStride);
+  if(cl_int status = setKernelArgs(
+    kernel,convWorkspace2,output,batchSize,nnXLen,nnYLen,numTilesX,numTilesY,outChannels,
+    outChannelsPadded,batchNumTilesPadded,xyStride
+  ); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 3;
-  size_t localSizes[nKernelDims] = {
+  size_t localSizes[3] = {
     (size_t)(convSize == 3 ? tuneParams.conv3x3.untransLocalSize0 : tuneParams.conv5x5.untransLocalSize0),
     (size_t)(convSize == 3 ? tuneParams.conv3x3.untransLocalSize1 : tuneParams.conv5x5.untransLocalSize1),
     (size_t)(convSize == 3 ? tuneParams.conv3x3.untransLocalSize2 : tuneParams.conv5x5.untransLocalSize2)
   };
 
-  size_t globalSizes[nKernelDims] = {
+  size_t globalSizes[3] = {
     roundUpToMultiple(powerOf2ify(numTilesX),localSizes[0]),
     roundUpToMultiple(powerOf2ify(numTilesY),localSizes[1]),
     roundUpToMultiple(batchSize * outChannels,localSizes[2])
   };
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
+
+static cl_int enqueuePool(
+  cl_kernel kernel, cl_command_queue commandQueue, const OpenCLTuneParams& tuneParams,
+  int batchSize, int gpoolChannels, cl_event* eventBuf
+) {
+  size_t localSizes[3] = {
+    (size_t)tuneParams.gPool.XYSTRIDE,
+    std::min((size_t)tuneParams.gPool.CHANNELSTRIDE,OpenCLHelpers::powerOf2ify(gpoolChannels)),
+    std::min((size_t)tuneParams.gPool.BATCHSTRIDE,OpenCLHelpers::powerOf2ify(batchSize))
+  };
+  size_t globalSizes[3] = {
+    (size_t)tuneParams.gPool.XYSTRIDE,
+    OpenCLHelpers::roundUpToMultiple(gpoolChannels,localSizes[1]),
+    OpenCLHelpers::roundUpToMultiple(batchSize,localSizes[2])
+  };
+
+  return OpenCLHelpers::enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
+}
 
 cl_int OpenCLHelpers::performGPoolMask(
   cl_kernel kernel,
@@ -1100,31 +928,12 @@ cl_int OpenCLHelpers::performGPoolMask(
   cl_mem gpoolConvOut, cl_mem gpoolConcat, cl_mem mask, cl_mem maskSum,
   cl_event* eventBuf
 ) {
-  static constexpr int nKernelDims = 3;
-  size_t localSizes[nKernelDims] = {
-    (size_t)tuneParams.gPool.XYSTRIDE,
-    std::min((size_t)tuneParams.gPool.CHANNELSTRIDE,powerOf2ify(gpoolChannels)),
-    std::min((size_t)tuneParams.gPool.BATCHSTRIDE,powerOf2ify(batchSize))
-  };
-  size_t globalSizes[nKernelDims] = {
-    (size_t)tuneParams.gPool.XYSTRIDE,
-    roundUpToMultiple(gpoolChannels,localSizes[1]),
-    roundUpToMultiple(batchSize,localSizes[2])
-  };
+  if(cl_int status = setKernelArgs(
+    kernel,gpoolConvOut,gpoolConcat,mask,maskSum,batchSize,gpoolChannels,nnXYLen
+  ); status != CL_SUCCESS)
+    return status;
 
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (void *)&gpoolConvOut);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (void *)&gpoolConcat);
-  clSetKernelArg(kernel, 2, sizeof(cl_mem), (void *)&mask);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (void *)&maskSum);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&batchSize);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&gpoolChannels);
-  clSetKernelArg(kernel, 6, sizeof(int), (void *)&nnXYLen);
-
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueuePool(kernel,commandQueue,tuneParams,batchSize,gpoolChannels,eventBuf);
 }
 
 cl_int OpenCLHelpers::performValueHeadPool(
@@ -1135,30 +944,12 @@ cl_int OpenCLHelpers::performValueHeadPool(
   cl_mem gpoolConvOut, cl_mem gpoolConcat, cl_mem maskSum,
   cl_event* eventBuf
 ) {
-  static constexpr int nKernelDims = 3;
-  size_t localSizes[nKernelDims] = {
-    (size_t)tuneParams.gPool.XYSTRIDE,
-    std::min((size_t)tuneParams.gPool.CHANNELSTRIDE,powerOf2ify(gpoolChannels)),
-    std::min((size_t)tuneParams.gPool.BATCHSTRIDE,powerOf2ify(batchSize))
-  };
-  size_t globalSizes[nKernelDims] = {
-    (size_t)tuneParams.gPool.XYSTRIDE,
-    roundUpToMultiple(gpoolChannels,localSizes[1]),
-    roundUpToMultiple(batchSize,localSizes[2])
-  };
+  if(cl_int status = setKernelArgs(
+    kernel,gpoolConvOut,gpoolConcat,maskSum,batchSize,gpoolChannels,nnXYLen
+  ); status != CL_SUCCESS)
+    return status;
 
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (void *)&gpoolConvOut);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (void *)&gpoolConcat);
-  clSetKernelArg(kernel, 2, sizeof(cl_mem), (void *)&maskSum);
-  clSetKernelArg(kernel, 3, sizeof(int), (void *)&batchSize);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&gpoolChannels);
-  clSetKernelArg(kernel, 5, sizeof(int), (void *)&nnXYLen);
-
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueuePool(kernel,commandQueue,tuneParams,batchSize,gpoolChannels,eventBuf);
 }
 
 cl_int OpenCLHelpers::computeMaskSums(
@@ -1171,30 +962,11 @@ cl_int OpenCLHelpers::computeMaskSums(
   int nnXYLen,
   cl_event* eventBuf
 ) {
-  static constexpr int nKernelDims = 3;
-  size_t localSizes[nKernelDims] = {
-    (size_t)tuneParams.gPool.XYSTRIDE,
-    1,
-    std::min((size_t)tuneParams.gPool.BATCHSTRIDE,powerOf2ify(batchSize))
-  };
-  size_t globalSizes[nKernelDims] = {
-    (size_t)tuneParams.gPool.XYSTRIDE,
-    1,
-    roundUpToMultiple(batchSize,localSizes[2])
-  };
-
   int numChannels = 1;
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (void *)&mask);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (void *)&maskSum);
-  clSetKernelArg(kernel, 2, sizeof(int), (void *)&batchSize);
-  clSetKernelArg(kernel, 3, sizeof(int), (void *)&numChannels);
-  clSetKernelArg(kernel, 4, sizeof(int), (void *)&nnXYLen);
+  if(cl_int status = setKernelArgs(kernel,mask,maskSum,batchSize,numChannels,nnXYLen); status != CL_SUCCESS)
+    return status;
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueuePool(kernel,commandQueue,tuneParams,batchSize,numChannels,eventBuf);
 }
 
 
@@ -1207,23 +979,17 @@ cl_int OpenCLHelpers::doAddPointWise(
   int totalSize,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&acc);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&value);
-  clSetKernelArg(kernel, 2, sizeof(int), (const void *)&totalSize);
+  if(cl_int status = setKernelArgs(kernel,acc,value,totalSize); status != CL_SUCCESS)
+    return status;
 
   int eltsPerThread = tuneParams.pointWise.ELTS_PER_THREAD;
   size_t localSize = (size_t)tuneParams.pointWise.LOCAL_SIZE;
   size_t numThreads = ((size_t)totalSize + eltsPerThread - 1) / eltsPerThread;
 
-  static constexpr int nKernelDims = 1;
-  size_t globalSizes[nKernelDims] = {roundUpToMultiple(numThreads, localSize)};
-  size_t localSizes[nKernelDims] = {localSize};
+  size_t globalSizes[1] = {roundUpToMultiple(numThreads, localSize)};
+  size_t localSizes[1] = {localSize};
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doSwiGLU(
@@ -1236,24 +1002,17 @@ cl_int OpenCLHelpers::doSwiGLU(
   int totalSize,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&mainProj);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&gateProj);
-  clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&output);
-  clSetKernelArg(kernel, 3, sizeof(int), (const void *)&totalSize);
+  if(cl_int status = setKernelArgs(kernel,mainProj,gateProj,output,totalSize); status != CL_SUCCESS)
+    return status;
 
   int eltsPerThread = tuneParams.pointWise.ELTS_PER_THREAD;
   size_t localSize = (size_t)tuneParams.pointWise.LOCAL_SIZE;
   size_t numThreads = ((size_t)totalSize + eltsPerThread - 1) / eltsPerThread;
 
-  static constexpr int nKernelDims = 1;
-  size_t globalSizes[nKernelDims] = {roundUpToMultiple(numThreads, localSize)};
-  size_t localSizes[nKernelDims] = {localSize};
+  size_t globalSizes[1] = {roundUpToMultiple(numThreads, localSize)};
+  size_t localSizes[1] = {localSize};
 
-  cl_int err;
-  err = clEnqueueNDRangeKernel(
-    commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf
-  );
-  return err;
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 OpenCLHelpers::SpatialRMSNormSizing OpenCLHelpers::computeSpatialRMSNormSizing(int tileSize, int chwSize) {
@@ -1279,18 +1038,14 @@ cl_int OpenCLHelpers::doSpatialRMSNormSumSq(
   cl_mem input, cl_mem mask, cl_mem output,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&mask);
-  clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&output);
-  clSetKernelArg(kernel, 3, sizeof(int), (const void *)&batchSize);
-  clSetKernelArg(kernel, 4, sizeof(int), (const void *)&cSize);
-  clSetKernelArg(kernel, 5, sizeof(int), (const void *)&xySize);
-  clSetKernelArg(kernel, 6, sizeof(int), (const void *)&tilesPerGroup);
+  if(cl_int status = setKernelArgs(
+    kernel,input,mask,output,batchSize,cSize,xySize,tilesPerGroup
+  ); status != CL_SUCCESS)
+    return status;
 
-  static constexpr int nKernelDims = 2;
-  size_t globalSizes[nKernelDims] = {(size_t)(numCHWWorkgroups * tileSize), (size_t)batchSize};
-  size_t localSizes[nKernelDims] = {(size_t)tileSize, 1};
-  return clEnqueueNDRangeKernel(commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf);
+  size_t globalSizes[2] = {(size_t)(numCHWWorkgroups * tileSize), (size_t)batchSize};
+  size_t localSizes[2] = {(size_t)tileSize, 1};
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doSpatialRMSNormReduce(
@@ -1301,17 +1056,13 @@ cl_int OpenCLHelpers::doSpatialRMSNormReduce(
   cl_mem input, cl_mem output,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&output);
-  clSetKernelArg(kernel, 2, sizeof(int), (const void *)&batchSize);
-  clSetKernelArg(kernel, 3, sizeof(int), (const void *)&numPartials);
-  clSetKernelArg(kernel, 4, sizeof(int), (const void *)&tilesPerGroup);
+  if(cl_int status = setKernelArgs(kernel,input,output,batchSize,numPartials,tilesPerGroup); status != CL_SUCCESS)
+    return status;
 
   // Single workgroup per batch element for pass 2
-  static constexpr int nKernelDims = 2;
-  size_t globalSizes[nKernelDims] = {(size_t)tileSize, (size_t)batchSize};
-  size_t localSizes[nKernelDims] = {(size_t)tileSize, 1};
-  return clEnqueueNDRangeKernel(commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf);
+  size_t globalSizes[2] = {(size_t)tileSize, (size_t)batchSize};
+  size_t localSizes[2] = {(size_t)tileSize, 1};
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 cl_int OpenCLHelpers::doSpatialRMSNormApply(
@@ -1325,17 +1076,10 @@ cl_int OpenCLHelpers::doSpatialRMSNormApply(
   cl_mem mask, cl_mem maskSum, cl_mem sumSqBuf,
   cl_event* eventBuf
 ) {
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&output);
-  clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&gamma);
-  clSetKernelArg(kernel, 3, sizeof(cl_mem), (const void *)&beta);
-  clSetKernelArg(kernel, 4, sizeof(cl_mem), (const void *)&mask);
-  clSetKernelArg(kernel, 5, sizeof(cl_mem), (const void *)&maskSum);
-  clSetKernelArg(kernel, 6, sizeof(cl_mem), (const void *)&sumSqBuf);
-  clSetKernelArg(kernel, 7, sizeof(int), (const void *)&batchSize);
-  clSetKernelArg(kernel, 8, sizeof(int), (const void *)&cSize);
-  clSetKernelArg(kernel, 9, sizeof(int), (const void *)&xySize);
-  clSetKernelArg(kernel, 10, sizeof(float), (const void *)&epsilon);
+  if(cl_int status = setKernelArgs(
+    kernel,input,output,gamma,beta,mask,maskSum,sumSqBuf,batchSize,cSize,xySize,epsilon
+  ); status != CL_SUCCESS)
+    return status;
 
   int totalElems = cSize * xySize;
   int eltsPerThread = tuneParams.spatialRMSNorm.APPLY_ELTS_PER_THREAD;
@@ -1343,10 +1087,9 @@ cl_int OpenCLHelpers::doSpatialRMSNormApply(
   size_t localSize = 32;
   size_t numWorkgroups = (numThreads + localSize - 1) / localSize;
 
-  static constexpr int nKernelDims = 2;
-  size_t globalSizes[nKernelDims] = {numWorkgroups * localSize, (size_t)batchSize};
-  size_t localSizes[nKernelDims] = {localSize, 1};
-  return clEnqueueNDRangeKernel(commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, eventBuf);
+  size_t globalSizes[2] = {numWorkgroups * localSize, (size_t)batchSize};
+  size_t localSizes[2] = {localSize, 1};
+  return enqueueKernel(commandQueue,kernel,globalSizes,localSizes,eventBuf);
 }
 
 #endif

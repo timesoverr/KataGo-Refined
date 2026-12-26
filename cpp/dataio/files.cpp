@@ -36,15 +36,17 @@ void FileHelpers::collectPosesFromDir(const std::string& dir, std::vector<std::s
   FileUtils::collectFiles(dir, &posFilter, collected);
 }
 
-void FileHelpers::collectSgfsFromDirOrFile(const std::string& dirOrFile, std::vector<std::string>& collected) {
+static void collectPath(
+  const string& path, vector<string>& collected, bool (*accept)(const string&), const char* invalidSuffix
+) {
   try {
-    if(FileUtils::exists(dirOrFile) && !FileUtils::isDirectory(dirOrFile)) {
-      if(sgfFilter(dirOrFile))
-        collected.push_back(dirOrFile);
-      else {
-        cerr << "Error collecting sgf files: File does not end in .sgf or .SGF: " << dirOrFile << endl;
-        throw StringError(string("Error collecting sgf files: File does not end in .sgf or .SGF: ") + dirOrFile);
+    if(FileUtils::exists(path) && !FileUtils::isDirectory(path)) {
+      if(!accept(path)) {
+        const string error = invalidSuffix + path;
+        cerr << error << endl;
+        throw StringError(error);
       }
+      collected.push_back(path);
       return;
     }
   }
@@ -52,111 +54,50 @@ void FileHelpers::collectSgfsFromDirOrFile(const std::string& dirOrFile, std::ve
     cerr << "Error recursively collecting files: " << e.what() << endl;
     throw StringError(string("Error recursively collecting files: ") + e.what());
   }
-  FileHelpers::collectSgfsFromDir(dirOrFile, collected);
-}
-void FileHelpers::collectMultiSgfsFromDirOrFile(const std::string& dirOrFile, std::vector<std::string>& collected) {
-  try {
-    if(FileUtils::exists(dirOrFile) && !FileUtils::isDirectory(dirOrFile)) {
-      if(multiSgfFilter(dirOrFile))
-        collected.push_back(dirOrFile);
-      else {
-        cerr << "Error collecting sgfs files: File does not end in .sgfs or .SGFS: " << dirOrFile << endl;
-        throw StringError(string("Error collecting sgfs files: File does not end in .sgfs or .SGFS: ") + dirOrFile);
-      }
-      return;
-    }
-  }
-  catch(const gfs::filesystem_error& e) {
-    cerr << "Error recursively collecting files: " << e.what() << endl;
-    throw StringError(string("Error recursively collecting files: ") + e.what());
-  }
-  FileHelpers::collectMultiSgfsFromDir(dirOrFile, collected);
-}
-void FileHelpers::collectPosesFromDirOrFile(const std::string& dirOrFile, std::vector<std::string>& collected) {
-  try {
-    if(FileUtils::exists(dirOrFile) && !FileUtils::isDirectory(dirOrFile)) {
-      if(posFilter(dirOrFile))
-        collected.push_back(dirOrFile);
-      else {
-        cerr << "Error collecting pos files: File does not end in poses.txt: " << dirOrFile << endl;
-        throw StringError(string("Error collecting pos files: File does not end in poses.txt: ") + dirOrFile);
-      }
-      return;
-    }
-  }
-  catch(const gfs::filesystem_error& e) {
-    cerr << "Error recursively collecting files: " << e.what() << endl;
-    throw StringError(string("Error recursively collecting files: ") + e.what());
-  }
-  FileHelpers::collectPosesFromDir(dirOrFile, collected);
+  FileUtils::collectFiles(path,accept,collected);
 }
 
-void FileHelpers::collectSgfsFromDirs(const std::vector<std::string>& dirs, std::vector<std::string>& collected) {
-  for(int i = 0; i<dirs.size(); i++) {
-    string trimmed = Global::trim(dirs[i]);
-    if(trimmed.size() <= 0)
-      continue;
-    if(FileUtils::exists(dirs[i]))
-      collectSgfsFromDir(dirs[i], collected);
-    else
-      collectSgfsFromDir(trimmed, collected);
-  }
+void FileHelpers::collectSgfsFromDirOrFile(const string& path, vector<string>& collected) {
+  collectPath(path,collected,sgfFilter,
+    "Error collecting sgf files: File does not end in .sgf or .SGF: ");
 }
-void FileHelpers::collectMultiSgfsFromDirs(const std::vector<std::string>& dirs, std::vector<std::string>& collected) {
-  for(int i = 0; i<dirs.size(); i++) {
-    string trimmed = Global::trim(dirs[i]);
-    if(trimmed.size() <= 0)
-      continue;
-    if(FileUtils::exists(dirs[i]))
-      collectMultiSgfsFromDir(dirs[i], collected);
-    else
-      collectMultiSgfsFromDir(trimmed, collected);
-  }
+void FileHelpers::collectMultiSgfsFromDirOrFile(const string& path, vector<string>& collected) {
+  collectPath(path,collected,multiSgfFilter,
+    "Error collecting sgfs files: File does not end in .sgfs or .SGFS: ");
 }
-void FileHelpers::collectPosesFromDirs(const std::vector<std::string>& dirs, std::vector<std::string>& collected) {
-  for(int i = 0; i<dirs.size(); i++) {
-    string trimmed = Global::trim(dirs[i]);
-    if(trimmed.size() <= 0)
-      continue;
-    if(FileUtils::exists(dirs[i]))
-      collectPosesFromDir(dirs[i], collected);
-    else
-      collectPosesFromDir(trimmed, collected);
+void FileHelpers::collectPosesFromDirOrFile(const string& path, vector<string>& collected) {
+  collectPath(path,collected,posFilter,
+    "Error collecting pos files: File does not end in poses.txt: ");
+}
+
+static void collectPaths(
+  const vector<string>& paths, vector<string>& collected, void (*collect)(const string&, vector<string>&)
+) {
+  for(const string& path : paths) {
+    const string trimmed = Global::trim(path);
+    if(!trimmed.empty())
+      collect(FileUtils::exists(path) ? path : trimmed,collected);
   }
 }
 
-void FileHelpers::collectSgfsFromDirsOrFiles(const std::vector<std::string>& dirsOrFiles, std::vector<std::string>& collected) {
-  for(int i = 0; i<dirsOrFiles.size(); i++) {
-    string trimmed = Global::trim(dirsOrFiles[i]);
-    if(trimmed.size() <= 0)
-      continue;
-    if(FileUtils::exists(dirsOrFiles[i]))
-      collectSgfsFromDirOrFile(dirsOrFiles[i], collected);
-    else
-      collectSgfsFromDirOrFile(trimmed, collected);
-  }
+void FileHelpers::collectSgfsFromDirs(const vector<string>& paths, vector<string>& collected) {
+  collectPaths(paths,collected,collectSgfsFromDir);
 }
-void FileHelpers::collectMultiSgfsFromDirsOrFiles(const std::vector<std::string>& dirsOrFiles, std::vector<std::string>& collected) {
-  for(int i = 0; i<dirsOrFiles.size(); i++) {
-    string trimmed = Global::trim(dirsOrFiles[i]);
-    if(trimmed.size() <= 0)
-      continue;
-    if(FileUtils::exists(dirsOrFiles[i]))
-      collectMultiSgfsFromDirOrFile(dirsOrFiles[i], collected);
-    else
-      collectMultiSgfsFromDirOrFile(trimmed, collected);
-  }
+void FileHelpers::collectMultiSgfsFromDirs(const vector<string>& paths, vector<string>& collected) {
+  collectPaths(paths,collected,collectMultiSgfsFromDir);
 }
-void FileHelpers::collectPosesFromDirsOrFiles(const std::vector<std::string>& dirsOrFiles, std::vector<std::string>& collected) {
-  for(int i = 0; i<dirsOrFiles.size(); i++) {
-    string trimmed = Global::trim(dirsOrFiles[i]);
-    if(trimmed.size() <= 0)
-      continue;
-    if(FileUtils::exists(dirsOrFiles[i]))
-      collectPosesFromDirOrFile(dirsOrFiles[i], collected);
-    else
-      collectPosesFromDirOrFile(trimmed, collected);
-  }
+void FileHelpers::collectPosesFromDirs(const vector<string>& paths, vector<string>& collected) {
+  collectPaths(paths,collected,collectPosesFromDir);
+}
+
+void FileHelpers::collectSgfsFromDirsOrFiles(const vector<string>& paths, vector<string>& collected) {
+  collectPaths(paths,collected,collectSgfsFromDirOrFile);
+}
+void FileHelpers::collectMultiSgfsFromDirsOrFiles(const vector<string>& paths, vector<string>& collected) {
+  collectPaths(paths,collected,collectMultiSgfsFromDirOrFile);
+}
+void FileHelpers::collectPosesFromDirsOrFiles(const vector<string>& paths, vector<string>& collected) {
+  collectPaths(paths,collected,collectPosesFromDirOrFile);
 }
 
 void FileHelpers::sortNewestToOldest(std::vector<std::string>& files) {

@@ -14,16 +14,10 @@ Logger::Logger(
   bool logToStderrDefault,
   bool logTimeDefault,
   bool logConfigContents
-):
-  logToStdout(logToStdoutDefault),
-  logToStderr(logToStderrDefault),
-  logTime(logTimeDefault),
-  header(),
-  ostreams(),
-  files(),
-  logBufs(),
-  mutex(),
-  isDisabled(false)
+)
+  :logToStdout(logToStdoutDefault),
+   logToStderr(logToStderrDefault),
+   logTime(logTimeDefault)
 {
   if(cfg) {
     // Also avoid logging if cfg specifies it
@@ -70,14 +64,6 @@ Logger::~Logger()
     files[i]->close();
     delete files[i];
   }
-}
-
-bool Logger::isLoggingToStdout() const {
-  return logToStdout;
-}
-
-bool Logger::isLoggingToStderr() const {
-  return logToStderr;
 }
 
 void Logger::addOStream(ostream& out, bool afterCreation) {
@@ -175,8 +161,7 @@ LogBuf::LogBuf(Logger* l)
   :stringbuf(),logger(l)
 {}
 
-LogBuf::~LogBuf()
-{}
+LogBuf::~LogBuf() = default;
 
 int LogBuf::sync() {
   const string& str = this->str();

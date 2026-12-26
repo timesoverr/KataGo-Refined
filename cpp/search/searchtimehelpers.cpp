@@ -69,8 +69,7 @@ double Search::recomputeSearchTimeLimit(
     double surprise = 0.0;
     double searchEntropy = 0.0;
     double policyEntropy = 0.0;
-    bool suc = getPolicySurpriseAndEntropy(surprise, searchEntropy, policyEntropy);
-    if(suc) {
+    if(getPolicySurpriseAndEntropy(surprise, searchEntropy, policyEntropy)) {
       //If the original policy was confident and the surprise is low, then this is probably an "obvious" move.
       double obviousnessByEntropy = exp(-policyEntropy/searchParams.obviousMovesPolicyEntropyTolerance);
       double obviousnessBySurprise = exp(-surprise/searchParams.obviousMovesPolicySurpriseTolerance);
@@ -100,8 +99,7 @@ double Search::recomputeSearchTimeLimit(
       vector<Loc> locs;
       vector<double> playSelectionValues;
       vector<double> visitCounts;
-      bool suc = getPlaySelectionValues(locs, playSelectionValues, &visitCounts, 1.0);
-      if(suc && playSelectionValues.size() > 0) {
+      if((getPlaySelectionValues(locs, playSelectionValues, &visitCounts, 1.0)) && playSelectionValues.size() > 0) {
         //This may fail to hold if we have no actual visits and play selections are being pulled from stuff like raw policy
         if(playSelectionValues.size() == visitCounts.size()) {
           int numMoves = (int)playSelectionValues.size();

@@ -9,8 +9,7 @@
 static void threadTaskLoop(Search* search, int threadIdx) {
   while(true) {
     std::function<void(int)>* task;
-    bool suc = search->threadTasks[threadIdx-1].waitPop(task);
-    if(!suc)
+    if(!(search->threadTasks[threadIdx-1].waitPop(task)))
       return;
 
     try {
@@ -98,153 +97,76 @@ static void maybeAppendShuffledIntRange(int cap, PCG32* rand, std::vector<int>& 
       randBuf.push_back(i);
     for(int i = 1; i<cap; i++) {
       int r = (int)(rand->nextUInt() % (uint32_t)(i+1));
-      int tmp = randBuf[randBufStart+i];
-      randBuf[randBufStart+i] = randBuf[randBufStart+r];
-      randBuf[randBufStart+r] = tmp;
+      std::swap(randBuf[randBufStart+i],randBuf[randBufStart+r]);
     }
   }
 }
 
-//Walk over all nodes and their children recursively and call f, children first.
-//Assumes that only other instances of this function are running - in particular, the tree
-//is not being mutated by something else. It's okay if f mutates nodes, so long as it only mutates
-//nodes that will no longer be iterated over (namely, only stuff at the node or within its subtree).
-//As a side effect, nodeAge == searchNodeAge will be true only for the nodes walked over.
+// No other task may mutate the tree during the walk. In postorder a callback
+// may modify its completed subtree. In any-order it owns only its node.
+// nodeAge marks exactly the visited nodes after all workers finish.
+template<bool postOrder>
+void Search::walkNodes(const vector<SearchNode*>& roots, std::function<void(SearchNode*,int)>* f) {
+  searchNodeAge += 1;
+  // Thread zero traverses in index order. Give each other thread its own RNG
+  // to reduce contention, drawing the seeds in exactly the same order.
+  const int extra = numAdditionalThreadsToUseForTasks();
+  std::vector<std::unique_ptr<PCG32>> rands(extra + 1);
+  for(int i = 1; i <= extra; i++)
+    rands[i] = std::make_unique<PCG32>(nonSearchRand.nextUInt64());
+
+  std::function<void(int)> task = [&](int threadIdx) {
+    assert(threadIdx >= 0 && threadIdx < rands.size());
+    PCG32* rand = rands[threadIdx].get();
+    std::unordered_set<SearchNode*> ancestors;
+    std::vector<int> order;
+
+    auto visit = [&](auto& self, SearchNode* node) -> void {
+      if(node->nodeAge.load(std::memory_order_acquire) == searchNodeAge || ancestors.count(node))
+        return;
+
+      SearchNodeChildrenReference children = node->getChildren();
+      const int count = children.iterateAndCountChildren();
+      if(count > 0) {
+        const size_t start = order.size();
+        maybeAppendShuffledIntRange(count,rand,order);
+        ancestors.insert(node);
+        for(int i = 0; i < count; i++) {
+          const int index = rand ? order[start+i] : i;
+          self(self,children[index].getIfAllocated());
+        }
+        order.resize(start);
+        ancestors.erase(node);
+      }
+
+      if constexpr(postOrder) {
+        // Only publish completion after the callback, while holding the node lock.
+        std::lock_guard<std::mutex> lock(mutexPool->getMutex(node->mutexIdx));
+        if(node->nodeAge.load(std::memory_order_acquire) == searchNodeAge)
+          return;
+        if(f)
+          (*f)(node,threadIdx);
+        node->nodeAge.store(searchNodeAge,std::memory_order_release);
+      }
+      else {
+        // Here an atomic claim alone is sufficient. No completion order is promised.
+        if(node->nodeAge.exchange(searchNodeAge,std::memory_order_acq_rel) != searchNodeAge && f)
+          (*f)(node,threadIdx);
+      }
+    };
+    maybeAppendShuffledIntRange((int)roots.size(),rand,order);
+    for(size_t i = 0; i < roots.size(); i++)
+      visit(visit,roots[rand ? (size_t)order[i] : i]);
+  };
+  performTaskWithThreads(&task,0x3fffFFFF);
+}
+
 void Search::applyRecursivelyPostOrderMulithreaded(const vector<SearchNode*>& nodes, std::function<void(SearchNode*,int)>* f) {
-  //We invalidate all node ages so we can use them as a marker for what's done.
-  searchNodeAge += 1;
-
-  //Simple cheap RNGs so that we can get the different threads into different parts of the tree and not clash.
-  int numAdditionalThreads = numAdditionalThreadsToUseForTasks();
-  std::vector<PCG32*> rands(numAdditionalThreads+1, NULL);
-  for(int threadIdx = 1; threadIdx<numAdditionalThreads+1; threadIdx++)
-    rands[threadIdx] = new PCG32(nonSearchRand.nextUInt64());
-
-  int numChildren = (int)nodes.size();
-  std::function<void(int)> g = [&](int threadIdx) {
-    assert(threadIdx >= 0 && threadIdx < rands.size());
-    PCG32* rand = rands[threadIdx];
-    std::unordered_set<SearchNode*> nodeBuf;
-    std::vector<int> randBuf;
-
-    size_t randBufStart = randBuf.size();
-    maybeAppendShuffledIntRange(numChildren, rand, randBuf);
-    for(int i = 0; i<numChildren; i++) {
-      int childIdx = rand != NULL ? randBuf[randBufStart+i] : i;
-      applyRecursivelyPostOrderMulithreadedHelper(nodes[childIdx],threadIdx,rand,nodeBuf,randBuf,f);
-    }
-    randBuf.resize(randBufStart);
-  };
-  performTaskWithThreads(&g, 0x3fffFFFF);
-  for(int threadIdx = 1; threadIdx<numAdditionalThreads+1; threadIdx++)
-    delete rands[threadIdx];
+  walkNodes<true>(nodes,f);
 }
 
-void Search::applyRecursivelyPostOrderMulithreadedHelper(
-  SearchNode* node, int threadIdx, PCG32* rand, std::unordered_set<SearchNode*>& nodeBuf, std::vector<int>& randBuf, std::function<void(SearchNode*,int)>* f
-) {
-  //nodeAge == searchNodeAge means that the node is done.
-  if(node->nodeAge.load(std::memory_order_acquire) == searchNodeAge)
-    return;
-  //Cycle! Just consider this node "done" and return.
-  if(nodeBuf.find(node) != nodeBuf.end())
-    return;
-
-  //Recurse on all children
-  SearchNodeChildrenReference children = node->getChildren();
-  int numChildren = children.iterateAndCountChildren();
-
-  if(numChildren > 0) {
-    size_t randBufStart = randBuf.size();
-    maybeAppendShuffledIntRange(numChildren, rand, randBuf);
-
-    nodeBuf.insert(node);
-    for(int i = 0; i<numChildren; i++) {
-      int childIdx = rand != NULL ? randBuf[randBufStart+i] : i;
-      applyRecursivelyPostOrderMulithreadedHelper(children[childIdx].getIfAllocated(), threadIdx, rand, nodeBuf, randBuf, f);
-    }
-    randBuf.resize(randBufStart);
-    nodeBuf.erase(node);
-  }
-
-  //Now call postorder function, protected by lock
-  std::lock_guard<std::mutex> lock(mutexPool->getMutex(node->mutexIdx));
-  //Make sure another node didn't get there first.
-  if(node->nodeAge.load(std::memory_order_acquire) == searchNodeAge)
-    return;
-  if(f != NULL)
-    (*f)(node,threadIdx);
-  node->nodeAge.store(searchNodeAge,std::memory_order_release);
-}
-
-
-//Walk over all nodes and their children recursively and call f. No order guarantee, but does guarantee that f is called only once per node.
-//Assumes that only other instances of this function are running - in particular, the tree
-//is not being mutated by something else. It's okay if f mutates nodes.
-//As a side effect, nodeAge == searchNodeAge will be true only for the nodes walked over.
 void Search::applyRecursivelyAnyOrderMulithreaded(const vector<SearchNode*>& nodes, std::function<void(SearchNode*,int)>* f) {
-  //We invalidate all node ages so we can use them as a marker for what's done.
-  searchNodeAge += 1;
-
-  //Simple cheap RNGs so that we can get the different threads into different parts of the tree and not clash.
-  int numAdditionalThreads = numAdditionalThreadsToUseForTasks();
-  std::vector<PCG32*> rands(numAdditionalThreads+1, NULL);
-  for(int threadIdx = 1; threadIdx<numAdditionalThreads+1; threadIdx++)
-    rands[threadIdx] = new PCG32(nonSearchRand.nextUInt64());
-
-  int numChildren = (int)nodes.size();
-  std::function<void(int)> g = [&](int threadIdx) {
-    assert(threadIdx >= 0 && threadIdx < rands.size());
-    PCG32* rand = rands[threadIdx];
-    std::unordered_set<SearchNode*> nodeBuf;
-    std::vector<int> randBuf;
-
-    size_t randBufStart = randBuf.size();
-    maybeAppendShuffledIntRange(numChildren, rand, randBuf);
-    for(int i = 0; i<numChildren; i++) {
-      int childIdx = rand != NULL ? randBuf[randBufStart+i] : i;
-      applyRecursivelyAnyOrderMulithreadedHelper(nodes[childIdx],threadIdx,rand,nodeBuf,randBuf,f);
-    }
-    randBuf.resize(randBufStart);
-  };
-  performTaskWithThreads(&g, 0x3fffFFFF);
-  for(int threadIdx = 1; threadIdx<numAdditionalThreads+1; threadIdx++)
-    delete rands[threadIdx];
-}
-
-void Search::applyRecursivelyAnyOrderMulithreadedHelper(
-  SearchNode* node, int threadIdx, PCG32* rand, std::unordered_set<SearchNode*>& nodeBuf, std::vector<int>& randBuf, std::function<void(SearchNode*,int)>* f
-) {
-  //nodeAge == searchNodeAge means that the node is done.
-  if(node->nodeAge.load(std::memory_order_acquire) == searchNodeAge)
-    return;
-  //Cycle! Just consider this node "done" and return.
-  if(nodeBuf.find(node) != nodeBuf.end())
-    return;
-
-  //Recurse on all children
-  SearchNodeChildrenReference children = node->getChildren();
-  int numChildren = children.iterateAndCountChildren();
-
-  if(numChildren > 0) {
-    size_t randBufStart = randBuf.size();
-    maybeAppendShuffledIntRange(numChildren, rand, randBuf);
-
-    nodeBuf.insert(node);
-    for(int i = 0; i<numChildren; i++) {
-      int childIdx = rand != NULL ? randBuf[randBufStart+i] : i;
-      applyRecursivelyAnyOrderMulithreadedHelper(children[childIdx].getIfAllocated(), threadIdx, rand, nodeBuf, randBuf, f);
-    }
-    randBuf.resize(randBufStart);
-    nodeBuf.erase(node);
-  }
-
-  //The thread that is first to update it wins and does the action.
-  uint32_t oldAge = node->nodeAge.exchange(searchNodeAge,std::memory_order_acq_rel);
-  if(oldAge == searchNodeAge)
-    return;
-  if(f != NULL)
-    (*f)(node,threadIdx);
+  walkNodes<false>(nodes,f);
 }
 
 //Mainly for testing

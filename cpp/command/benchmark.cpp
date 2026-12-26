@@ -211,27 +211,14 @@ int MainCmds::benchmark(const vector<string>& args) {
   //the timings.
   bool warmupForTiming;
   double secondsPerGameMove;
-  try {
+  {
     KataGoCommandLine cmd("Benchmark with gtp config to test speed with different numbers of threads.");
     cmd.addConfigFileArg(KataGoCommandLine::defaultGtpConfigFileName(),"gtp_example.cfg");
     cmd.addModelFileArg();
     TCLAP::ValueArg<long> visitsArg("v","visits","How many visits to use per search (default " + Global::int64ToString(defaultMaxVisits) + ")",false,(long)defaultMaxVisits,"VISITS");
     TCLAP::ValueArg<string> threadsArg("t","threads","Test these many threads, comma-separated, e.g. '4,8,12,16' ",false,"","THREADS");
     TCLAP::ValueArg<int> numPositionsPerGameArg("n","numpositions","How many positions to sample from a game (default 10)",false,10,"NUM");
-    TCLAP::ValueArg<string> sgfFileArg("","sgf", "Optional game to sample positions from (default: uses a built-in-set of positions)",false,string(),"FILE");
-    TCLAP::ValueArg<int> boardSizeArg(
-      "","boardsize",
-      "Size of board to benchmark on (" +
-      Global::intToString(TestCommon::MIN_BENCHMARK_SGF_DATA_SIZE) + "-" +
-      Global::intToString(TestCommon::MAX_BENCHMARK_SGF_DATA_SIZE) + "), default " +
-      Global::intToString(TestCommon::DEFAULT_BENCHMARK_SGF_DATA_SIZE),
-      false,-1,"SIZE"
-    );
     TCLAP::SwitchArg autoTuneThreadsArg("s","tune","Automatically search for the optimal number of threads (default if not specifying specific numbers of threads)");
-    TCLAP::ValueArg<int> fixedBatchSizeArg("","fixed-batch-size","Set max batch size to this fixed value",false,-1,"NUM");
-    TCLAP::SwitchArg halfBatchSizeArg("","half-batch-size","Set max batch size to half of the number of threads");
-    TCLAP::SwitchArg noServerThreadTestArg("","no-server-thread-test","Skip the extra test of 2 NN server threads per GPU at the recommended number of threads");
-    TCLAP::SwitchArg noHalfBatchSizeTestArg("","no-half-batch-size-test","Skip the extra test of half batch size at the recommended number of threads");
     TCLAP::SwitchArg noTimingWarmupArg("","no-timing-warmup","Skip the extra neural net warmup at startup that makes the timings more accurate on some backends");
     TCLAP::ValueArg<double> secondsPerGameMoveArg(
       "i","time",
@@ -247,33 +234,31 @@ int MainCmds::benchmark(const vector<string>& args) {
 
     cmd.addOverrideConfigArg();
 
-    cmd.add(sgfFileArg);
-    cmd.add(boardSizeArg);
+    cmd.bindValue(sgfFile, "sgf", "Optional game to sample positions from (default: uses a built-in-set of positions)",false,string(),"FILE");
+    cmd.bindValue(boardSize, "boardsize",
+      "Size of board to benchmark on (" +
+      Global::intToString(TestCommon::MIN_BENCHMARK_SGF_DATA_SIZE) + "-" +
+      Global::intToString(TestCommon::MAX_BENCHMARK_SGF_DATA_SIZE) + "), default " +
+      Global::intToString(TestCommon::DEFAULT_BENCHMARK_SGF_DATA_SIZE),
+      false,-1,"SIZE");
     cmd.add(autoTuneThreadsArg);
-    cmd.add(fixedBatchSizeArg);
-    cmd.add(halfBatchSizeArg);
-    cmd.add(noServerThreadTestArg);
-    cmd.add(noHalfBatchSizeTestArg);
+    cmd.bindValue(fixedBatchSize, "fixed-batch-size","Set max batch size to this fixed value",false,-1,"NUM");
+    cmd.bindSwitch(useHalfBatchSize, "half-batch-size","Set max batch size to half of the number of threads");
+    cmd.bindSwitch(noServerThreadTest, "no-server-thread-test","Skip the extra test of 2 NN server threads per GPU at the recommended number of threads");
+    cmd.bindSwitch(noHalfBatchSizeTest, "no-half-batch-size-test","Skip the extra test of half batch size at the recommended number of threads");
     cmd.add(noTimingWarmupArg);
     cmd.add(secondsPerGameMoveArg);
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
-    sgfFile = sgfFileArg.getValue();
-    boardSize = boardSizeArg.getValue();
     maxVisits = (int64_t)visitsArg.getValue();
     string desiredThreadsStr = threadsArg.getValue();
     numPositionsPerGame = numPositionsPerGameArg.getValue();
     autoTuneThreads = autoTuneThreadsArg.getValue();
-    fixedBatchSize = fixedBatchSizeArg.getValue();
-    useHalfBatchSize = halfBatchSizeArg.getValue();
-    noServerThreadTest = noServerThreadTestArg.getValue();
-    noHalfBatchSizeTest = noHalfBatchSizeTestArg.getValue();
     warmupForTiming = !noTimingWarmupArg.getValue();
     secondsPerGameMove = secondsPerGameMoveArg.getValue();
 
-    if(boardSize != -1 && sgfFile != "")
-      throw StringError("Cannot specify both -sgf and -boardsize at the same time");
+    StringError::raiseIf(boardSize != -1 && sgfFile != "", "Cannot specify both -sgf and -boardsize at the same time");
     if(boardSize != -1 && (boardSize < TestCommon::MIN_BENCHMARK_SGF_DATA_SIZE || boardSize > TestCommon::MAX_BENCHMARK_SGF_DATA_SIZE))
       throw StringError("Board size to test: invalid value " + Global::intToString(boardSize));
     if(maxVisits <= 1 || maxVisits >= 1000000000)
@@ -300,26 +285,18 @@ int MainCmds::benchmark(const vector<string>& args) {
         if(s == "")
           continue;
         int desiredThreads;
-        bool suc = Global::tryStringToInt(s,desiredThreads);
-        if(!suc || desiredThreads <= 0 || desiredThreads > 4096)
+        if(!(Global::tryStringToInt(s,desiredThreads)) || desiredThreads <= 0 || desiredThreads > 4096)
           throw StringError("Number of threads to use: invalid value: " + s);
         numThreadsToTest.push_back(desiredThreads);
       }
 
-      if(numThreadsToTest.size() <= 0) {
-        throw StringError("Must specify at least one valid value for -threads");
-      }
+      StringError::raiseIf(numThreadsToTest.size() <= 0, "Must specify at least one valid value for -threads");
     }
 
     cmd.getConfig(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.write("Loading model and initializing benchmark...");
 
   std::unique_ptr<CompactSgf> sgf;
@@ -372,8 +349,7 @@ int MainCmds::benchmark(const vector<string>& args) {
     // An evaluator built for more threads already serves fewer, as within each round of the thread search.
     if(nnEval != NULL && maxNumThreads <= maxNumThreadsForCurrentNNEval)
       return;
-    if(nnEval != NULL)
-      delete nnEval;
+    delete nnEval;
     Setup::MaxBatchSizeRequest request =
       batchSizeScheme == BatchSizeScheme::EXACT ? Setup::MaxBatchSizeRequest::explicitSize(fixedBatchSize) :
       batchSizeScheme == BatchSizeScheme::HALF_THREADS ? Setup::MaxBatchSizeRequest::explicitSize(computeHalfBatchSize(backendPolicy, maxNumThreads)) :
@@ -474,8 +450,7 @@ int MainCmds::benchmark(const vector<string>& args) {
   {
     double bestElo = -1e100;
     for(int i = 0; i<results.size(); i++) {
-      double elo = results[i].computeEloEffect(secondsPerGameMove);
-      if(elo > bestElo) {
+      if(double elo = results[i].computeEloEffect(secondsPerGameMove); elo > bestElo) {
         bestElo = elo;
         bestThreads = results[i].numThreads;
       }
@@ -547,11 +522,10 @@ static NNEvaluator* createNNEval(int maxNumThreads, Setup::MaxBatchSizeRequest m
     expectedConcurrentEvals = 2;
 
   const bool defaultRequireExactNNLen = true;
-  const bool disableFP16 = false;
   const string expectedSha256 = "";
   NNEvaluator* nnEval = Setup::initializeNNEvaluator(
     modelFile,modelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-    sgf.xSize,sgf.ySize,maxBatchSizeRequest,defaultRequireExactNNLen,disableFP16,
+    sgf.xSize,sgf.ySize,maxBatchSizeRequest,defaultRequireExactNNLen,/*disableFP16=*/false,
     Setup::SETUP_FOR_BENCHMARK,
     warmupForTiming
   );
@@ -968,7 +942,7 @@ static bool loadTunedSettings(const string& configFile, TunedSettings& ret) {
       ret.nnMaxBatchSize = cfg.getInt("nnMaxBatchSize",1,65535);
     //genconfig writes numNNServerThreadsPerModel = (number of devices) * (server threads per device), with a
     //device key for each server thread when devices were selected explicitly.
-    int numServerThreads = cfg.contains("numNNServerThreadsPerModel") ? cfg.getInt("numNNServerThreadsPerModel",1,1024) : 1;
+    int numServerThreads = cfg.getIntOr("numNNServerThreadsPerModel",1,1024,1);
     std::set<int> devices;
     for(int i = 0; i<numServerThreads; i++) {
       for(const string& prefix: Setup::getBackendPrefixes()) {
@@ -992,21 +966,15 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
   string outputFile;
   string modelFile;
   bool modelFileIsDefault;
-  try {
+  {
     KataGoCommandLine cmd("Automatically generate and tune a new GTP config.");
     cmd.addModelFileArg();
 
-    TCLAP::ValueArg<string> outputFileArg("","output","Path to write new config (default gtp.cfg)",false,string("gtp.cfg"),"FILE");
-    cmd.add(outputFileArg);
+    cmd.bindValue(outputFile, "output","Path to write new config (default gtp.cfg)",false,string("gtp.cfg"),"FILE");
     cmd.parseArgs(args);
 
-    outputFile = outputFileArg.getValue();
     modelFile = cmd.getModelFile();
     modelFileIsDefault = cmd.modelFileIsDefault();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   auto promptAndParseInput = [](const string& prompt, const std::function<void(const string&)>& parse) {
@@ -1029,9 +997,7 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
           cout << err.what() << endl;
       }
     }
-    if(!std::cin) {
-      throw StringError("Stdin was closed - failing and not generating a config");
-    }
+    StringError::raiseIf(!std::cin, "Stdin was closed - failing and not generating a config");
   };
 
   auto parseYN = [](const string& line, bool& b) {
@@ -1132,8 +1098,7 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
           if(line == "") configMaxVisits = 500;
           else {
             configMaxVisits = Global::stringToInt64(line);
-            if(configMaxVisits < 1 || configMaxVisits > 1000000000)
-              throw StringError("Must be between 1 and 1000000000");
+            StringError::raiseIf(configMaxVisits < 1 || configMaxVisits > 1000000000, "Must be between 1 and 1000000000");
           }
         });
     }
@@ -1353,8 +1318,7 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
     istringstream inConfig(configFileContents);
     ConfigParser cfg(inConfig);
 
-    const bool logToStdOut = true;
-    Logger logger(&cfg, logToStdOut);
+    Logger logger(&cfg, /*logToStdOut=*/true);
     logger.write("Loading model and initializing benchmark...");
 
     SearchParams params = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_BENCHMARK);
@@ -1383,8 +1347,7 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
         return;
       if(nnEval != NULL && maxNumThreads <= maxNumThreadsForCurrentNNEval)
         return;
-      if(nnEval != NULL)
-        delete nnEval;
+      delete nnEval;
       nnEval = createNNEval(maxNumThreads, Setup::MaxBatchSizeRequest::fromConcurrency(), *sgf, modelFile, logger, cfg, params, warmupForTiming);
       maxNumThreadsForCurrentNNEval = maxNumThreads;
     };
@@ -1458,10 +1421,9 @@ int MainCmds::genconfig(const vector<string>& args, const string& firstCommand) 
 
     {
       cout << endl;
-      const bool testHalfBatch = true;
       ExtraGpuTuneResult extra = doExtraGpuTuning(
         params,*sgf,numPositionsPerGame,nnEval,logger,secondsPerGameMove,configNumSearchThreads,
-        testServerThreads,testHalfBatch,backendPolicy,prepareNNEvalForNumThreads
+        testServerThreads,/*testHalfBatch=*/true,backendPolicy,prepareNNEvalForNumThreads
       );
       if(extra.recommendTwoServerThreadsPerGpu) {
         configServerThreadsPerDevice = 2;

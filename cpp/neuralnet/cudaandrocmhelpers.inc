@@ -32,6 +32,7 @@
 #define KATAGO_HELPERS_INC_INCLUDED 1
 
 #include <stdexcept>
+#include <type_traits>
 #include <string>
 
 #include "../neuralnet/tensorlimits.h"
@@ -55,9 +56,11 @@ static void checkBufferIndexFitsInt(int64_t a, int64_t b, int64_t c, const char*
 }
 
 static void splitThreadsAcrossDim01(int dim0Size, int dim1Size, int& threads0, int& blocks0, int& threads1, int& blocks1) {
+  if(dim0Size <= 0 || dim1Size <= 0)
+    throw std::runtime_error("Cannot split an empty or negative kernel dimension");
   if(dim0Size > targetNumThreads) {
     threads0 = targetNumThreads/2;
-    blocks0 = (dim0Size + threads0 - 1) / threads0;
+    blocks0 = 1 + (dim0Size - 1) / threads0;
     threads1 = 1;
     blocks1 = dim1Size;
   }
@@ -71,7 +74,7 @@ static void splitThreadsAcrossDim01(int dim0Size, int dim1Size, int& threads0, i
     threads0 = dim0Size;
     blocks0 = 1;
     threads1 = targetNumThreads / dim0Size;
-    blocks1 = (dim1Size + threads1 - 1) / threads1;
+    blocks1 = 1 + (dim1Size - 1) / threads1;
   }
 }
 
@@ -238,818 +241,184 @@ void customCudaChannel0ExtractNHWC(const half* in, half* out, int n, int hw, int
 
 //--------------------------------------------------------------------------------------------------------------
 
-__global__
-void sumChannelsNCHWKernel(const float* in, float* out, int cSize, int xySize, float scaleSum)
-{
-  extern __shared__ float sumPoolNCHWShared[];
-  int xyId = threadIdx.x;
-  int xyBlockDim = blockDim.x;
-  int cId = threadIdx.y;
-  int cBlockDim = blockDim.y;
-  int cIdx = blockIdx.y * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-
-  int xycSize = xySize*cSize;
-  int sharedIdx = xyId + cId * xyBlockDim;
-
-  float acc = 0.0f;
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      acc += in[xyIdx + cIdx * xySize + nIdx * xycSize];
-      xyIdx += xyBlockDim;
-    }
-  }
-  //Store unconditionally (like the NHWC variants) so the reduction below never reads
-  //uninitialized shared memory in rows where cIdx >= cSize.
-  sumPoolNCHWShared[sharedIdx] = acc;
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumPoolNCHWShared[sharedIdx] += sumPoolNCHWShared[sharedIdx + s];
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize)
-    out[cIdx + nIdx * cSize] = sumPoolNCHWShared[sharedIdx] * scaleSum;
-}
-__global__
-void valueHeadPoolChannelsNCHWKernel(const float* in, float* out, int nSize, int cSize, int xySize, const float* maskSum)
-{
-  extern __shared__ float sumPoolNCHWShared[];
-  int xyId = threadIdx.x;
-  int xyBlockDim = blockDim.x;
-  int cId = threadIdx.y;
-  int cBlockDim = blockDim.y;
-  int cIdx = blockIdx.y * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-
-  int xycSize = xySize*cSize;
-  int sharedIdx = xyId + cId * xyBlockDim;
-
-  float acc = 0.0f;
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      acc += in[xyIdx + cIdx * xySize + nIdx * xycSize];
-      xyIdx += xyBlockDim;
-    }
-  }
-  sumPoolNCHWShared[sharedIdx] = acc;
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumPoolNCHWShared[sharedIdx] += sumPoolNCHWShared[sharedIdx + s];
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumPoolNCHWShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-    out[cIdx + nIdx * cSize*3] = mean;
-    out[cIdx + nIdx * cSize*3 + cSize] = mean * (sqrtdiv - 14.0f) * 0.1f;
-    out[cIdx + nIdx * cSize*3 + cSize*2] = mean * ((sqrtdiv - 14.0f) * (sqrtdiv - 14.0f) * 0.01f - 0.1f);
-  }
-}
-__global__
-void gPoolChannelsNCHWKernel(const float* in, float* out, int cSize, int xySize, const float* maskSum, int sharedMemElts)
-{
-  extern __shared__ float poolNCHWShared[];
-  float* sumShared = (float*)poolNCHWShared;
-  float* maxShared = (float*)poolNCHWShared + sharedMemElts;
-
-  int xyId = threadIdx.x;
-  int xyBlockDim = blockDim.x;
-  int cId = threadIdx.y;
-  int cBlockDim = blockDim.y;
-  int cIdx = blockIdx.y * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-
-  int xycSize = xySize*cSize;
-  int sharedIdx = xyId + cId * xyBlockDim;
-
-  if(cIdx < cSize) {
-    float accSum = 0.0f;
-    float accMax = -1.0f;
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = in[xyIdx + cIdx * xySize + nIdx * xycSize];
-      accSum += a;
-      accMax = fmaxf(accMax, a);
-      xyIdx += xyBlockDim;
-    }
-    sumShared[sharedIdx] = accSum;
-    maxShared[sharedIdx] = accMax;
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], maxShared[sharedIdx + s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = mean;
-    out[cIdx + nIdx * (cSize*3) + cSize] = mean * (sqrtdiv - 14.0f) * 0.1f;
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = maxShared[sharedIdx];
-  }
-}
-__global__
-void gPoolChannelsNCHWMaskKernel(const float* in, float* out, int cSize, int xySize, const float* mask, const float* maskSum, int sharedMemElts)
-{
-  extern __shared__ float poolNCHWShared[];
-  float* sumShared = (float*)poolNCHWShared;
-  float* maxShared = (float*)poolNCHWShared + sharedMemElts;
-
-  int xyId = threadIdx.x;
-  int xyBlockDim = blockDim.x;
-  int cId = threadIdx.y;
-  int cBlockDim = blockDim.y;
-  int cIdx = blockIdx.y * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-
-  int xycSize = xySize*cSize;
-  int sharedIdx = xyId + cId * xyBlockDim;
-
-  if(cIdx < cSize) {
-    float accSum = 0.0f;
-    float accMax = -1.0f;
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = in[xyIdx + cIdx * xySize + nIdx * xycSize];
-      accSum += a;
-      // Init to -1.0 above and + mask - 1.0 is because it will effectively make all padded space into -1.0
-      // which is lower than the lowest value that any current activation function will produce.
-      // so the max over all valid spaces will the same as the mask over all spaces including padding
-      // We're relying on all padded space being equal to 0 because this gpool only ever follows a BN+Activate with a mask.
-      accMax = fmaxf(accMax, a + (mask[xyIdx + nIdx * xySize] - 1.0f));
-      xyIdx += xyBlockDim;
-    }
-    sumShared[sharedIdx] = accSum;
-    maxShared[sharedIdx] = accMax;
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], maxShared[sharedIdx + s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = mean;
-    out[cIdx + nIdx * (cSize*3) + cSize] = mean * (sqrtdiv - 14.0f) * 0.1f;
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = maxShared[sharedIdx];
-  }
-}
-
-void customCudaPoolRowsSumNCHW(const float* in, float* out, int nSize, int cSize, int xySize, float scaleSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsSumNCHW: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsSumNCHW: cSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaPoolRowsSumNCHW");
-
-  //Use up as many threads as possible along the xy dimension.
-  int xyThreads = 1;
-  while(xyThreads < targetNumThreads && xyThreads < xySize/2)
-    xyThreads *= 2;
-
-  //Distribute the extra threads along the c dimension.
-  int cThreads = (targetNumThreads < xyThreads) ? 1 : (targetNumThreads / xyThreads);
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //We need one shared memory spot per thread
-  int sharedMemSize = sizeof(float) * cThreads * xyThreads;
-
-  dim3 grid(1,cBlocks,nSize);
-  dim3 threads(xyThreads,cThreads,1);
-  sumChannelsNCHWKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,cSize,xySize,scaleSum);
-}
-void customCudaValueHeadPoolNCHW(const float* in, float* out, int nSize, int cSize, int xySize, const float* maskSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaValueHeadPoolNCHW: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaValueHeadPoolNCHW: cSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaValueHeadPoolNCHW");
-
-  //Use up as many threads as possible along the xy dimension.
-  int xyThreads = 1;
-  while(xyThreads < targetNumThreads && xyThreads < xySize/2)
-    xyThreads *= 2;
-
-  //Distribute the extra threads along the c dimension.
-  int cThreads = (targetNumThreads < xyThreads) ? 1 : (targetNumThreads / xyThreads);
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //We need one shared memory spot per thread
-  int sharedMemSize = sizeof(float) * cThreads * xyThreads;
-
-  dim3 grid(1,cBlocks,nSize);
-  dim3 threads(xyThreads,cThreads,1);
-  valueHeadPoolChannelsNCHWKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,nSize,cSize,xySize,maskSum);
-}
-void customCudaPoolRowsGPoolNCHW(const float* in, float* out, int nSize, int cSize, int xySize, const float* mask, const float* maskSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNCHW: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNCHW: cSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaPoolRowsGPoolNCHW");
-
-  //Use up as many threads as possible along the xy dimension.
-  int xyThreads = 1;
-  while(xyThreads < targetNumThreads && xyThreads < xySize/2)
-    xyThreads *= 2;
-
-  //Distribute the extra threads along the c dimension.
-  int cThreads = (targetNumThreads < xyThreads) ? 1 : (targetNumThreads / xyThreads);
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //We need one shared memory spot per thread, and then we double it because we need both sum and max.
-  //We also make sure it's a power of two to address any alignment concerns.
-  int sharedMemElts = 128;
-  while(sharedMemElts < cThreads * xyThreads)
-    sharedMemElts *= 2;
-  int sharedMemSize = sizeof(float) * sharedMemElts * 2;
-
-  dim3 grid(1,cBlocks,nSize);
-  dim3 threads(xyThreads,cThreads,1);
-  if(mask != NULL)
-    gPoolChannelsNCHWMaskKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,cSize,xySize,mask,maskSum,sharedMemElts);
-  else
-    gPoolChannelsNCHWKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,cSize,xySize,maskSum,sharedMemElts);
-}
-
-//--------------------------------------------------------------------------------------------------------------
-
-__global__
-void gPoolChannelsNCHWHalfKernel(const half* in, half* out, int cSize, int xySize, const float* maskSum, int sharedMemElts)
-{
+// Float accumulation is used for both data types. A build without FP16
+// kernels still exports the half launchers, but never executes their bodies.
+__device__ __forceinline__ float loadAsFloat(const float& x) { return x; }
+__device__ __forceinline__ void storeFromFloat(float& dst, float x) { dst = x; }
 #ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float poolNCHWShared[];
-  float* sumShared = (float*)poolNCHWShared;
-  float* maxShared = (float*)poolNCHWShared + sharedMemElts;
+__device__ __forceinline__ float loadAsFloat(const half& x) { return __half2float(x); }
+__device__ __forceinline__ void storeFromFloat(half& dst, float x) { dst = __float2half(x); }
+#else
+__device__ __forceinline__ float loadAsFloat(const half&) { return 0.0f; }
+__device__ __forceinline__ void storeFromFloat(half&, float) {}
+#endif
 
-  int xyId = threadIdx.x;
-  int xyBlockDim = blockDim.x;
-  int cId = threadIdx.y;
-  int cBlockDim = blockDim.y;
-  int cIdx = blockIdx.y * cBlockDim + cId;
-  int nIdx = blockIdx.z;
+enum class PoolMode { Sum, ValueHead, Global };
 
-  int xycSize = xySize*cSize;
-  int sharedIdx = xyId + cId * xyBlockDim;
+template<PoolMode Mode, bool NHWC, bool Masked, class T>
+__global__ void poolChannels(
+  const T* in, T* out, int channels, int spatial, float scaleSum, const T* mask, const float* maskSum
+) {
+#ifndef KATAGO_GPU_SUPPORTS_FP16
+  if(std::is_same<T,half>::value)
+    return;
+#endif
+  extern __shared__ float poolScratch[];
+  float* sums = poolScratch;
+  float* maxima = poolScratch + blockDim.x * blockDim.y;
 
-  if(cIdx < cSize) {
-    float accSum = 0.0f;
-    float accMax = -1.0f;
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = __half2float(in[xyIdx + cIdx * xySize + nIdx * xycSize]);
-      accSum += a;
-      accMax = fmaxf(accMax, a);
-      xyIdx += xyBlockDim;
+  const int cId = NHWC ? threadIdx.x : threadIdx.y;
+  const int cThreads = NHWC ? blockDim.x : blockDim.y;
+  const int c = (NHWC ? blockIdx.x : blockIdx.y) * cThreads + cId;
+  const int xyId = NHWC ? threadIdx.y : threadIdx.x;
+  const int xyThreads = NHWC ? blockDim.y : blockDim.x;
+  const int n = blockIdx.z;
+  const int slot = threadIdx.x + blockDim.x * threadIdx.y;
+  const int stride = NHWC ? cThreads : 1;
+  float sum = 0.0f;
+  float maximum = -1.0f;
+
+  if(c < channels) {
+    for(int xy = xyId; xy < spatial; xy += xyThreads) {
+      const int i = NHWC ? (n*spatial + xy)*channels + c : (n*channels + c)*spatial + xy;
+      const float a = loadAsFloat(in[i]);
+      sum += a;
+      if(Mode == PoolMode::Global) {
+        // A masked BN+activation has already zeroed the padded positions.
+        // For the max only, lower them to -1, below the valid activations.
+        float b = Masked ? a + (loadAsFloat(mask[n*spatial+xy]) - 1.0f) : a;
+        maximum = fmaxf(maximum,b);
+      }
     }
-    sumShared[sharedIdx] = accSum;
-    maxShared[sharedIdx] = accMax;
   }
-  __syncthreads();
 
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], maxShared[sharedIdx + s]);
+  // Initialize even the inactive channels of a partial block before the
+  // first barrier. Preserve the per-layout tree and order of additions.
+  sums[slot] = sum;
+  if(Mode == PoolMode::Global)
+    maxima[slot] = maximum;
+  __syncthreads();
+  for(int step = xyThreads >> 1; step > 0; step >>= 1) {
+    if(xyId < step) {
+      const int other = slot + stride * step;
+      sums[slot] += sums[other];
+      if(Mode == PoolMode::Global)
+        maxima[slot] = fmaxf(maxima[slot],maxima[other]);
     }
     __syncthreads();
   }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
+  if(xyId != 0 || c >= channels)
+    return;
 
-    out[cIdx + nIdx * (cSize*3)] = __float2half(mean);
-    out[cIdx + nIdx * (cSize*3) + cSize] = __float2half(mean * (sqrtdiv - 14.0f) * 0.1f);
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = __float2half(maxShared[sharedIdx]);
+  if(Mode == PoolMode::Sum) {
+    storeFromFloat(out[c+n*channels],sums[slot]*scaleSum);
+    return;
   }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void gPoolChannelsNCHWHalfMaskKernel(const half* in, half* out, int cSize, int xySize, const half* mask, const float* maskSum, int sharedMemElts)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float poolNCHWShared[];
-  float* sumShared = (float*)poolNCHWShared;
-  float* maxShared = (float*)poolNCHWShared + sharedMemElts;
-
-  int xyId = threadIdx.x;
-  int xyBlockDim = blockDim.x;
-  int cId = threadIdx.y;
-  int cBlockDim = blockDim.y;
-  int cIdx = blockIdx.y * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-
-  int xycSize = xySize*cSize;
-  int sharedIdx = xyId + cId * xyBlockDim;
-
-  if(cIdx < cSize) {
-    float accSum = 0.0f;
-    float accMax = -1.0f;
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = __half2float(in[xyIdx + cIdx * xySize + nIdx * xycSize]);
-      accSum += a;
-      // Init to -1.0 above and + mask - 1.0 is because it will effectively make all padded space into -1.0
-      // which is lower than the lowest value that any current activation function will produce.
-      // so the max over all valid spaces will the same as the mask over all spaces including padding
-      accMax = fmaxf(accMax, a + (__half2float(mask[xyIdx + nIdx * xySize]) - 1.0f));
-      xyIdx += xyBlockDim;
-    }
-    sumShared[sharedIdx] = accSum;
-    maxShared[sharedIdx] = accMax;
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], maxShared[sharedIdx + s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = __float2half(mean);
-    out[cIdx + nIdx * (cSize*3) + cSize] = __float2half(mean * (sqrtdiv - 14.0f) * 0.1f);
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = __float2half(maxShared[sharedIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-void customCudaPoolRowsGPoolNCHW(const half* in, half* out, int nSize, int cSize, int xySize, const half* mask, const float* maskSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNCHW: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNCHW: cSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaPoolRowsGPoolNCHW");
-
-  //Use up as many threads as possible along the xy dimension.
-  int xyThreads = 1;
-  while(xyThreads < targetNumThreads && xyThreads < xySize/2)
-    xyThreads *= 2;
-
-  //Distribute the extra threads along the c dimension.
-  int cThreads = (targetNumThreads < xyThreads) ? 1 : (targetNumThreads / xyThreads);
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //We need one shared memory spot per thread, and then we double it because we need both sum and max.
-  //We also make sure it's a power of two to address any alignment concerns.
-  int sharedMemElts = 128;
-  while(sharedMemElts < cThreads * xyThreads)
-    sharedMemElts *= 2;
-  int sharedMemSize = sizeof(float) * sharedMemElts * 2;
-
-  dim3 grid(1,cBlocks,nSize);
-  dim3 threads(xyThreads,cThreads,1);
-  if(mask != NULL)
-    gPoolChannelsNCHWHalfMaskKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,cSize,xySize,mask,maskSum,sharedMemElts);
+  const float div = maskSum[n];
+  const float sqrtdiv = sqrt(div);
+  const float mean = sums[slot]/div;
+  const int i = c + n*channels*3;
+  storeFromFloat(out[i],mean);
+  storeFromFloat(out[i+channels],mean * (sqrtdiv - 14.0f) * 0.1f);
+  if(Mode == PoolMode::Global)
+    storeFromFloat(out[i+channels*2],maxima[slot]);
   else
-    gPoolChannelsNCHWHalfKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,cSize,xySize,maskSum,sharedMemElts);
+    storeFromFloat(out[i+channels*2],mean * ((sqrtdiv - 14.0f) * (sqrtdiv - 14.0f) * 0.01f - 0.1f));
 }
 
+template<PoolMode Mode, bool NHWC, class T>
+static void launchPool(
+  const char* name, const T* in, T* out, int n, int c, int s,
+  float scale, const T* mask, const float* maskSum, cudaStream_t stream
+) {
+  if(n <= 0 || c <= 0 || s <= 0)
+    throw std::runtime_error(std::string(name) + ": nonpositive dimension");
+  if(n > 65535)
+    throw std::runtime_error(std::string(name) + ": nSize too large");
+  if(c > 65535)
+    throw std::runtime_error(std::string(name) + ": cSize too large");
+  checkBufferIndexFitsInt(n,c,s,name);
+  if(Mode != PoolMode::Sum)
+    checkBufferIndexFitsInt(n,c,3,name);
 
-
-//--------------------------------------------------------------------------------------------------------------
-
-__global__
-void sumChannelsNHWCKernel(const float* in, float* out, int xySize, int cSize, float scaleSum)
-{
-  extern __shared__ float sumPoolNHWCShared[];
-  int cId = threadIdx.x;
-  int cBlockDim = blockDim.x;
-  int xyId = threadIdx.y;
-  int xyBlockDim = blockDim.y;
-
-  int cIdx = blockIdx.x * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-  int sharedIdx = cId + cBlockDim * xyId;
-  int xycSize = xySize*cSize;
-
-  sumPoolNHWCShared[sharedIdx] = 0;
-
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      sumPoolNHWCShared[sharedIdx] += in[cIdx + xyIdx * cSize + nIdx * xycSize];
-      xyIdx += xyBlockDim;
-    }
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumPoolNHWCShared[sharedIdx] += sumPoolNHWCShared[sharedIdx + cBlockDim * s];
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize)
-    out[cIdx + nIdx * cSize] = sumPoolNHWCShared[sharedIdx] * scaleSum;
-}
-__global__
-void valueHeadPoolChannelsNHWCKernel(const float* in, float* out, int nSize, int xySize, int cSize, const float* maskSum)
-{
-  extern __shared__ float sumPoolNHWCShared[];
-  int cId = threadIdx.x;
-  int cBlockDim = blockDim.x;
-  int xyId = threadIdx.y;
-  int xyBlockDim = blockDim.y;
-
-  int cIdx = blockIdx.x * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-  int sharedIdx = cId + cBlockDim * xyId;
-  int xycSize = xySize*cSize;
-
-  sumPoolNHWCShared[sharedIdx] = 0;
-
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      sumPoolNHWCShared[sharedIdx] += in[cIdx + xyIdx * cSize + nIdx * xycSize];
-      xyIdx += xyBlockDim;
-    }
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumPoolNHWCShared[sharedIdx] += sumPoolNHWCShared[sharedIdx + cBlockDim * s];
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumPoolNHWCShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-    out[cIdx + nIdx * cSize*3] = mean;
-    out[cIdx + nIdx * cSize*3 + cSize] = mean * (sqrtdiv - 14.0f) * 0.1f;
-    out[cIdx + nIdx * cSize*3 + cSize*2] = mean * ((sqrtdiv - 14.0f) * (sqrtdiv - 14.0f) * 0.01f - 0.1f);
-  }
-}
-__global__
-void gPoolChannelsNHWCKernel(const float* in, float* out, int xySize, int cSize, const float* maskSum, int sharedMemElts)
-{
-  extern __shared__ float poolNHWCShared[];
-  float* sumShared = (float*)poolNHWCShared;
-  float* maxShared = (float*)poolNHWCShared + sharedMemElts;
-
-  int cId = threadIdx.x;
-  int cBlockDim = blockDim.x;
-  int xyId = threadIdx.y;
-  int xyBlockDim = blockDim.y;
-
-  int cIdx = blockIdx.x * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-  int sharedIdx = cId + cBlockDim * xyId;
-  int xycSize = xySize*cSize;
-
-  sumShared[sharedIdx] = 0;
-  maxShared[sharedIdx] = -1.0f;
-
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = in[cIdx + xyIdx * cSize + nIdx * xycSize];
-      sumShared[sharedIdx] += a;
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], a);
-      xyIdx += xyBlockDim;
-    }
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + cBlockDim * s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx],maxShared[sharedIdx + cBlockDim * s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = mean;
-    out[cIdx + nIdx * (cSize*3) + cSize] = mean * (sqrtdiv - 14.0f) * 0.1f;
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = maxShared[sharedIdx];
-  }
-}
-__global__
-void gPoolChannelsNHWCMaskKernel(const float* in, float* out, int xySize, int cSize, const float* mask, const float* maskSum, int sharedMemElts)
-{
-  extern __shared__ float poolNHWCShared[];
-  float* sumShared = (float*)poolNHWCShared;
-  float* maxShared = (float*)poolNHWCShared + sharedMemElts;
-
-  int cId = threadIdx.x;
-  int cBlockDim = blockDim.x;
-  int xyId = threadIdx.y;
-  int xyBlockDim = blockDim.y;
-
-  int cIdx = blockIdx.x * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-  int sharedIdx = cId + cBlockDim * xyId;
-  int xycSize = xySize*cSize;
-
-  sumShared[sharedIdx] = 0;
-  maxShared[sharedIdx] = -1.0f;
-
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = in[cIdx + xyIdx * cSize + nIdx * xycSize];
-      sumShared[sharedIdx] += a;
-      // Init to -1.0 above and + mask - 1.0 is because it will effectively make all padded space into -1.0
-      // which is lower than the lowest value that any current activation function will produce.
-      // so the max over all valid spaces will the same as the mask over all spaces including padding
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], a + (mask[xyIdx + nIdx * xySize] - 1.0f));
-      xyIdx += xyBlockDim;
-    }
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + cBlockDim * s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx],maxShared[sharedIdx + cBlockDim * s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = mean;
-    out[cIdx + nIdx * (cSize*3) + cSize] = mean * (sqrtdiv - 14.0f) * 0.1f;
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = maxShared[sharedIdx];
-  }
-}
-
-
-void customCudaPoolRowsSumNHWC(const float* in, float* out, int nSize, int xySize, int cSize, float scaleSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsSumNHWC: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsSumNHWC: cSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaPoolRowsSumNHWC");
-
-  //Use up to two warps worth of threads along the channel dimension, which is the
-  //most compact
-  int cThreads = 1;
-  while(cThreads < 64 && cThreads < cSize/2)
-    cThreads *= 2;
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //Distribute the extra threads to perform parallel reduction along the xy dimension.
-  int xyThreads = (targetNumThreads < cThreads) ? 1 : (targetNumThreads / cThreads);
-
-  //We need one shared memory spot per thread
-  int sharedMemSize = sizeof(float) * cThreads * xyThreads;
-
-  dim3 grid(cBlocks,1,nSize);
-  dim3 threads(cThreads,xyThreads,1);
-  sumChannelsNHWCKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,xySize,cSize,scaleSum);
-}
-
-void customCudaValueHeadPoolNHWC(const float* in, float* out, int nSize, int xySize, int cSize, const float* maskSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaValueHeadPoolNHWC: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaValueHeadPoolNHWC: cSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaValueHeadPoolNHWC");
-
-  //Use up to two warps worth of threads along the channel dimension, which is the
-  //most compact
-  int cThreads = 1;
-  while(cThreads < 64 && cThreads < cSize/2)
-    cThreads *= 2;
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //Distribute the extra threads to perform parallel reduction along the xy dimension.
-  int xyThreads = (targetNumThreads < cThreads) ? 1 : (targetNumThreads / cThreads);
-
-  //We need one shared memory spot per thread
-  int sharedMemSize = sizeof(float) * cThreads * xyThreads;
-
-  dim3 grid(cBlocks,1,nSize);
-  dim3 threads(cThreads,xyThreads,1);
-  valueHeadPoolChannelsNHWCKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,nSize,xySize,cSize,maskSum);
-}
-
-void customCudaPoolRowsGPoolNHWC(const float* in, float* out, int nSize, int xySize, int cSize, const float* mask, const float* maskSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNHWC: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNHWC: cSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaPoolRowsGPoolNHWC");
-
-  //Use up to two warps worth of threads along the channel dimension, which is the
-  //most compact
-  int cThreads = 1;
-  while(cThreads < 64 && cThreads < cSize/2)
-    cThreads *= 2;
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //Distribute the extra threads to perform parallel reduction along the xy dimension.
-  int xyThreads = (targetNumThreads < cThreads) ? 1 : (targetNumThreads / cThreads);
-
-  //We need one shared memory spot per thread, and then we double it because we need both sum and max.
-  //We also make sure it's a power of two to address any alignment concerns.
-  int sharedMemElts = 128;
-  while(sharedMemElts < cThreads * xyThreads)
-    sharedMemElts *= 2;
-  int sharedMemSize = sizeof(float) * sharedMemElts * 2;
-
-  dim3 grid(cBlocks,1,nSize);
-  dim3 threads(cThreads,xyThreads,1);
-  if(mask != NULL)
-    gPoolChannelsNHWCMaskKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,xySize,cSize,mask,maskSum,sharedMemElts);
+  // Use the contiguous dimension first. In NHWC use up to 64 threads for
+  // channels. In NCHW use up to a full block for the spatial dimension.
+  int contiguous = 1;
+  const int limit = NHWC ? 64 : targetNumThreads;
+  const int size = NHWC ? c : s;
+  while(contiguous < limit && contiguous < size/2)
+    contiguous *= 2;
+  const int other = targetNumThreads / contiguous;
+  const int cThreads = NHWC ? contiguous : other;
+  const int cBlocks = 1 + (c-1)/cThreads;
+  const dim3 blocks(NHWC ? cBlocks : 1,NHWC ? 1 : cBlocks,n);
+  const dim3 threads(contiguous,other);
+  const size_t bytes = sizeof(float) * contiguous * other * (Mode == PoolMode::Global ? 2 : 1);
+  if(Mode == PoolMode::Global && mask != nullptr)
+    poolChannels<Mode,NHWC,true><<<blocks,threads,bytes,stream>>>(in,out,c,s,scale,mask,maskSum);
   else
-    gPoolChannelsNHWCKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,xySize,cSize,maskSum,sharedMemElts);
+    poolChannels<Mode,NHWC,false><<<blocks,threads,bytes,stream>>>(in,out,c,s,scale,mask,maskSum);
 }
 
-//--------------------------------------------------------------------------------------------------------------
 
-__global__
-void gPoolChannelsNHWCHalfKernel(const half* in, half* out, int xySize, int cSize, const float* maskSum, int sharedMemElts)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float poolNHWCShared[];
-  float* sumShared = (float*)poolNHWCShared;
-  float* maxShared = (float*)poolNHWCShared + sharedMemElts;
-
-  int cId = threadIdx.x;
-  int cBlockDim = blockDim.x;
-  int xyId = threadIdx.y;
-  int xyBlockDim = blockDim.y;
-
-  int cIdx = blockIdx.x * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-  int sharedIdx = cId + cBlockDim * xyId;
-  int xycSize = xySize*cSize;
-
-  sumShared[sharedIdx] = 0;
-  maxShared[sharedIdx] = -1.0f;
-
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = __half2float(in[cIdx + xyIdx * cSize + nIdx * xycSize]);
-      sumShared[sharedIdx] += a;
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], a);
-      xyIdx += xyBlockDim;
-    }
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + cBlockDim * s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx],maxShared[sharedIdx + cBlockDim * s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = __float2half(mean);
-    out[cIdx + nIdx * (cSize*3) + cSize] = __float2half(mean * (sqrtdiv - 14.0f) * 0.1f);
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = __float2half(maxShared[sharedIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void gPoolChannelsNHWCHalfMaskKernel(const half* in, half* out, int xySize, int cSize, const half* mask, const float* maskSum, int sharedMemElts)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float poolNHWCShared[];
-  float* sumShared = (float*)poolNHWCShared;
-  float* maxShared = (float*)poolNHWCShared + sharedMemElts;
-
-  int cId = threadIdx.x;
-  int cBlockDim = blockDim.x;
-  int xyId = threadIdx.y;
-  int xyBlockDim = blockDim.y;
-
-  int cIdx = blockIdx.x * cBlockDim + cId;
-  int nIdx = blockIdx.z;
-  int sharedIdx = cId + cBlockDim * xyId;
-  int xycSize = xySize*cSize;
-
-  sumShared[sharedIdx] = 0;
-  maxShared[sharedIdx] = -1.0f;
-
-  if(cIdx < cSize) {
-    int xyIdx = xyId;
-    while(xyIdx < xySize) {
-      float a = __half2float(in[cIdx + xyIdx * cSize + nIdx * xycSize]);
-      sumShared[sharedIdx] += a;
-      // Init to -1.0 above and + mask - 1.0 is because it will effectively make all padded space into -1.0
-      // which is lower than the lowest value that any current activation function will produce.
-      // so the max over all valid spaces will the same as the mask over all spaces including padding
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx], a + (__half2float(mask[xyIdx + nIdx * xySize]) - 1.0f));
-      xyIdx += xyBlockDim;
-    }
-  }
-  __syncthreads();
-
-  for(int s = xyBlockDim>>1; s > 0; s >>= 1) {
-    if(xyId < s) {
-      sumShared[sharedIdx] += sumShared[sharedIdx + cBlockDim * s];
-      maxShared[sharedIdx] = fmaxf(maxShared[sharedIdx],maxShared[sharedIdx + cBlockDim * s]);
-    }
-    __syncthreads();
-  }
-  if(xyId == 0 && cIdx < cSize) {
-    float sum = sumShared[sharedIdx];
-    float div = maskSum[nIdx];
-    float sqrtdiv = sqrt(div);
-    float mean = sum/div;
-
-    out[cIdx + nIdx * (cSize*3)] = __float2half(mean);
-    out[cIdx + nIdx * (cSize*3) + cSize] = __float2half(mean * (sqrtdiv - 14.0f) * 0.1f);
-    out[cIdx + nIdx * (cSize*3) + cSize*2] = __float2half(maxShared[sharedIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
+void customCudaPoolRowsSumNCHW(
+  const float* in, float* out, int nSize, int cSize, int xySize, float scaleSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::Sum,false,float>(
+    "customCudaPoolRowsSumNCHW",in,out,nSize,cSize,xySize,scaleSum,nullptr,nullptr,stream);
 }
 
-void customCudaPoolRowsGPoolNHWC(const half* in, half* out, int nSize, int xySize, int cSize, const half* mask, const float* maskSum, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNHWC: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaPoolRowsGPoolNHWC: cSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaPoolRowsGPoolNHWC");
-
-  //Use up to two warps worth of threads along the channel dimension, which is the
-  //most compact
-  int cThreads = 1;
-  while(cThreads < 64 && cThreads < cSize/2)
-    cThreads *= 2;
-  int cBlocks = (cSize + cThreads - 1) / cThreads;
-
-  //Distribute the extra threads to perform parallel reduction along the xy dimension.
-  int xyThreads = (targetNumThreads < cThreads) ? 1 : (targetNumThreads / cThreads);
-
-  //We need one shared memory spot per thread, and then we double it because we need both sum and max.
-  //We also make sure it's a power of two to address any alignment concerns.
-  int sharedMemElts = 128;
-  while(sharedMemElts < cThreads * xyThreads)
-    sharedMemElts *= 2;
-  int sharedMemSize = sizeof(float) * sharedMemElts * 2;
-
-  dim3 grid(cBlocks,1,nSize);
-  dim3 threads(cThreads,xyThreads,1);
-  if(mask != NULL)
-    gPoolChannelsNHWCHalfMaskKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,xySize,cSize,mask,maskSum,sharedMemElts);
-  else
-    gPoolChannelsNHWCHalfKernel<<<grid,threads,sharedMemSize,stream>>>(in,out,xySize,cSize,maskSum,sharedMemElts);
+void customCudaValueHeadPoolNCHW(
+  const float* in, float* out, int nSize, int cSize, int xySize,
+  const float* maskSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::ValueHead,false,float>(
+    "customCudaValueHeadPoolNCHW",in,out,nSize,cSize,xySize,1.0f,nullptr,maskSum,stream);
 }
 
+void customCudaPoolRowsGPoolNCHW(
+  const float* in, float* out, int nSize, int cSize, int xySize,
+  const float* mask, const float* maskSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::Global,false,float>(
+    "customCudaPoolRowsGPoolNCHW",in,out,nSize,cSize,xySize,1.0f,mask,maskSum,stream);
+}
+
+void customCudaPoolRowsGPoolNCHW(
+  const half* in, half* out, int nSize, int cSize, int xySize,
+  const half* mask, const float* maskSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::Global,false,half>(
+    "customCudaPoolRowsGPoolNCHW",in,out,nSize,cSize,xySize,1.0f,mask,maskSum,stream);
+}
+
+void customCudaPoolRowsSumNHWC(
+  const float* in, float* out, int nSize, int xySize, int cSize, float scaleSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::Sum,true,float>(
+    "customCudaPoolRowsSumNHWC",in,out,nSize,cSize,xySize,scaleSum,nullptr,nullptr,stream);
+}
+
+void customCudaValueHeadPoolNHWC(
+  const float* in, float* out, int nSize, int xySize, int cSize, const float* maskSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::ValueHead,true,float>(
+    "customCudaValueHeadPoolNHWC",in,out,nSize,cSize,xySize,1.0f,nullptr,maskSum,stream);
+}
+
+void customCudaPoolRowsGPoolNHWC(
+  const float* in, float* out, int nSize, int xySize, int cSize, const float* mask, const float* maskSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::Global,true,float>(
+    "customCudaPoolRowsGPoolNHWC",in,out,nSize,cSize,xySize,1.0f,mask,maskSum,stream);
+}
+
+void customCudaPoolRowsGPoolNHWC(
+  const half* in, half* out, int nSize, int xySize, int cSize, const half* mask, const float* maskSum, cudaStream_t stream
+) {
+  launchPool<PoolMode::Global,true,half>(
+    "customCudaPoolRowsGPoolNHWC",in,out,nSize,cSize,xySize,1.0f,mask,maskSum,stream);
+}
 
 //--------------------------------------------------------------------------------------------------------------
 
@@ -1203,950 +572,180 @@ bool customCudaFp16KernelsCompiled() {
 //--------------------------------------------------------------------------------------------------------------
 
 
-__global__
-void addCBiasInplaceNCKernel(float *buf, const float* biases, int nSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    buf[idx] = buf[idx] + biases[cIdx];
+// Specialize activation, layout and masking at launch time. Keep the exact
+// float and half operation order, including where the mask is applied.
+template<class Launch>
+static void dispatchBiasActivation(int activation, const char* name, Launch launch) {
+  switch(activation) {
+    case ACTIVATION_IDENTITY: return launch(std::integral_constant<int,ACTIVATION_IDENTITY>{});
+    case ACTIVATION_RELU: return launch(std::integral_constant<int,ACTIVATION_RELU>{});
+    case ACTIVATION_MISH: return launch(std::integral_constant<int,ACTIVATION_MISH>{});
+    case ACTIVATION_MISH_SCALE8: return launch(std::integral_constant<int,ACTIVATION_MISH_SCALE8>{});
+    case ACTIVATION_SILU: return launch(std::integral_constant<int,ACTIVATION_SILU>{});
+    default: throw std::runtime_error(std::string(name) + ": unsupported activation");
   }
-}
-__global__
-void addCBiasInplaceNCHalfKernel(half *buf, const half* biases, int nSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    buf[idx] = __hadd(buf[idx],biases[cIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
 }
 
-__global__
-void addCBiasInplaceNCKernelRelu(float *buf, const float* biases, int nSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    buf[idx] = fmaxf(buf[idx] + biases[cIdx],0.0f);
-  }
+template<int Activation>
+__device__ __forceinline__ float applyActivationFloat(float x) {
+  if(Activation == ACTIVATION_RELU)
+    return fmaxf(x,0.0f);
+  if(Activation == ACTIVATION_MISH)
+    return mishf(x);
+  if(Activation == ACTIVATION_MISH_SCALE8)
+    return mishf_scale8(x);
+  if(Activation == ACTIVATION_SILU)
+    return siluf(x);
+  return x;
 }
-__global__
-void addCBiasInplaceNCHalfKernelRelu(half *buf, const half* biases, int nSize, int cSize)
-{
+
 #ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
+template<int ACTIVATION>
+__device__ __forceinline__ half applyActivationHalf(half a) {
+  if(ACTIVATION == ACTIVATION_RELU) {
     const half halfzero = __float2half(0.0f);
-    half a = __hadd(buf[idx],biases[cIdx]);
-    buf[idx] = __hgt(a,halfzero) ? a : halfzero;
+    return __hgt(a,halfzero) ? a : halfzero;
   }
-#else
-  //Do nothing, FP16 not supported
+  else if(ACTIVATION == ACTIVATION_MISH)
+    return mishh(a);
+  else if(ACTIVATION == ACTIVATION_MISH_SCALE8)
+    return mishh_scale8(a);
+  else if(ACTIVATION == ACTIVATION_SILU)
+    return siluh(a);
+  else
+    return a;
+}
+#endif
+
+template<int Activation>
+__device__ __forceinline__ void addBiasAt(float& dst, const float& bias) {
+  dst = applyActivationFloat<Activation>(dst + bias);
+}
+template<int Activation>
+__device__ __forceinline__ void addBiasAt(half& dst, const half& bias) {
+#ifdef KATAGO_GPU_SUPPORTS_FP16
+  dst = applyActivationHalf<Activation>(__hadd(dst,bias));
 #endif
 }
 
-__global__
-void addCBiasInplaceNCKernelMish(float *buf, const float* biases, int nSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    buf[idx] = mishf(buf[idx] + biases[cIdx]);
-  }
-}
-__global__
-void addCBiasInplaceNCHalfKernelMish(half *buf, const half* biases, int nSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    half a = __hadd(buf[idx],biases[cIdx]);
-    buf[idx] = mishh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void addCBiasInplaceNCKernelMishScale8(float *buf, const float* biases, int nSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    buf[idx] = mishf_scale8(buf[idx] + biases[cIdx]);
-  }
-}
-__global__
-void addCBiasInplaceNCHalfKernelMishScale8(half *buf, const half* biases, int nSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    half a = __hadd(buf[idx],biases[cIdx]);
-    buf[idx] = mishh_scale8(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void addCBiasInplaceNCKernelSilu(float *buf, const float* biases, int nSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    buf[idx] = siluf(buf[idx] + biases[cIdx]);
-  }
-}
-__global__
-void addCBiasInplaceNCHalfKernelSilu(half *buf, const half* biases, int nSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int nIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  if(cIdx < cSize && nIdx < nSize) {
-    int idx = nIdx * cSize + cIdx;
-    half a = __hadd(buf[idx],biases[cIdx]);
-    buf[idx] = siluh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
+template<int Activation, class T>
+__global__ void addChannelBiasNC(T* buf, const T* biases, int nSize, int cSize) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int n = blockIdx.y * blockDim.y + threadIdx.y;
+  if(c < cSize && n < nSize)
+    addBiasAt<Activation>(buf[n*cSize+c],biases[c]);
 }
 
-static void sharedAddCBiasInplaceNC(void* buf, const void* biases, int nSize, int cSize, bool isHalf, int activation, cudaStream_t stream) {
-  int cThreads;
-  int cBlocks;
-  int nThreads;
-  int nBlocks;
-  splitThreadsAcrossDim01(cSize, nSize, cThreads, cBlocks, nThreads, nBlocks);
-
-  if(nBlocks > 65535)
+template<class T>
+static void addBiasNC(T* buf, const T* biases, int n, int c, int activation, cudaStream_t stream) {
+  int ct, cb, nt, nb;
+  splitThreadsAcrossDim01(c,n,ct,cb,nt,nb);
+  if(nb > 65535)
     throw std::runtime_error("customCudaAddCBiasInplaceNC: nSize too large given cSize");
-
-  dim3 grid(cBlocks,nBlocks,1);
-  dim3 threads(cThreads,nThreads,1);
-
-  if(activation == ACTIVATION_IDENTITY) {
-    if(isHalf)
-      addCBiasInplaceNCHalfKernel<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,nSize,cSize);
-    else
-      addCBiasInplaceNCKernel<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,nSize,cSize);
-  }
-  else if(activation == ACTIVATION_RELU) {
-    if(isHalf)
-      addCBiasInplaceNCHalfKernelRelu<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,nSize,cSize);
-    else
-      addCBiasInplaceNCKernelRelu<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,nSize,cSize);
-  }
-  else if(activation == ACTIVATION_MISH) {
-    if(isHalf)
-      addCBiasInplaceNCHalfKernelMish<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,nSize,cSize);
-    else
-      addCBiasInplaceNCKernelMish<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,nSize,cSize);
-  }
-  else if(activation == ACTIVATION_SILU) {
-    if(isHalf)
-      addCBiasInplaceNCHalfKernelSilu<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,nSize,cSize);
-    else
-      addCBiasInplaceNCKernelSilu<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,nSize,cSize);
-  }
-  else if(activation == ACTIVATION_MISH_SCALE8) {
-    if(isHalf)
-      addCBiasInplaceNCHalfKernelMishScale8<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,nSize,cSize);
-    else
-      addCBiasInplaceNCKernelMishScale8<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,nSize,cSize);
-  }
-  else {
-    throw std::runtime_error("customCudaAddCBiasInplaceNC: unsupported activation");
-  }
+  checkBufferIndexFitsInt(n,c,1,"customCudaAddCBiasInplaceNC");
+  dispatchBiasActivation(activation,"customCudaAddCBiasInplaceNC",[&](auto tag) {
+    addChannelBiasNC<decltype(tag)::value><<<dim3(cb,nb),dim3(ct,nt),0,stream>>>(buf,biases,n,c);
+  });
 }
 
-void customCudaAddCBiasInplaceNC(float* buf, const float* biases, int nSize, int cSize, int activation, cudaStream_t stream) {
-  sharedAddCBiasInplaceNC(buf,biases,nSize,cSize,false,activation,stream);
+void customCudaAddCBiasInplaceNC(float* buf, const float* biases, int n, int c, int activation, cudaStream_t stream) {
+  addBiasNC(buf,biases,n,c,activation,stream);
 }
-void customCudaAddCBiasInplaceNC(half* buf, const half* biases, int nSize, int cSize, int activation, cudaStream_t stream) {
-  sharedAddCBiasInplaceNC(buf,biases,nSize,cSize,true,activation,stream);
+void customCudaAddCBiasInplaceNC(half* buf, const half* biases, int n, int c, int activation, cudaStream_t stream) {
+  addBiasNC(buf,biases,n,c,activation,stream);
 }
 
-//--------------------------------------------------------------------------------------------------------------
-
-__global__
-void addNCBiasInplaceNCHWKernel(float *buf, const float* biases, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int ncIdx = nIdx * cSize + cIdx;
-    int idx = ncIdx * sSize + sIdx;
-    buf[idx] = buf[idx] + biases[ncIdx];
+// X always walks the contiguous dimension. Keep the original block geometry
+// and bounds checks for each layout.
+struct BiasGrid {
+  dim3 blocks;
+  dim3 threads;
+  BiasGrid(bool nhwc, int n, int c, int s, const char* name) {
+    const int x = nhwc ? c : s;
+    const int y = nhwc ? s : c;
+    if(n <= 0 || c <= 0 || s <= 0)
+      throw std::runtime_error(std::string(name) + ": nonpositive dimension");
+    if(n > 65535)
+      throw std::runtime_error(std::string(name) + ": nSize too large");
+    if(y > 65535)
+      throw std::runtime_error(std::string(name) + (nhwc ? ": xySize too large" : ": cSize too large"));
+    checkBufferIndexFitsInt(n,y,x,name);
+    int tx, bx, ty, by;
+    splitThreadsAcrossDim01(x,y,tx,bx,ty,by);
+    blocks = dim3(bx,by,n);
+    threads = dim3(tx,ty);
   }
+};
+
+template<bool NHWC>
+__device__ __forceinline__ int biasOffset(int n, int c, int s, int channels, int spatial) {
+  return NHWC ? (n*spatial+s)*channels+c : (n*channels+c)*spatial+s;
 }
-__global__
-void addNCBiasInplaceNCHWHalfKernel(half *buf, const half* biases, int cSize, int sSize)
-{
+
+template<bool NHWC, class T>
+__global__ void addSpatialBias(T* buf, const T* biases, int channels, int spatial) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  const int c = NHWC ? x : y;
+  const int s = NHWC ? y : x;
+  const int n = blockIdx.z;
+  if(c < channels && s < spatial)
+    addBiasAt<ACTIVATION_IDENTITY>(buf[biasOffset<NHWC>(n,c,s,channels,spatial)],biases[n*channels+c]);
+}
+
+template<bool NHWC, class T>
+static void addNCBias(T* buf, const T* biases, int n, int c, int s, cudaStream_t stream) {
+  const BiasGrid grid(NHWC,n,c,s,NHWC ? "customCudaAddNCBiasInplaceNHWC" : "customCudaAddNCBiasInplaceNCHW");
+  addSpatialBias<NHWC><<<grid.blocks,grid.threads,0,stream>>>(buf,biases,c,s);
+}
+
+void customCudaAddNCBiasInplaceNCHW(float* buf, const float* biases, int n, int c, int s, cudaStream_t stream) {
+  addNCBias<false>(buf,biases,n,c,s,stream);
+}
+void customCudaAddNCBiasInplaceNCHW(half* buf, const half* biases, int n, int c, int s, cudaStream_t stream) {
+  addNCBias<false>(buf,biases,n,c,s,stream);
+}
+void customCudaAddNCBiasInplaceNHWC(float* buf, const float* biases, int n, int s, int c, cudaStream_t stream) {
+  addNCBias<true>(buf,biases,n,c,s,stream);
+}
+void customCudaAddNCBiasInplaceNHWC(half* buf, const half* biases, int n, int s, int c, cudaStream_t stream) {
+  addNCBias<true>(buf,biases,n,c,s,stream);
+}
+
+template<int Activation, bool Masked>
+__device__ __forceinline__ void scaleBiasAt(
+  float& dst, const float& x, const float& scale, const float& bias, const float* mask, int m
+) {
+  const float activated = applyActivationFloat<Activation>(x*scale + bias);
+  dst = Masked ? activated * mask[m] : activated;
+}
+
+template<int Activation, bool Masked>
+__device__ __forceinline__ void scaleBiasAt(
+  half& dst, const half& x, const half& scale, const half& bias, const half* mask, int m
+) {
 #ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int ncIdx = nIdx * cSize + cIdx;
-    int idx = ncIdx * sSize + sIdx;
-    buf[idx] = __hadd(buf[idx],biases[ncIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
+  // FP16 masks the fused result BEFORE the activation, unlike FP32.
+  const half a = __hfma(x,scale,bias);
+  dst = applyActivationHalf<Activation>(Masked ? __hmul(a,mask[m]) : a);
 #endif
 }
 
-static void sharedAddNCBiasInplaceNCHW(void *buf, const void* biases, int nSize, int cSize, int xySize, bool isHalf, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaAddNCBiasInplaceNCHW: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaAddNCBiasInplaceNCHW: cSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaAddNCBiasInplaceNCHW");
-
-  int sSize = xySize;
-  int sThreads;
-  int sBlocks;
-  int cThreads;
-  int cBlocks;
-  splitThreadsAcrossDim01(sSize, cSize, sThreads, sBlocks, cThreads, cBlocks);
-
-  dim3 grid(sBlocks,cBlocks,nSize);
-  dim3 threads(sThreads,cThreads,1);
-  if(isHalf)
-    addNCBiasInplaceNCHWHalfKernel<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,cSize,sSize);
-  else
-    addNCBiasInplaceNCHWKernel<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,cSize,sSize);
-}
-
-void customCudaAddNCBiasInplaceNCHW(float *buf, const float* biases, int nSize, int cSize, int xySize, cudaStream_t stream) {
-  sharedAddNCBiasInplaceNCHW(buf,biases,nSize,cSize,xySize,false,stream);
-}
-void customCudaAddNCBiasInplaceNCHW(half *buf, const half* biases, int nSize, int cSize, int xySize, cudaStream_t stream) {
-  sharedAddNCBiasInplaceNCHW(buf,biases,nSize,cSize,xySize,true,stream);
-}
-
-//--------------------------------------------------------------------------------------------------------------
-
-__global__
-void addNCBiasInplaceNHWCKernel(float *buf, const float* biases, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int ncIdx = nIdx * cSize + cIdx;
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    buf[idx] = buf[idx] + biases[ncIdx];
-  }
-}
-__global__
-void addNCBiasInplaceNHWCHalfKernel(half *buf, const half* biases, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int ncIdx = nIdx * cSize + cIdx;
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    buf[idx] = __hadd(buf[idx],biases[ncIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-static void sharedAddNCBiasInplaceNHWC(void *buf, const void* biases, int nSize, int xySize, int cSize, bool isHalf, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaAddNCBiasInplaceNHWC: nSize too large");
-  if(xySize > 65535)
-    throw std::runtime_error("customCudaAddNCBiasInplaceNHWC: xySize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaAddNCBiasInplaceNHWC");
-
-  int sSize = xySize;
-  int cThreads;
-  int cBlocks;
-  int sThreads;
-  int sBlocks;
-  splitThreadsAcrossDim01(cSize, sSize, cThreads, cBlocks, sThreads, sBlocks);
-
-  dim3 grid(cBlocks,sBlocks,nSize);
-  dim3 threads(cThreads,sThreads,1);
-  if(isHalf)
-    addNCBiasInplaceNHWCHalfKernel<<<grid,threads,0,stream>>>((half*)buf,(const half*)biases,sSize,cSize);
-  else
-    addNCBiasInplaceNHWCKernel<<<grid,threads,0,stream>>>((float*)buf,(const float*)biases,sSize,cSize);
-}
-
-void customCudaAddNCBiasInplaceNHWC(float *buf, const float* biases, int nSize, int xySize, int cSize, cudaStream_t stream) {
-  sharedAddNCBiasInplaceNHWC(buf,biases,nSize,xySize,cSize,false,stream);
-}
-void customCudaAddNCBiasInplaceNHWC(half *buf, const half* biases, int nSize, int xySize, int cSize, cudaStream_t stream) {
-  sharedAddNCBiasInplaceNHWC(buf,biases,nSize,xySize,cSize,true,stream);
-}
-
-//--------------------------------------------------------------------------------------------------------------
-
-__global__
-void applyCScaleBiasNCHWKernel(const float *in, float* out, const float* scale, const float* biases, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = in[idx] * scale[cIdx] + biases[cIdx];
-  }
-}
-__global__
-void applyCScaleBiasNCHWReluKernel(const float *in, float* out, const float* scale, const float* biases, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = fmaxf(in[idx] * scale[cIdx] + biases[cIdx],0.0f);
-  }
-}
-__global__
-void applyCScaleBiasNCHWMishKernel(const float *in, float* out, const float* scale, const float* biases, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = mishf(in[idx] * scale[cIdx] + biases[cIdx]);
-  }
-}
-__global__
-void applyCScaleBiasNCHWMishScale8Kernel(const float *in, float* out, const float* scale, const float* biases, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = mishf_scale8(in[idx] * scale[cIdx] + biases[cIdx]);
-  }
-}
-__global__
-void applyCScaleBiasNCHWSiluKernel(const float *in, float* out, const float* scale, const float* biases, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = siluf(in[idx] * scale[cIdx] + biases[cIdx]);
-  }
-}
-__global__
-void applyCScaleBiasNCHWMaskKernel(const float *in, float* out, const float* scale, const float* biases, const float* mask, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = (in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNCHWReluMaskKernel(const float *in, float* out, const float* scale, const float* biases, const float* mask, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = fmaxf(in[idx] * scale[cIdx] + biases[cIdx],0.0f) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNCHWMishMaskKernel(const float *in, float* out, const float* scale, const float* biases, const float* mask, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = mishf(in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNCHWMishScale8MaskKernel(const float *in, float* out, const float* scale, const float* biases, const float* mask, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = mishf_scale8(in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNCHWSiluMaskKernel(const float *in, float* out, const float* scale, const float* biases, const float* mask, int cSize, int sSize)
-{
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = siluf(in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNCHWHalfKernel(const half *in, half* out, const half* scale, const half* biases, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWReluHalfKernel(const half *in, half* out, const half* scale, const half* biases, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    const half halfzero = __float2half(0.0f);
-    out[idx] = __hgt(a,halfzero) ? a : halfzero;
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWMishHalfKernel(const half *in, half* out, const half* scale, const half* biases, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    out[idx] = mishh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWMishScale8HalfKernel(const half *in, half* out, const half* scale, const half* biases, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    out[idx] = mishh_scale8(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWSiluHalfKernel(const half *in, half* out, const half* scale, const half* biases, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    out[idx] = siluh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWMaskHalfKernel(const half *in, half* out, const half* scale, const half* biases, const half* mask, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    out[idx] = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWReluMaskHalfKernel(const half *in, half* out, const half* scale, const half* biases, const half* mask, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    const half halfzero = __float2half(0.0f);
-    out[idx] = __hgt(a,halfzero) ? a : halfzero;
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWMishMaskHalfKernel(const half *in, half* out, const half* scale, const half* biases, const half* mask, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    out[idx] = mishh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWMishScale8MaskHalfKernel(const half *in, half* out, const half* scale, const half* biases, const half* mask, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    out[idx] = mishh_scale8(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNCHWSiluMaskHalfKernel(const half *in, half* out, const half* scale, const half* biases, const half* mask, int cSize, int sSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int sIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * cSize + cIdx) * sSize + sIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    out[idx] = siluh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-static void sharedApplyCScaleBiasNCHW(const void* in, void* out, const void* scale, const void* biases, const void* mask, int nSize, int cSize, int xySize, bool isHalf, int activation, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaApplyCScaleBiasNCHW: nSize too large");
-  if(cSize > 65535)
-    throw std::runtime_error("customCudaApplyCScaleBiasNCHW: cSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaApplyCScaleBiasNCHW");
-
-  int sSize = xySize;
-  int sThreads;
-  int sBlocks;
-  int cThreads;
-  int cBlocks;
-  splitThreadsAcrossDim01(sSize, cSize, sThreads, sBlocks, cThreads, cBlocks);
-
-  dim3 grid(sBlocks,cBlocks,nSize);
-  dim3 threads(sThreads,cThreads,1);
-  if(mask == NULL) {
-    if(activation == ACTIVATION_IDENTITY) {
-      if(isHalf)
-        applyCScaleBiasNCHWHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,cSize,sSize);
-      else
-        applyCScaleBiasNCHWKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_RELU) {
-      if(isHalf)
-        applyCScaleBiasNCHWReluHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,cSize,sSize);
-      else
-        applyCScaleBiasNCHWReluKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_MISH) {
-      if(isHalf)
-        applyCScaleBiasNCHWMishHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,cSize,sSize);
-      else
-        applyCScaleBiasNCHWMishKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_SILU) {
-      if(isHalf)
-        applyCScaleBiasNCHWSiluHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,cSize,sSize);
-      else
-        applyCScaleBiasNCHWSiluKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_MISH_SCALE8) {
-      if(isHalf)
-        applyCScaleBiasNCHWMishScale8HalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,cSize,sSize);
-      else
-        applyCScaleBiasNCHWMishScale8Kernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,cSize,sSize);
-    }
-    else {
-      throw std::runtime_error("customCudaApplyCScaleBiasNCHW: unsupported activation");
-    }
-  }
-  else {
-    if(activation == ACTIVATION_IDENTITY) {
-      if(isHalf)
-        applyCScaleBiasNCHWMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,cSize,sSize);
-      else
-        applyCScaleBiasNCHWMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_RELU) {
-      if(isHalf)
-        applyCScaleBiasNCHWReluMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,cSize,sSize);
-      else
-        applyCScaleBiasNCHWReluMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_MISH) {
-      if(isHalf)
-        applyCScaleBiasNCHWMishMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,cSize,sSize);
-      else
-        applyCScaleBiasNCHWMishMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_SILU) {
-      if(isHalf)
-        applyCScaleBiasNCHWSiluMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,cSize,sSize);
-      else
-        applyCScaleBiasNCHWSiluMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,cSize,sSize);
-    }
-    else if(activation == ACTIVATION_MISH_SCALE8) {
-      if(isHalf)
-        applyCScaleBiasNCHWMishScale8MaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,cSize,sSize);
-      else
-        applyCScaleBiasNCHWMishScale8MaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,cSize,sSize);
-    }
-    else {
-      throw std::runtime_error("customCudaApplyCScaleBiasNCHW: unsupported activation");
-    }
+template<int Activation, bool Masked, bool NHWC, class T>
+__global__ void scaleBiasSpatial(
+  const T* in, T* out, const T* scale, const T* biases, const T* mask, int channels, int spatial
+) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y * blockDim.y + threadIdx.y;
+  const int c = NHWC ? x : y;
+  const int s = NHWC ? y : x;
+  const int n = blockIdx.z;
+  if(c < channels && s < spatial) {
+    const int i = biasOffset<NHWC>(n,c,s,channels,spatial);
+    scaleBiasAt<Activation,Masked>(out[i],in[i],scale[c],biases[c],mask,n*spatial+s);
   }
 }
 
-void customCudaApplyCScaleBiasNCHW(const float* in, float* out, const float* scale, const float* biases, const float* mask, int nSize, int cSize, int xySize, int activation, cudaStream_t stream) {
-  sharedApplyCScaleBiasNCHW(in,out,scale,biases,mask,nSize,cSize,xySize,false,activation,stream);
-}
-void customCudaApplyCScaleBiasNCHW(const half* in, half* out, const half* scale, const half* biases, const half* mask, int nSize, int cSize, int xySize, int activation, cudaStream_t stream) {
-  sharedApplyCScaleBiasNCHW(in,out,scale,biases,mask,nSize,cSize,xySize,true,activation,stream);
-}
-
-
-//--------------------------------------------------------------------------------------------------------------
-
-__global__
-void applyCScaleBiasNHWCKernel(const float* in, float* out, const float* scale, const float* biases, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = in[idx] * scale[cIdx] + biases[cIdx];
-  }
-}
-__global__
-void applyCScaleBiasNHWCReluKernel(const float* in, float* out, const float* scale, const float* biases, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = fmaxf(in[idx] * scale[cIdx] + biases[cIdx],0.0f);
-  }
-}
-__global__
-void applyCScaleBiasNHWCMishKernel(const float* in, float* out, const float* scale, const float* biases, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = mishf(in[idx] * scale[cIdx] + biases[cIdx]);
-  }
-}
-__global__
-void applyCScaleBiasNHWCMishScale8Kernel(const float* in, float* out, const float* scale, const float* biases, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = mishf_scale8(in[idx] * scale[cIdx] + biases[cIdx]);
-  }
-}
-__global__
-void applyCScaleBiasNHWCSiluKernel(const float* in, float* out, const float* scale, const float* biases, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = siluf(in[idx] * scale[cIdx] + biases[cIdx]);
-  }
-}
-__global__
-void applyCScaleBiasNHWCMaskKernel(const float* in, float* out, const float* scale, const float* biases, const float* mask, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = (in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNHWCReluMaskKernel(const float* in, float* out, const float* scale, const float* biases, const float* mask, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = fmaxf(in[idx] * scale[cIdx] + biases[cIdx],0.0f) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNHWCMishMaskKernel(const float* in, float* out, const float* scale, const float* biases, const float* mask, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = mishf(in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNHWCMishScale8MaskKernel(const float* in, float* out, const float* scale, const float* biases, const float* mask, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = mishf_scale8(in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNHWCSiluMaskKernel(const float* in, float* out, const float* scale, const float* biases, const float* mask, int sSize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = siluf(in[idx] * scale[cIdx] + biases[cIdx]) * mask[nIdx*sSize+sIdx];
-  }
-}
-__global__
-void applyCScaleBiasNHWCHalfKernel(const half* in, half* out, const half* scale, const half* biases, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCReluHalfKernel(const half* in, half* out, const half* scale, const half* biases, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    const half halfzero = __float2half(0.0f);
-    out[idx] = __hgt(a,halfzero) ? a : halfzero;
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCMishHalfKernel(const half* in, half* out, const half* scale, const half* biases, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    out[idx] = mishh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCMishScale8HalfKernel(const half* in, half* out, const half* scale, const half* biases, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    out[idx] = mishh_scale8(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCSiluHalfKernel(const half* in, half* out, const half* scale, const half* biases, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hfma(in[idx],scale[cIdx],biases[cIdx]);
-    out[idx] = siluh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCMaskHalfKernel(const half* in, half* out, const half* scale, const half* biases, const half* mask, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    out[idx] = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCReluMaskHalfKernel(const half* in, half* out, const half* scale, const half* biases, const half* mask, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    const half halfzero = __float2half(0.0f);
-    out[idx] = __hgt(a,halfzero) ? a : halfzero;
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCMishMaskHalfKernel(const half* in, half* out, const half* scale, const half* biases, const half* mask, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    out[idx] = mishh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCMishScale8MaskHalfKernel(const half* in, half* out, const half* scale, const half* biases, const half* mask, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    out[idx] = mishh_scale8(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-__global__
-void applyCScaleBiasNHWCSiluMaskHalfKernel(const half* in, half* out, const half* scale, const half* biases, const half* mask, int sSize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int sIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx < cSize && sIdx < sSize) {
-    int idx = (nIdx * sSize + sIdx) * cSize + cIdx;
-    half a = __hmul(__hfma(in[idx],scale[cIdx],biases[cIdx]),mask[nIdx*sSize+sIdx]);
-    out[idx] = siluh(a);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
 
 //==============================================================================================
 // Vectorized elementwise kernels, CUDA only except where marked (ROCm has its own versions of the
@@ -2321,7 +920,7 @@ __global__ void __launch_bounds__(256) rmsNormWarpNHWCHalfKernel(
 
 // Shared with ROCm.
 // Learnable 2D RoPE on Q and K, one thread per (token, kv head, group of 4 pairs). Same math as
-// applyRoPEQKLearnableRecomputeHalfKernel, with each cos/sin computed once and applied to K and
+// rotateHeads using RotaryFrequencies, with each cos/sin computed once and applied to K and
 // to every query head sharing that kv head. Requires numPairs % 4 == 0 and 16-byte aligned rows.
 __global__ void applyRoPEQKLearnableRecomputeHalfVecKernel(
   half* qBuf, half* kBuf, const float* __restrict__ freqs,
@@ -2379,24 +978,6 @@ __global__ void applyRoPEQKLearnableRecomputeHalfVecKernel(
 // memory bandwidth, which made them a visible cost next to the GEMMs. Per-element arithmetic is
 // exactly that of the scalar half kernels (half fma, then half mask multiply, then the activation),
 // so results are bit-identical.
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-template<int ACTIVATION>
-__device__ __forceinline__ half applyActivationHalf(half a) {
-  if(ACTIVATION == ACTIVATION_RELU) {
-    const half halfzero = __float2half(0.0f);
-    return __hgt(a,halfzero) ? a : halfzero;
-  }
-  else if(ACTIVATION == ACTIVATION_MISH)
-    return mishh(a);
-  else if(ACTIVATION == ACTIVATION_MISH_SCALE8)
-    return mishh_scale8(a);
-  else if(ACTIVATION == ACTIVATION_SILU)
-    return siluh(a);
-  else
-    return a;
-}
-#endif
-
 template<int ACTIVATION, bool HAS_MASK>
 __global__
 void applyCScaleBiasNHWCHalfVec8Kernel(const half* in, half* out, const half* scale, const half* biases, const half* mask, int numPositions, int cSize)
@@ -2452,130 +1033,67 @@ static bool isAligned16(const void* p) {
 }
 #endif  // KATAGO_GPU_HIP
 
-static void sharedApplyCScaleBiasNHWC(const void* in, void* out, const void* scale, const void* biases, const void* mask, int nSize, int xySize, int cSize, bool isHalf, int activation, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaApplyCScaleBiasNHWC: nSize too large");
-  if(xySize > 65535)
-    throw std::runtime_error("customCudaApplyCScaleBiasNHWC: xySize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaApplyCScaleBiasNHWC");
-
-#ifdef KATAGO_GPU_HIP
-  if(isHalf && cSize % 8 == 0 && isAligned16(in) && isAligned16(out) && isAligned16(scale) && isAligned16(biases) &&
-     useVec8ForCScaleBias(activation, (int64_t)nSize * xySize * cSize)) {
-    if(mask == NULL)
-      launchApplyCScaleBiasNHWCHalfVec8<false>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,NULL,nSize*xySize,cSize,activation,stream);
+template<bool NHWC, class T>
+static void launchScalarScaleBias(
+  const BiasGrid& grid, const T* in, T* out, const T* scale, const T* biases, const T* mask,
+  int c, int s, int activation, cudaStream_t stream
+) {
+  const char* name = NHWC ? "customCudaApplyCScaleBiasNHWC" : "customCudaApplyCScaleBiasNCHW";
+  dispatchBiasActivation(activation,name,[&](auto tag) {
+    constexpr int act = decltype(tag)::value;
+    if(mask)
+      scaleBiasSpatial<act,true,NHWC><<<grid.blocks,grid.threads,0,stream>>>(in,out,scale,biases,mask,c,s);
     else
-      launchApplyCScaleBiasNHWCHalfVec8<true>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,nSize*xySize,cSize,activation,stream);
+      scaleBiasSpatial<act,false,NHWC><<<grid.blocks,grid.threads,0,stream>>>(in,out,scale,biases,mask,c,s);
+  });
+}
+
+void customCudaApplyCScaleBiasNCHW(
+  const float* in, float* out, const float* scale, const float* biases, const float* mask,
+  int n, int c, int s, int activation, cudaStream_t stream
+) {
+  const BiasGrid grid(false,n,c,s,"customCudaApplyCScaleBiasNCHW");
+  launchScalarScaleBias<false>(grid,in,out,scale,biases,mask,c,s,activation,stream);
+}
+void customCudaApplyCScaleBiasNCHW(
+  const half* in, half* out, const half* scale, const half* biases, const half* mask,
+  int n, int c, int s, int activation, cudaStream_t stream
+) {
+  const BiasGrid grid(false,n,c,s,"customCudaApplyCScaleBiasNCHW");
+  launchScalarScaleBias<false>(grid,in,out,scale,biases,mask,c,s,activation,stream);
+}
+void customCudaApplyCScaleBiasNHWC(
+  const float* in, float* out, const float* scale, const float* biases, const float* mask,
+  int n, int s, int c, int activation, cudaStream_t stream
+) {
+  const BiasGrid grid(true,n,c,s,"customCudaApplyCScaleBiasNHWC");
+  launchScalarScaleBias<true>(grid,in,out,scale,biases,mask,c,s,activation,stream);
+}
+void customCudaApplyCScaleBiasNHWC(
+  const half* in, half* out, const half* scale, const half* biases, const half* mask,
+  int n, int s, int c, int activation, cudaStream_t stream
+) {
+  const BiasGrid grid(true,n,c,s,"customCudaApplyCScaleBiasNHWC");
+  const bool aligned = (((uintptr_t)in | (uintptr_t)out | (uintptr_t)scale | (uintptr_t)biases) & 15) == 0;
+  if(c % 8 == 0 && aligned && useVec8ForCScaleBias(activation,(int64_t)n*s*c)) {
+#ifdef KATAGO_GPU_HIP
+    if(mask)
+      launchApplyCScaleBiasNHWCHalfVec8<true>(in,out,scale,biases,mask,n*s,c,activation,stream);
+    else
+      launchApplyCScaleBiasNHWCHalfVec8<false>(in,out,scale,biases,nullptr,n*s,c,activation,stream);
+#elif defined(KATAGO_GPU_CUDA)
+    const int total = n*s*c/8;
+    const int threads = 256;
+    const int blocks = std::min((total+threads-1)/threads,65535);
+    dispatchBiasActivation(activation,"customCudaApplyCScaleBiasNHWC",[&](auto tag) {
+      launchApplyCScaleBiasNHWCHalfVec8<decltype(tag)::value>(in,out,scale,biases,mask,c,total,blocks,threads,stream);
+    });
+#endif
     return;
   }
-#endif
-
-  int sSize = xySize;
-  int cThreads;
-  int cBlocks;
-  int sThreads;
-  int sBlocks;
-  splitThreadsAcrossDim01(cSize, sSize, cThreads, cBlocks, sThreads, sBlocks);
-
-  dim3 grid(cBlocks,sBlocks,nSize);
-  dim3 threads(cThreads,sThreads,1);
-#ifdef KATAGO_GPU_CUDA
-  if(isHalf && cSize % 8 == 0 &&
-     ((((uintptr_t)in) | ((uintptr_t)out) | ((uintptr_t)scale) | ((uintptr_t)biases)) & 15) == 0 &&
-     useVec8ForCScaleBias(activation, (int64_t)nSize * xySize * cSize)) {
-    int totalVec8 = nSize * xySize * cSize / 8;
-    int nThreads = 256;
-    int nBlocks = std::min((totalVec8 + nThreads - 1) / nThreads, 65535);
-    const half* h_in = (const half*)in; half* h_out = (half*)out;
-    const half* h_sc = (const half*)scale; const half* h_bi = (const half*)biases; const half* h_m = (const half*)mask;
-    switch(activation) {
-      case ACTIVATION_IDENTITY: launchApplyCScaleBiasNHWCHalfVec8<ACTIVATION_IDENTITY>(h_in, h_out, h_sc, h_bi, h_m, cSize, totalVec8, nBlocks, nThreads, stream); return;
-      case ACTIVATION_RELU: launchApplyCScaleBiasNHWCHalfVec8<ACTIVATION_RELU>(h_in, h_out, h_sc, h_bi, h_m, cSize, totalVec8, nBlocks, nThreads, stream); return;
-      case ACTIVATION_MISH: launchApplyCScaleBiasNHWCHalfVec8<ACTIVATION_MISH>(h_in, h_out, h_sc, h_bi, h_m, cSize, totalVec8, nBlocks, nThreads, stream); return;
-      case ACTIVATION_MISH_SCALE8: launchApplyCScaleBiasNHWCHalfVec8<ACTIVATION_MISH_SCALE8>(h_in, h_out, h_sc, h_bi, h_m, cSize, totalVec8, nBlocks, nThreads, stream); return;
-      case ACTIVATION_SILU: launchApplyCScaleBiasNHWCHalfVec8<ACTIVATION_SILU>(h_in, h_out, h_sc, h_bi, h_m, cSize, totalVec8, nBlocks, nThreads, stream); return;
-      default: break;
-    }
-  }
-#endif
-  if(mask == NULL) {
-    if(activation == ACTIVATION_IDENTITY) {
-      if(isHalf)
-        applyCScaleBiasNHWCHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,sSize,cSize);
-      else
-        applyCScaleBiasNHWCKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_RELU) {
-      if(isHalf)
-        applyCScaleBiasNHWCReluHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,sSize,cSize);
-      else
-        applyCScaleBiasNHWCReluKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_MISH) {
-      if(isHalf)
-        applyCScaleBiasNHWCMishHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,sSize,cSize);
-      else
-        applyCScaleBiasNHWCMishKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_SILU) {
-      if(isHalf)
-        applyCScaleBiasNHWCSiluHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,sSize,cSize);
-      else
-        applyCScaleBiasNHWCSiluKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_MISH_SCALE8) {
-      if(isHalf)
-        applyCScaleBiasNHWCMishScale8HalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,sSize,cSize);
-      else
-        applyCScaleBiasNHWCMishScale8Kernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,sSize,cSize);
-    }
-    else {
-      throw std::runtime_error("customCudaApplyCScaleBiasNHWC: unsupported activation");
-    }
-  }
-  else {
-    if(activation == ACTIVATION_IDENTITY) {
-      if(isHalf)
-        applyCScaleBiasNHWCMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,sSize,cSize);
-      else
-        applyCScaleBiasNHWCMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_RELU) {
-      if(isHalf)
-        applyCScaleBiasNHWCReluMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,sSize,cSize);
-      else
-        applyCScaleBiasNHWCReluMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_MISH) {
-      if(isHalf)
-        applyCScaleBiasNHWCMishMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,sSize,cSize);
-      else
-        applyCScaleBiasNHWCMishMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_SILU) {
-      if(isHalf)
-        applyCScaleBiasNHWCSiluMaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,sSize,cSize);
-      else
-        applyCScaleBiasNHWCSiluMaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,sSize,cSize);
-    }
-    else if(activation == ACTIVATION_MISH_SCALE8) {
-      if(isHalf)
-        applyCScaleBiasNHWCMishScale8MaskHalfKernel<<<grid,threads,0,stream>>>((const half*)in,(half*)out,(const half*)scale,(const half*)biases,(const half*)mask,sSize,cSize);
-      else
-        applyCScaleBiasNHWCMishScale8MaskKernel<<<grid,threads,0,stream>>>((const float*)in,(float*)out,(const float*)scale,(const float*)biases,(const float*)mask,sSize,cSize);
-    }
-    else {
-      throw std::runtime_error("customCudaApplyCScaleBiasNHWC: unsupported activation");
-    }
-  }
+  launchScalarScaleBias<true>(grid,in,out,scale,biases,mask,c,s,activation,stream);
 }
 
-void customCudaApplyCScaleBiasNHWC(const float* in, float* out, const float* scale, const float* biases, const float* mask, int nSize, int xySize, int cSize, int activation, cudaStream_t stream) {
-  sharedApplyCScaleBiasNHWC(in,out,scale,biases,mask,nSize,xySize,cSize,false,activation,stream);
-}
-void customCudaApplyCScaleBiasNHWC(const half* in, half* out, const half* scale, const half* biases, const half* mask, int nSize, int xySize, int cSize, int activation, cudaStream_t stream) {
-  sharedApplyCScaleBiasNHWC(in,out,scale,biases,mask,nSize,xySize,cSize,true,activation,stream);
-}
 
 //==============================================================================================
 // Transformer support kernels
@@ -2587,512 +1105,196 @@ void customCudaApplyCScaleBiasNHWC(const half* in, half* out, const half* scale,
 // buf: [totalDim, seqLen*batchSize] column-major (totalDim = numBufHeads*qHeadDim, fast-moving).
 // Each thread handles one (pair, xy, n, h) combination.
 
-// See coalescing comment on applyRoPEHalfKernel below for the layout reasoning.
-__global__
-void applyRoPEKernel(
-  float* buf, const float* cosTable, const float* sinTable,
-  int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int totalDim, int numPairs, int learnableRope
-) {
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numBufHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
+// Adjacent threads process consecutive pairs within one [batch,position]
+// row. Keep both coordinates in float until each result is stored.
+template<class T>
+__device__ __forceinline__ void rotatePair(T* pair, float cosine, float sine) {
+  const float x = loadAsFloat(pair[0]);
+  const float y = loadAsFloat(pair[1]);
+  storeFromFloat(pair[0],x*cosine - y*sine);
+  storeFromFloat(pair[1],x*sine + y*cosine);
+}
 
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  int c1 = c0 + 1;
-  size_t col = (size_t)n * seqLen + xy;
-  size_t idx0 = c0 + col * totalDim;
-  size_t idx1 = c1 + col * totalDim;
+template<class T>
+struct RotaryTables {
+  const T* cosines;
+  const T* sines;
+  bool perHead;
 
-  int tableIdx;
-  if(learnableRope) {
-    int kvh = h * numKVHeads / numBufHeads;
-    tableIdx = (kvh * numPairs + pairIdx) * seqLen + xy;
-  } else {
-    tableIdx = pairIdx * seqLen + xy;
+  __device__ __forceinline__ void get(
+    int kvHead, int pair, int pairs, int xy, int length, float& cosine, float& sine
+  ) const {
+    const int i = ((perHead ? kvHead*pairs : 0) + pair) * length + xy;
+    cosine = loadAsFloat(cosines[i]);
+    sine = loadAsFloat(sines[i]);
   }
+};
 
-  float cosVal = cosTable[tableIdx];
-  float sinVal = sinTable[tableIdx];
-  float x0 = buf[idx0];
-  float x1 = buf[idx1];
-  buf[idx0] = x0 * cosVal - x1 * sinVal;
-  buf[idx1] = x0 * sinVal + x1 * cosVal;
-}
+// For learned frequencies, compute the angle on the device to avoid reading
+// the much larger per-head table. CUDA and ROCm intentionally use different
+// sincos implementations (see the contract at the top of this file).
+struct RotaryFrequencies {
+  const float* freqs;
+  int width;
 
-// RoPE for BSHD-laid-out Q or K buffer. Buffer linear index is:
-//   buf[h*qHeadDim + d + (n*seqLen + xy) * totalDim]   where totalDim = numBufHeads*qHeadDim.
-// For a warp to coalesce, consecutive threads must access consecutive memory addresses.
-// The contiguous axis is "channel within position": (h, d) jointly varying with d innermost.
-// So threadIdx.x walks over channel pairs within a single (n, xy) row, and grid.x walks over xy.
-//
-// Each thread processes one pair (d=2*pairIdx, d=2*pairIdx+1) for one head: c0 = h*qHeadDim + 2*p.
-// We pack the (h, p) pair index into threadIdx.x: hp = h*numPairs + p, range 0..numBufHeads*numPairs.
-//
-// Memory access pattern: for fixed (n, xy), consecutive hp threads read consecutive (c0, c1)
-// halfs, which are 2 halfs = 4 bytes apart. 32 threads = 128 bytes = 2 cache lines, fully
-// coalesced.
-
-__global__
-void applyRoPEHalfKernel(
-  half* buf, const half* cosTable, const half* sinTable,
-  int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int totalDim, int numPairs, int learnableRope
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;  // hp = h * numPairs + pairIdx
-  int totalHP = numBufHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  int c1 = c0 + 1;
-  size_t col = (size_t)n * seqLen + xy;
-  size_t idx0 = c0 + col * totalDim;
-  size_t idx1 = c1 + col * totalDim;
-
-  int tableIdx;
-  if(learnableRope) {
-    int kvh = h * numKVHeads / numBufHeads;
-    tableIdx = (kvh * numPairs + pairIdx) * seqLen + xy;
-  } else {
-    tableIdx = pairIdx * seqLen + xy;
+  __device__ __forceinline__ void get(
+    int kvHead, int pair, int pairs, int xy, int, float& cosine, float& sine
+  ) const {
+    const int i = (kvHead*pairs + pair)*2;
+    const float angle = (float)(xy % width) * freqs[i] + (float)(xy / width) * freqs[i+1];
+    KATAGO_GPU_SINCOSF(angle,&sine,&cosine);
   }
+};
 
-  float cosVal = __half2float(cosTable[tableIdx]);
-  float sinVal = __half2float(sinTable[tableIdx]);
-  float x0 = __half2float(buf[idx0]);
-  float x1 = __half2float(buf[idx1]);
-  buf[idx0] = __float2half(x0 * cosVal - x1 * sinVal);
-  buf[idx1] = __float2half(x0 * sinVal + x1 * cosVal);
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-// Learnable RoPE, table-free variant: recompute cos/sin in-kernel from the per-head frequencies
-// instead of reading a precomputed [numKVHeads, numPairs, seqLen] cos/sin table.
-//
-// The precomputed table is numKVHeads-times larger than the fixed-RoPE table (per-head rather than
-// shared), and for many heads its aggregate footprint across all transformer blocks exceeds L2, so
-// the (non-coalesced, stride-seqLen) table reads spill to DRAM and dominate the kernel. The
-// frequencies are tiny (numKVHeads*numPairs*2 floats, ~KB) and stay resident in cache, so we read
-// those and compute angle = x*freqX + y*freqY with __sincosf. The (x,y) decode is uniform across the
-// block (one block == one xy), and buf access is unchanged (still coalesced over channel pairs).
-//
-// freqs layout: (numKVHeads, numPairs, 2) flattened; [...,0]=freqX (width/x), [...,1]=freqY (height/y).
-__global__
-void applyRoPELearnableRecomputeKernel(
-  float* buf, const float* freqs,
-  int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int totalDim, int numPairs, int nnXLen
+template<bool Fused, class T, class Angles>
+__global__ void rotateHeads(
+  T* q, T* k, Angles angles, int length, int heads, int kvHeads, int dim, int qStride, int kStride, int pairs
 ) {
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numBufHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
+#ifndef KATAGO_GPU_SUPPORTS_FP16
+  if(std::is_same<T,half>::value)
     return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  int c1 = c0 + 1;
-  size_t col = (size_t)n * seqLen + xy;
-  size_t idx0 = c0 + col * totalDim;
-  size_t idx1 = c1 + col * totalDim;
-
-  int kvh = h * numKVHeads / numBufHeads;
-  int x = xy % nnXLen;
-  int y = xy / nnXLen;
-  float freqX = freqs[(kvh * numPairs + pairIdx) * 2 + 0];
-  float freqY = freqs[(kvh * numPairs + pairIdx) * 2 + 1];
-  float angle = (float)x * freqX + (float)y * freqY;
-  float cosVal, sinVal;
-  KATAGO_GPU_SINCOSF(angle, &sinVal, &cosVal);
-
-  float x0 = buf[idx0];
-  float x1 = buf[idx1];
-  buf[idx0] = x0 * cosVal - x1 * sinVal;
-  buf[idx1] = x0 * sinVal + x1 * cosVal;
-}
-
-__global__
-void applyRoPELearnableRecomputeHalfKernel(
-  half* buf, const float* freqs,
-  int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int totalDim, int numPairs, int nnXLen
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numBufHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  int c1 = c0 + 1;
-  size_t col = (size_t)n * seqLen + xy;
-  size_t idx0 = c0 + col * totalDim;
-  size_t idx1 = c1 + col * totalDim;
-
-  int kvh = h * numKVHeads / numBufHeads;
-  int x = xy % nnXLen;
-  int y = xy / nnXLen;
-  float freqX = freqs[(kvh * numPairs + pairIdx) * 2 + 0];
-  float freqY = freqs[(kvh * numPairs + pairIdx) * 2 + 1];
-  float angle = (float)x * freqX + (float)y * freqY;
-  float cosVal, sinVal;
-  KATAGO_GPU_SINCOSF(angle, &sinVal, &cosVal);
-
-  float x0 = __half2float(buf[idx0]);
-  float x1 = __half2float(buf[idx1]);
-  buf[idx0] = __float2half(x0 * cosVal - x1 * sinVal);
-  buf[idx1] = __float2half(x0 * sinVal + x1 * cosVal);
-#else
-  //Do nothing, FP16 not supported
 #endif
+  const int hp = threadIdx.x;
+  if(hp >= heads*pairs)
+    return;
+  const int xy = blockIdx.x;
+  const int h = hp/pairs;
+  const int p = hp%pairs;
+  const int kv = h*kvHeads/heads;
+  const size_t row = (size_t)blockIdx.y * length + xy;
+  float cosine, sine;
+  angles.get(kv,p,pairs,xy,length,cosine,sine);
+  rotatePair(q + row*qStride + h*dim + 2*p,cosine,sine);
+  // Only the first query sharing each key may write to it.
+  if(Fused && h == kv*heads/kvHeads)
+    rotatePair(k + row*kStride + kv*dim + 2*p,cosine,sine);
 }
 
-// One block per (xy, n). threadIdx.x = h*numPairs + pairIdx covers all channel pairs for the
-// position. Block dim is rounded up to a multiple of 32 for warp alignment; out-of-range threads
-// short-circuit.
+static int rotaryThreads(const char* name, bool fused, int heads, int kvHeads, int pairs, int dim) {
+  if(fused && (kvHeads <= 0 || heads % kvHeads != 0))
+    throw std::runtime_error("fused RoPE QK launchers require numHeads divisible by numKVHeads");
+  // There is one block per token and no grid-stride loop. Never silently
+  // truncate a large head count, including when the product exceeds int.
+  const int64_t count = (int64_t)heads*pairs;
+  if(count > 1024)
+    throw std::runtime_error(
+      std::string(name) + (fused ? ": numHeads*numPairs (" : ": numBufHeads*numPairs (") +
+      std::to_string(count) + ") exceeds the 1024 threads/block limit");
+  if(heads <= 0 || pairs <= 0 || dim < 2*pairs)
+    throw std::runtime_error(std::string(name) + ": invalid rotary dimensions");
+  return ((int)count + 31) / 32 * 32;
+}
+
+template<class T, class Angles>
+static void launchRoPE(
+  const char* name, T* buf, Angles angles, int batch, int length, int heads, int kvHeads,
+  int dim, int pairs, cudaStream_t stream
+) {
+  const int threads = rotaryThreads(name,false,heads,kvHeads,pairs,dim);
+  rotateHeads<false><<<dim3(length,batch),threads,0,stream>>>(
+    buf,static_cast<T*>(nullptr),angles,length,heads,kvHeads,dim,heads*dim,0,pairs);
+}
+
+template<class T, class Angles>
+static void launchRoPEQK(
+  const char* name, T* q, T* k, Angles angles, int batch, int length, int heads, int kvHeads,
+  int dim, int qStride, int kStride, int pairs, cudaStream_t stream
+) {
+  const int threads = rotaryThreads(name,true,heads,kvHeads,pairs,dim);
+  rotateHeads<true><<<dim3(length,batch),threads,0,stream>>>(
+    q,k,angles,length,heads,kvHeads,dim,qStride,kStride,pairs);
+}
+
+
 void customCudaApplyRoPE(
   float* buf, const float* cosTable, const float* sinTable,
   int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int numPairs, bool learnableRope, cudaStream_t stream
 ) {
-  int totalDim = numBufHeads * qHeadDim;
-  int totalHP = numBufHeads * numPairs;
-  // The kernel maps one thread per (head,pair) within a single block (no grid-stride loop), so
-  // totalHP must fit in one block. Fail loudly rather than silently clamping and skipping rotations.
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPE: numBufHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;  // round up to warp size
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPEKernel<<<blocks, threads, 0, stream>>>(
-    buf, cosTable, sinTable, batchSize, seqLen, numBufHeads, numKVHeads, qHeadDim, totalDim, numPairs, learnableRope ? 1 : 0
-  );
+  launchRoPE(
+    "customCudaApplyRoPE",buf,RotaryTables<float>{cosTable,sinTable,learnableRope},
+    batchSize,seqLen,numBufHeads,numKVHeads,qHeadDim,numPairs,stream);
 }
+
 void customCudaApplyRoPE(
   half* buf, const half* cosTable, const half* sinTable,
   int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int numPairs, bool learnableRope, cudaStream_t stream
 ) {
-  int totalDim = numBufHeads * qHeadDim;
-  int totalHP = numBufHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPE: numBufHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPEHalfKernel<<<blocks, threads, 0, stream>>>(
-    buf, cosTable, sinTable, batchSize, seqLen, numBufHeads, numKVHeads, qHeadDim, totalDim, numPairs, learnableRope ? 1 : 0
-  );
+  launchRoPE(
+    "customCudaApplyRoPE",buf,RotaryTables<half>{cosTable,sinTable,learnableRope},
+    batchSize,seqLen,numBufHeads,numKVHeads,qHeadDim,numPairs,stream);
 }
 
-// Table-free learnable RoPE: same block/thread mapping as customCudaApplyRoPE, but recomputes cos/sin
-// in-kernel from the per-head frequencies (numKVHeads, numPairs, 2) flattened. See kernel comment.
 void customCudaApplyRoPELearnableRecompute(
   float* buf, const float* freqs,
   int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int numPairs, int nnXLen, cudaStream_t stream
 ) {
-  int totalDim = numBufHeads * qHeadDim;
-  int totalHP = numBufHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPELearnableRecompute: numBufHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPELearnableRecomputeKernel<<<blocks, threads, 0, stream>>>(
-    buf, freqs, batchSize, seqLen, numBufHeads, numKVHeads, qHeadDim, totalDim, numPairs, nnXLen
-  );
+  if(nnXLen <= 0)
+    throw std::runtime_error("RoPE requires a positive board width");
+  launchRoPE(
+    "customCudaApplyRoPELearnableRecompute",buf,RotaryFrequencies{freqs,nnXLen},
+    batchSize,seqLen,numBufHeads,numKVHeads,qHeadDim,numPairs,stream);
 }
+
 void customCudaApplyRoPELearnableRecompute(
   half* buf, const float* freqs,
   int batchSize, int seqLen, int numBufHeads, int numKVHeads, int qHeadDim, int numPairs, int nnXLen, cudaStream_t stream
 ) {
-  int totalDim = numBufHeads * qHeadDim;
-  int totalHP = numBufHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPELearnableRecompute: numBufHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPELearnableRecomputeHalfKernel<<<blocks, threads, 0, stream>>>(
-    buf, freqs, batchSize, seqLen, numBufHeads, numKVHeads, qHeadDim, totalDim, numPairs, nnXLen
-  );
-}
-
-// Fused Q+K RoPE: one launch rotates both the Q and the K buffer, sharing the cos/sin work.
-// Thread mapping covers Q's (head, pair) space like the single-buffer kernels above. The K buffer
-// has numKVHeads heads and uses the same angles as the Q heads mapping onto them, so the first Q
-// head of each KV group also rotates the corresponding K pair.
-
-__global__
-void applyRoPEQKKernel(
-  float* qBuf, float* kBuf, const float* cosTable, const float* sinTable,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qTotalDim, int kTotalDim, int numPairs, int learnableRope
-) {
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int kvh = h * numKVHeads / numHeads;
-  size_t col = (size_t)n * seqLen + xy;
-
-  int tableIdx;
-  if(learnableRope)
-    tableIdx = (kvh * numPairs + pairIdx) * seqLen + xy;
-  else
-    tableIdx = pairIdx * seqLen + xy;
-  float cosVal = cosTable[tableIdx];
-  float sinVal = sinTable[tableIdx];
-
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  size_t qIdx0 = c0 + col * qTotalDim;
-  float q0 = qBuf[qIdx0];
-  float q1 = qBuf[qIdx0+1];
-  qBuf[qIdx0] = q0 * cosVal - q1 * sinVal;
-  qBuf[qIdx0+1] = q0 * sinVal + q1 * cosVal;
-
-  if(h == kvh * numHeads / numKVHeads) {
-    int kc0 = kvh * qHeadDim + 2 * pairIdx;
-    size_t kIdx0 = kc0 + col * kTotalDim;
-    float k0 = kBuf[kIdx0];
-    float k1 = kBuf[kIdx0+1];
-    kBuf[kIdx0] = k0 * cosVal - k1 * sinVal;
-    kBuf[kIdx0+1] = k0 * sinVal + k1 * cosVal;
-  }
-}
-
-__global__
-void applyRoPEQKHalfKernel(
-  half* qBuf, half* kBuf, const half* cosTable, const half* sinTable,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qTotalDim, int kTotalDim, int numPairs, int learnableRope
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int kvh = h * numKVHeads / numHeads;
-  size_t col = (size_t)n * seqLen + xy;
-
-  int tableIdx;
-  if(learnableRope)
-    tableIdx = (kvh * numPairs + pairIdx) * seqLen + xy;
-  else
-    tableIdx = pairIdx * seqLen + xy;
-  float cosVal = __half2float(cosTable[tableIdx]);
-  float sinVal = __half2float(sinTable[tableIdx]);
-
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  size_t qIdx0 = c0 + col * qTotalDim;
-  float q0 = __half2float(qBuf[qIdx0]);
-  float q1 = __half2float(qBuf[qIdx0+1]);
-  qBuf[qIdx0] = __float2half(q0 * cosVal - q1 * sinVal);
-  qBuf[qIdx0+1] = __float2half(q0 * sinVal + q1 * cosVal);
-
-  if(h == kvh * numHeads / numKVHeads) {
-    int kc0 = kvh * qHeadDim + 2 * pairIdx;
-    size_t kIdx0 = kc0 + col * kTotalDim;
-    float k0 = __half2float(kBuf[kIdx0]);
-    float k1 = __half2float(kBuf[kIdx0+1]);
-    kBuf[kIdx0] = __float2half(k0 * cosVal - k1 * sinVal);
-    kBuf[kIdx0+1] = __float2half(k0 * sinVal + k1 * cosVal);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-__global__
-void applyRoPEQKLearnableRecomputeKernel(
-  float* qBuf, float* kBuf, const float* freqs,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qTotalDim, int kTotalDim, int numPairs, int nnXLen
-) {
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int kvh = h * numKVHeads / numHeads;
-  size_t col = (size_t)n * seqLen + xy;
-
-  int x = xy % nnXLen;
-  int y = xy / nnXLen;
-  float freqX = freqs[(kvh * numPairs + pairIdx) * 2 + 0];
-  float freqY = freqs[(kvh * numPairs + pairIdx) * 2 + 1];
-  float angle = (float)x * freqX + (float)y * freqY;
-  float cosVal, sinVal;
-  KATAGO_GPU_SINCOSF(angle, &sinVal, &cosVal);
-
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  size_t qIdx0 = c0 + col * qTotalDim;
-  float q0 = qBuf[qIdx0];
-  float q1 = qBuf[qIdx0+1];
-  qBuf[qIdx0] = q0 * cosVal - q1 * sinVal;
-  qBuf[qIdx0+1] = q0 * sinVal + q1 * cosVal;
-
-  if(h == kvh * numHeads / numKVHeads) {
-    int kc0 = kvh * qHeadDim + 2 * pairIdx;
-    size_t kIdx0 = kc0 + col * kTotalDim;
-    float k0 = kBuf[kIdx0];
-    float k1 = kBuf[kIdx0+1];
-    kBuf[kIdx0] = k0 * cosVal - k1 * sinVal;
-    kBuf[kIdx0+1] = k0 * sinVal + k1 * cosVal;
-  }
-}
-
-__global__
-void applyRoPEQKLearnableRecomputeHalfKernel(
-  half* qBuf, half* kBuf, const float* freqs,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qTotalDim, int kTotalDim, int numPairs, int nnXLen
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int xy = blockIdx.x;
-  int n = blockIdx.y;
-  int hp = threadIdx.x;
-  int totalHP = numHeads * numPairs;
-  if(xy >= seqLen || n >= batchSize || hp >= totalHP)
-    return;
-
-  int h = hp / numPairs;
-  int pairIdx = hp % numPairs;
-  int kvh = h * numKVHeads / numHeads;
-  size_t col = (size_t)n * seqLen + xy;
-
-  int x = xy % nnXLen;
-  int y = xy / nnXLen;
-  float freqX = freqs[(kvh * numPairs + pairIdx) * 2 + 0];
-  float freqY = freqs[(kvh * numPairs + pairIdx) * 2 + 1];
-  float angle = (float)x * freqX + (float)y * freqY;
-  float cosVal, sinVal;
-  KATAGO_GPU_SINCOSF(angle, &sinVal, &cosVal);
-
-  int c0 = h * qHeadDim + 2 * pairIdx;
-  size_t qIdx0 = c0 + col * qTotalDim;
-  float q0 = __half2float(qBuf[qIdx0]);
-  float q1 = __half2float(qBuf[qIdx0+1]);
-  qBuf[qIdx0] = __float2half(q0 * cosVal - q1 * sinVal);
-  qBuf[qIdx0+1] = __float2half(q0 * sinVal + q1 * cosVal);
-
-  if(h == kvh * numHeads / numKVHeads) {
-    int kc0 = kvh * qHeadDim + 2 * pairIdx;
-    size_t kIdx0 = kc0 + col * kTotalDim;
-    float k0 = __half2float(kBuf[kIdx0]);
-    float k1 = __half2float(kBuf[kIdx0+1]);
-    kBuf[kIdx0] = __float2half(k0 * cosVal - k1 * sinVal);
-    kBuf[kIdx0+1] = __float2half(k0 * sinVal + k1 * cosVal);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
+  if(nnXLen <= 0)
+    throw std::runtime_error("RoPE requires a positive board width");
+  launchRoPE(
+    "customCudaApplyRoPELearnableRecompute",buf,RotaryFrequencies{freqs,nnXLen},
+    batchSize,seqLen,numBufHeads,numKVHeads,qHeadDim,numPairs,stream);
 }
 
 void customCudaApplyRoPEQK(
   float* qBuf, float* kBuf, const float* cosTable, const float* sinTable,
   int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, int numPairs, bool learnableRope, cudaStream_t stream
 ) {
-  // The fused Q+K kernels only rotate every K head when numHeads is a whole multiple of
-  // numKVHeads. Other GQA ratios must use the separate single-buffer launchers.
-  if(numHeads % numKVHeads != 0)
-    throw std::runtime_error("fused RoPE QK launchers require numHeads divisible by numKVHeads");
-  int qTotalDim = qStride;
-  int kTotalDim = kvStride;
-  int totalHP = numHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPEQK: numHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPEQKKernel<<<blocks, threads, 0, stream>>>(
-    qBuf, kBuf, cosTable, sinTable, batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qTotalDim, kTotalDim, numPairs, learnableRope ? 1 : 0
-  );
+  launchRoPEQK(
+    "customCudaApplyRoPEQK",qBuf,kBuf,RotaryTables<float>{cosTable,sinTable,learnableRope},
+    batchSize,seqLen,numHeads,numKVHeads,qHeadDim,qStride,kvStride,numPairs,stream);
 }
+
 void customCudaApplyRoPEQK(
   half* qBuf, half* kBuf, const half* cosTable, const half* sinTable,
   int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, int numPairs, bool learnableRope, cudaStream_t stream
 ) {
-  // The fused Q+K kernels only rotate every K head when numHeads is a whole multiple of
-  // numKVHeads. Other GQA ratios must use the separate single-buffer launchers.
-  if(numHeads % numKVHeads != 0)
-    throw std::runtime_error("fused RoPE QK launchers require numHeads divisible by numKVHeads");
-  int qTotalDim = qStride;
-  int kTotalDim = kvStride;
-  int totalHP = numHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPEQK: numHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPEQKHalfKernel<<<blocks, threads, 0, stream>>>(
-    qBuf, kBuf, cosTable, sinTable, batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qTotalDim, kTotalDim, numPairs, learnableRope ? 1 : 0
-  );
+  launchRoPEQK(
+    "customCudaApplyRoPEQK",qBuf,kBuf,RotaryTables<half>{cosTable,sinTable,learnableRope},
+    batchSize,seqLen,numHeads,numKVHeads,qHeadDim,qStride,kvStride,numPairs,stream);
 }
 
 void customCudaApplyRoPEQKLearnableRecompute(
   float* qBuf, float* kBuf, const float* freqs,
   int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, int numPairs, int nnXLen, cudaStream_t stream
 ) {
-  // The fused Q+K kernels only rotate every K head when numHeads is a whole multiple of
-  // numKVHeads. Other GQA ratios must use the separate single-buffer launchers.
-  if(numHeads % numKVHeads != 0)
-    throw std::runtime_error("fused RoPE QK launchers require numHeads divisible by numKVHeads");
-  int qTotalDim = qStride;
-  int kTotalDim = kvStride;
-  int totalHP = numHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPEQKLearnableRecompute: numHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPEQKLearnableRecomputeKernel<<<blocks, threads, 0, stream>>>(
-    qBuf, kBuf, freqs, batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qTotalDim, kTotalDim, numPairs, nnXLen
-  );
+  if(nnXLen <= 0)
+    throw std::runtime_error("RoPE requires a positive board width");
+  launchRoPEQK(
+    "customCudaApplyRoPEQKLearnableRecompute",qBuf,kBuf,RotaryFrequencies{freqs,nnXLen},
+    batchSize,seqLen,numHeads,numKVHeads,qHeadDim,qStride,kvStride,numPairs,stream);
 }
+
 void customCudaApplyRoPEQKLearnableRecompute(
   half* qBuf, half* kBuf, const float* freqs,
   int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int qStride, int kvStride, int numPairs, int nnXLen, cudaStream_t stream
 ) {
-  // The fused Q+K kernels only rotate every K head when numHeads is a whole multiple of
-  // numKVHeads. Other GQA ratios must use the separate single-buffer launchers.
-  if(numHeads % numKVHeads != 0)
-    throw std::runtime_error("fused RoPE QK launchers require numHeads divisible by numKVHeads");
-  int qTotalDim = qStride;
-  int kTotalDim = kvStride;
-  int totalHP = numHeads * numPairs;
-  if(totalHP > 1024)
-    throw std::runtime_error("customCudaApplyRoPEQKLearnableRecompute: numHeads*numPairs (" + std::to_string(totalHP) + ") exceeds the 1024 threads/block limit");
-  if(numPairs % 4 == 0 && qHeadDim % 8 == 0 && qTotalDim % 8 == 0 && kTotalDim % 8 == 0 &&
+  if(nnXLen <= 0)
+    throw std::runtime_error("RoPE requires a positive board width");
+  // Retain the aligned half-vector fast path and the same admission checks.
+  rotaryThreads("customCudaApplyRoPEQKLearnableRecompute",true,numHeads,numKVHeads,numPairs,qHeadDim);
+  if(numPairs % 4 == 0 && qHeadDim % 8 == 0 && qStride % 8 == 0 && kvStride % 8 == 0 &&
      ((((uintptr_t)qBuf) | ((uintptr_t)kBuf)) & 15) == 0) {
     int totalTokens = batchSize * seqLen;
     int totalThreads = totalTokens * numKVHeads * (numPairs / 4);
     int nThreads = 256;
     applyRoPEQKLearnableRecomputeHalfVecKernel<<<(totalThreads + nThreads - 1) / nThreads, nThreads, 0, stream>>>(
-      qBuf, kBuf, freqs, totalTokens, seqLen, numHeads, numKVHeads, qHeadDim, qTotalDim, kTotalDim, numPairs, nnXLen);
+      qBuf, kBuf, freqs, totalTokens, seqLen, numHeads, numKVHeads, qHeadDim, qStride, kvStride, numPairs, nnXLen);
     return;
   }
-  int threads = ((totalHP + 31) / 32) * 32;
-  dim3 blocks(seqLen, batchSize, 1);
-  applyRoPEQKLearnableRecomputeHalfKernel<<<blocks, threads, 0, stream>>>(
-    qBuf, kBuf, freqs, batchSize, seqLen, numHeads, numKVHeads, qHeadDim, qTotalDim, kTotalDim, numPairs, nnXLen
-  );
+  launchRoPEQK(
+    "customCudaApplyRoPEQKLearnableRecompute",qBuf,kBuf,RotaryFrequencies{freqs,nnXLen},
+    batchSize,seqLen,numHeads,numKVHeads,qHeadDim,qStride,kvStride,numPairs,stream);
 }
 
 //Wrapper for the CUDA-only tensor-core flash attention (see cudaflashmma.cuh). On builds
@@ -3539,97 +1741,45 @@ void customCudaSwiGLU(const half* a, const half* b, half* out, int size, cudaStr
 // NCHW: trunk/residual [n, c, xy], mask [n, xy]
 // NHWC: trunk/residual [n, xy, c], mask [n, xy]
 
-__global__
-void maskedResidualAddNCHWKernel(float* trunk, const float* residual, const float* mask, int cSize, int xySize)
-{
-  int xyIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(xyIdx >= xySize || cIdx >= cSize)
+template<bool NHWC, class T>
+__global__ void maskedResidualAdd(T* trunk, const T* residual, const T* mask, int cSize, int xySize) {
+#ifndef KATAGO_GPU_SUPPORTS_FP16
+  if(std::is_same<T,half>::value)
     return;
-  int idx = (nIdx * cSize + cIdx) * xySize + xyIdx;
-  float m = (mask != NULL) ? mask[nIdx * xySize + xyIdx] : 1.0f;
-  trunk[idx] += residual[idx] * m;
-}
-
-__global__
-void maskedResidualAddNCHWHalfKernel(half* trunk, const half* residual, const half* mask, int cSize, int xySize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int xyIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int cIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(xyIdx >= xySize || cIdx >= cSize)
-    return;
-  int idx = (nIdx * cSize + cIdx) * xySize + xyIdx;
-  float m = (mask != NULL) ? __half2float(mask[nIdx * xySize + xyIdx]) : 1.0f;
-  trunk[idx] = __float2half(__half2float(trunk[idx]) + __half2float(residual[idx]) * m);
-#else
-  //Do nothing, FP16 not supported
 #endif
-}
-
-void customCudaMaskedResidualAddNCHW(float* trunk, const float* residual, const float* mask, int nSize, int cSize, int xySize, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaMaskedResidualAddNCHW: nSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaMaskedResidualAddNCHW");
-  int xyThreads, xyBlocks, cThreads, cBlocks;
-  splitThreadsAcrossDim01(xySize, cSize, xyThreads, xyBlocks, cThreads, cBlocks);
-  dim3 grid(xyBlocks, cBlocks, nSize);
-  dim3 threads(xyThreads, cThreads, 1);
-  maskedResidualAddNCHWKernel<<<grid, threads, 0, stream>>>(trunk, residual, mask, cSize, xySize);
-}
-void customCudaMaskedResidualAddNCHW(half* trunk, const half* residual, const half* mask, int nSize, int cSize, int xySize, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaMaskedResidualAddNCHW: nSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaMaskedResidualAddNCHW");
-  int xyThreads, xyBlocks, cThreads, cBlocks;
-  splitThreadsAcrossDim01(xySize, cSize, xyThreads, xyBlocks, cThreads, cBlocks);
-  dim3 grid(xyBlocks, cBlocks, nSize);
-  dim3 threads(xyThreads, cThreads, 1);
-  maskedResidualAddNCHWHalfKernel<<<grid, threads, 0, stream>>>(trunk, residual, mask, cSize, xySize);
-}
-
-__global__
-void maskedResidualAddNHWCKernel(float* trunk, const float* residual, const float* mask, int xySize, int cSize)
-{
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int xyIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx >= cSize || xyIdx >= xySize)
+  const int x = blockIdx.x*blockDim.x + threadIdx.x;
+  const int y = blockIdx.y*blockDim.y + threadIdx.y;
+  const int c = NHWC ? x : y;
+  const int xy = NHWC ? y : x;
+  if(c >= cSize || xy >= xySize)
     return;
-  int idx = (nIdx * xySize + xyIdx) * cSize + cIdx;
-  float m = (mask != NULL) ? mask[nIdx * xySize + xyIdx] : 1.0f;
-  trunk[idx] += residual[idx] * m;
+  const int n = blockIdx.z;
+  const int i = biasOffset<NHWC>(n,c,xy,cSize,xySize);
+  const float m = mask != nullptr ? loadAsFloat(mask[n*xySize+xy]) : 1.0f;
+  storeFromFloat(trunk[i],loadAsFloat(trunk[i]) + loadAsFloat(residual[i])*m);
 }
 
-__global__
-void maskedResidualAddNHWCHalfKernel(half* trunk, const half* residual, const half* mask, int xySize, int cSize)
-{
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int cIdx = blockIdx.x * blockDim.x + threadIdx.x;
-  int xyIdx = blockIdx.y * blockDim.y + threadIdx.y;
-  int nIdx = blockIdx.z;
-  if(cIdx >= cSize || xyIdx >= xySize)
-    return;
-  int idx = (nIdx * xySize + xyIdx) * cSize + cIdx;
-  float m = (mask != NULL) ? __half2float(mask[nIdx * xySize + xyIdx]) : 1.0f;
-  trunk[idx] = __float2half(__half2float(trunk[idx]) + __half2float(residual[idx]) * m);
-#else
-  //Do nothing, FP16 not supported
-#endif
+template<bool NHWC, class T>
+static void launchMaskedAdd(T* trunk, const T* residual, const T* mask, int n, int c, int xy, cudaStream_t stream) {
+  const char* name = NHWC ? "customCudaMaskedResidualAddNHWC" : "customCudaMaskedResidualAddNCHW";
+  if(n > 65535)
+    throw std::runtime_error(std::string(name) + ": nSize too large");
+  checkBufferIndexFitsInt(n,c,xy,name);
+  int tx,bx,ty,by;
+  splitThreadsAcrossDim01(NHWC ? c : xy,NHWC ? xy : c,tx,bx,ty,by);
+  maskedResidualAdd<NHWC><<<dim3(bx,by,n),dim3(tx,ty),0,stream>>>(trunk,residual,mask,c,xy);
 }
 
-void customCudaMaskedResidualAddNHWC(float* trunk, const float* residual, const float* mask, int nSize, int xySize, int cSize, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaMaskedResidualAddNHWC: nSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaMaskedResidualAddNHWC");
-  int cThreads, cBlocks, xyThreads, xyBlocks;
-  splitThreadsAcrossDim01(cSize, xySize, cThreads, cBlocks, xyThreads, xyBlocks);
-  dim3 grid(cBlocks, xyBlocks, nSize);
-  dim3 threads(cThreads, xyThreads, 1);
-  maskedResidualAddNHWCKernel<<<grid, threads, 0, stream>>>(trunk, residual, mask, xySize, cSize);
+void customCudaMaskedResidualAddNCHW(float* trunk, const float* residual, const float* mask, int n, int c, int xy, cudaStream_t stream) {
+  launchMaskedAdd<false>(trunk,residual,mask,n,c,xy,stream);
 }
+void customCudaMaskedResidualAddNCHW(half* trunk, const half* residual, const half* mask, int n, int c, int xy, cudaStream_t stream) {
+  launchMaskedAdd<false>(trunk,residual,mask,n,c,xy,stream);
+}
+void customCudaMaskedResidualAddNHWC(float* trunk, const float* residual, const float* mask, int n, int xy, int c, cudaStream_t stream) {
+  launchMaskedAdd<true>(trunk,residual,mask,n,c,xy,stream);
+}
+
 #ifdef KATAGO_GPU_HIP
 // Vectorized variant (ROCm only, see applyCScaleBiasNHWCHalfVec8Kernel): one thread per 8
 // consecutive channels (16-byte accesses), same arithmetic.
@@ -3658,21 +1808,17 @@ void maskedResidualAddNHWCHalfVec8Kernel(half* trunk, const half* residual, cons
 #endif
 
 void customCudaMaskedResidualAddNHWC(half* trunk, const half* residual, const half* mask, int nSize, int xySize, int cSize, cudaStream_t stream) {
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaMaskedResidualAddNHWC: nSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaMaskedResidualAddNHWC");
 #ifdef KATAGO_GPU_HIP
   if(cSize % 8 == 0 && isAligned16(trunk) && isAligned16(residual)) {
+    if(nSize > 65535)
+      throw std::runtime_error("customCudaMaskedResidualAddNHWC: nSize too large");
+    checkBufferIndexFitsInt(nSize,xySize,cSize,"customCudaMaskedResidualAddNHWC");
     const int total = nSize * xySize * (cSize / 8);
     maskedResidualAddNHWCHalfVec8Kernel<<<(total + 255) / 256, 256, 0, stream>>>(trunk, residual, mask, nSize * xySize, cSize);
     return;
   }
 #endif
-  int cThreads, cBlocks, xyThreads, xyBlocks;
-  splitThreadsAcrossDim01(cSize, xySize, cThreads, cBlocks, xyThreads, xyBlocks);
-  dim3 grid(cBlocks, xyBlocks, nSize);
-  dim3 threads(cThreads, xyThreads, 1);
-  maskedResidualAddNHWCHalfKernel<<<grid, threads, 0, stream>>>(trunk, residual, mask, xySize, cSize);
+  launchMaskedAdd<true>(trunk,residual,mask,nSize,cSize,xySize,stream);
 }
 
 //--------------------------------------------------------------------------------------------------------------
@@ -3680,46 +1826,70 @@ void customCudaMaskedResidualAddNHWC(half* trunk, const half* residual, const ha
 // NHWC: input/output [n, xy, c], gamma/beta [c], mask [n, xy]
 // Each block handles one (n, xy) position.
 
-__global__
-void rmsNormGammaBetaNHWCKernel(
-  const float* in, float* out, const float* gamma, const float* beta, const float* mask,
-  int nSize, int xySize, int cSize, float epsilon, int activation
+// The fallback also handles NCHW [n,c,xy]. A fused residual update uses
+// input as the delta and stores back to the trunk before normalization.
+__device__ __forceinline__ float rmsActivation(float value, int activation) {
+  if(activation == ACTIVATION_RELU) return fmaxf(value,0.0f);
+  if(activation == ACTIVATION_MISH) return mishf(value);
+  if(activation == ACTIVATION_SILU) return siluf(value);
+  return value;
+}
+
+template<bool NHWC, bool Residual, class T>
+__global__ void rowRMSNorm(
+  T* trunk, const T* input, T* out, const T* gamma, const T* beta, const T* mask,
+  int xySize, int cSize, float epsilon, int activation
 ) {
-  extern __shared__ float rmsShared[];
-  int pos = blockIdx.x; // n * xySize + xy
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
+#ifndef KATAGO_GPU_SUPPORTS_FP16
+  if(std::is_same<T,half>::value)
     return;
-
-  float maskVal = (mask != NULL) ? mask[n * xySize + xy] : 1.0f;
-
-  const float* inRow = in + (size_t)pos * cSize;
+#endif
+  extern __shared__ float rmsShared[];
+  const int tid = threadIdx.x;
+  const int pos = blockIdx.x;
+  const int n = pos / xySize;
+  const int xy = pos % xySize;
+  const size_t start = NHWC ? (size_t)pos*cSize : (size_t)n*cSize*xySize + xy;
+  const int stride = NHWC ? 1 : xySize;
+  const float m = mask != nullptr ? loadAsFloat(mask[pos]) : 1.0f;
+  const T* values = Residual ? trunk : input;
 
   float acc = 0.0f;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = inRow[c] * maskVal;
-    acc += val * val;
+  for(int c = tid; c<cSize; c += blockDim.x) {
+    const size_t i = start + c*stride;
+    // Storing and reloading preserves the rounding of the unfused FP16 path.
+    if(Residual)
+      storeFromFloat(trunk[i],loadAsFloat(trunk[i]) + loadAsFloat(input[i])*m);
+    const float v = loadAsFloat(values[i])*m;
+    acc += v*v;
   }
   rmsShared[tid] = acc;
   __syncthreads();
-  for(int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if(tid < s) rmsShared[tid] += rmsShared[tid + s];
+  for(int step = blockDim.x/2; step>0; step >>= 1) {
+    if(tid < step)
+      rmsShared[tid] += rmsShared[tid+step];
     __syncthreads();
   }
-  float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
-
-  float* outRow = out + (size_t)pos * cSize;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = inRow[c] * maskVal * rms * gamma[c] + beta[c];
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[c] = val;
+  const float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
+  for(int c = tid; c<cSize; c += blockDim.x) {
+    const size_t i = start + c*stride;
+    const float v = loadAsFloat(values[i]) * m * rms * loadAsFloat(gamma[c]) + loadAsFloat(beta[c]);
+    storeFromFloat(out[i],rmsActivation(v,activation)*m);
   }
 }
+
+template<bool NHWC, bool Residual, class T>
+static void launchRowRMSNorm(
+  T* trunk, const T* input, T* out, const T* gamma, const T* beta, const T* mask,
+  int nSize, int xySize, int cSize, float epsilon, int activation, cudaStream_t stream
+) {
+  int threads = 1;
+  while(threads < cSize && threads < targetNumThreads)
+    threads *= 2;
+  rowRMSNorm<NHWC,Residual><<<nSize*xySize,threads,threads*sizeof(float),stream>>>(
+    trunk,input,out,gamma,beta,mask,xySize,cSize,epsilon,activation);
+}
+
 
 // Lane count of a warp (CUDA) / wavefront (ROCm), for device code. On CUDA this is a literal so
 // the reduction unrolls and the warp-id arithmetic stays a shift. On ROCm it has to be the runtime
@@ -3760,10 +1930,10 @@ static constexpr int gpuWarpBlockMultiple = 64;
 //
 // Requires cSize % (2 * ELTS_PER_THREAD) == 0.
 
-template<int ELTS_PER_THREAD>
+template<int ELTS_PER_THREAD, bool Residual>
 __global__
 void rmsNormGammaBetaNHWCHalfVecKernel(
-  const half* in, half* out, const half* gamma, const half* beta, const half* mask,
+  half* trunk, const half* in, half* out, const half* gamma, const half* beta, const half* mask,
   int nSize, int xySize, int cSize, float epsilon, int activation
 ) {
 #ifdef KATAGO_GPU_SUPPORTS_FP16
@@ -3778,6 +1948,7 @@ void rmsNormGammaBetaNHWCHalfVecKernel(
   float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
 
   const half2* inRow2 = reinterpret_cast<const half2*>(in + (size_t)pos * cSize);
+  half2* trunkRow = Residual ? reinterpret_cast<half2*>(trunk + (size_t)pos*cSize) : nullptr;
   const half2* gamma2 = reinterpret_cast<const half2*>(gamma);
   const half2* beta2  = reinterpret_cast<const half2*>(beta);
   half2* outRow2 = reinterpret_cast<half2*>(out + (size_t)pos * cSize);
@@ -3789,6 +1960,13 @@ void rmsNormGammaBetaNHWCHalfVecKernel(
   for(int e = 0; e < ELTS_PER_THREAD; e++) {
     int idx2 = tid + e * blockDim.x;       // half2-pair index
     half2 v2 = inRow2[idx2];
+    if(Residual) {
+      const half2 prev = trunkRow[idx2];
+      const half lo = __float2half(__half2float(__low2half(prev)) + __half2float(__low2half(v2))*maskVal);
+      const half hi = __float2half(__half2float(__high2half(prev)) + __half2float(__high2half(v2))*maskVal);
+      v2 = __halves2half2(lo,hi);
+      trunkRow[idx2] = v2;
+    }
     float v0 = __half2float(__low2half(v2)) * maskVal;
     float v1 = __half2float(__high2half(v2)) * maskVal;
     vals[2*e]     = v0;
@@ -3843,242 +2021,7 @@ void rmsNormGammaBetaNHWCHalfVecKernel(
     outRow2[idx2] = __halves2half2(__float2half(o0), __float2half(o1));
   }
 #else
-  (void)in; (void)out; (void)gamma; (void)beta; (void)mask;
-  (void)nSize; (void)xySize; (void)cSize; (void)epsilon; (void)activation;
-#endif
-}
-
-// Generic (scalar) fallback for shapes the vectorized path can't handle.
-__global__
-void rmsNormGammaBetaNHWCHalfKernel(
-  const half* in, half* out, const half* gamma, const half* beta, const half* mask,
-  int nSize, int xySize, int cSize, float epsilon, int activation
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float rmsShared[];
-  int pos = blockIdx.x;
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
-    return;
-
-  float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-
-  const half* inRow = in + (size_t)pos * cSize;
-
-  float acc = 0.0f;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = __half2float(inRow[c]) * maskVal;
-    acc += val * val;
-  }
-  rmsShared[tid] = acc;
-  __syncthreads();
-  for(int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if(tid < s) rmsShared[tid] += rmsShared[tid + s];
-    __syncthreads();
-  }
-  float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
-
-  half* outRow = out + (size_t)pos * cSize;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = __half2float(inRow[c]) * maskVal * rms * __half2float(gamma[c]) + __half2float(beta[c]);
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[c] = __float2half(val);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-// Fused masked residual add + RMSNorm: trunk += delta * mask (rounded to storage precision),
-// then RMSNorm of the updated trunk into out. Numerically identical to
-// customCudaMaskedResidualAddNHWC followed by customCudaRMSNormGammaBetaNHWC, but reads the
-// data once instead of twice plus an extra round trip. out may alias delta: each row's delta
-// values are fully consumed before anything is written to that row of out.
-
-__global__
-void residualAddRmsNormGammaBetaNHWCKernel(
-  float* trunk, const float* delta, float* out, const float* gamma, const float* beta, const float* mask,
-  int nSize, int xySize, int cSize, float epsilon, int activation
-) {
-  extern __shared__ float rmsShared[];
-  int pos = blockIdx.x;
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
-    return;
-
-  float maskVal = (mask != NULL) ? mask[n * xySize + xy] : 1.0f;
-
-  float* trunkRow = trunk + (size_t)pos * cSize;
-  const float* deltaRow = delta + (size_t)pos * cSize;
-
-  float acc = 0.0f;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float t = trunkRow[c] + deltaRow[c] * maskVal;
-    trunkRow[c] = t;
-    float val = t * maskVal;
-    acc += val * val;
-  }
-  rmsShared[tid] = acc;
-  __syncthreads();
-  for(int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if(tid < s) rmsShared[tid] += rmsShared[tid + s];
-    __syncthreads();
-  }
-  float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
-
-  float* outRow = out + (size_t)pos * cSize;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = trunkRow[c] * maskVal * rms * gamma[c] + beta[c];
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[c] = val;
-  }
-}
-
-__global__
-void residualAddRmsNormGammaBetaNHWCHalfKernel(
-  half* trunk, const half* delta, half* out, const half* gamma, const half* beta, const half* mask,
-  int nSize, int xySize, int cSize, float epsilon, int activation
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float rmsShared[];
-  int pos = blockIdx.x;
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
-    return;
-
-  float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-
-  half* trunkRow = trunk + (size_t)pos * cSize;
-  const half* deltaRow = delta + (size_t)pos * cSize;
-
-  float acc = 0.0f;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    // Round through half so the stored trunk and the norm input match the unfused kernels.
-    half th = __float2half(__half2float(trunkRow[c]) + __half2float(deltaRow[c]) * maskVal);
-    trunkRow[c] = th;
-    float val = __half2float(th) * maskVal;
-    acc += val * val;
-  }
-  rmsShared[tid] = acc;
-  __syncthreads();
-  for(int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if(tid < s) rmsShared[tid] += rmsShared[tid + s];
-    __syncthreads();
-  }
-  float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
-
-  half* outRow = out + (size_t)pos * cSize;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = __half2float(trunkRow[c]) * maskVal * rms * __half2float(gamma[c]) + __half2float(beta[c]);
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[c] = __float2half(val);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
-}
-
-// Vectorized variant of the fused kernel, mirroring rmsNormGammaBetaNHWCHalfVecKernel
-// (same layout and reduction, see the comments there).
-template<int ELTS_PER_THREAD>
-__global__
-void residualAddRmsNormGammaBetaNHWCHalfVecKernel(
-  half* trunk, const half* delta, half* out, const half* gamma, const half* beta, const half* mask,
-  int nSize, int xySize, int cSize, float epsilon, int activation
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int pos = blockIdx.x;
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
-    return;
-
-  constexpr int VALS_PER_THREAD = 2 * ELTS_PER_THREAD;
-  float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-
-  half2* trunkRow2 = reinterpret_cast<half2*>(trunk + (size_t)pos * cSize);
-  const half2* deltaRow2 = reinterpret_cast<const half2*>(delta + (size_t)pos * cSize);
-  const half2* gamma2 = reinterpret_cast<const half2*>(gamma);
-  const half2* beta2  = reinterpret_cast<const half2*>(beta);
-  half2* outRow2 = reinterpret_cast<half2*>(out + (size_t)pos * cSize);
-
-  // Stage 1: residual add (rounded through half, matching the unfused kernels), write the
-  // updated trunk, keep the values in registers, and accumulate the sum of squares.
-  float vals[VALS_PER_THREAD];
-  float acc = 0.0f;
-  #pragma unroll
-  for(int e = 0; e < ELTS_PER_THREAD; e++) {
-    int idx2 = tid + e * blockDim.x;
-    half2 t2 = trunkRow2[idx2];
-    half2 d2 = deltaRow2[idx2];
-    half th0 = __float2half(__half2float(__low2half(t2)) + __half2float(__low2half(d2)) * maskVal);
-    half th1 = __float2half(__half2float(__high2half(t2)) + __half2float(__high2half(d2)) * maskVal);
-    trunkRow2[idx2] = __halves2half2(th0, th1);
-    float v0 = __half2float(th0) * maskVal;
-    float v1 = __half2float(th1) * maskVal;
-    vals[2*e]     = v0;
-    vals[2*e + 1] = v1;
-    acc += v0 * v0 + v1 * v1;
-  }
-
-  // Stage 2: warp reduce, then inter-warp reduce via shared memory.
-  acc = warpReduceSumFloat(acc);
-  __shared__ float warpSums[32];
-  int warpId = tid / KATAGO_WARP_LANES;
-  int laneId = tid % KATAGO_WARP_LANES;
-  if(laneId == 0) warpSums[warpId] = acc;
-  __syncthreads();
-
-  int numWarps = ((int)blockDim.x + KATAGO_WARP_LANES - 1) / KATAGO_WARP_LANES;
-  float total = 0.0f;
-  if(tid < numWarps) total = warpSums[tid];
-  if(tid < KATAGO_WARP_LANES) {
-    total = warpReduceSumFloat(total);
-    if(tid == 0) warpSums[0] = total;
-  }
-  __syncthreads();
-  float rms = rsqrtf(warpSums[0] / (float)cSize + epsilon);
-
-  // Stage 3: compute output, reusing `vals` from registers.
-  #pragma unroll
-  for(int e = 0; e < ELTS_PER_THREAD; e++) {
-    int idx2 = tid + e * blockDim.x;
-    half2 g2 = gamma2[idx2];
-    half2 b2 = beta2[idx2];
-    float o0 = vals[2*e]     * rms * __half2float(__low2half(g2)) + __half2float(__low2half(b2));
-    float o1 = vals[2*e + 1] * rms * __half2float(__high2half(g2)) + __half2float(__high2half(b2));
-    if(activation == ACTIVATION_RELU) {
-      o0 = fmaxf(o0, 0.0f);
-      o1 = fmaxf(o1, 0.0f);
-    } else if(activation == ACTIVATION_MISH) {
-      o0 = mishf(o0);
-      o1 = mishf(o1);
-    } else if(activation == ACTIVATION_SILU) {
-      o0 = siluf(o0);
-      o1 = siluf(o1);
-    }
-    o0 *= maskVal;
-    o1 *= maskVal;
-    outRow2[idx2] = __halves2half2(__float2half(o0), __float2half(o1));
-  }
-#else
-  (void)trunk; (void)delta; (void)out; (void)gamma; (void)beta; (void)mask;
+  (void)trunk; (void)in; (void)out; (void)gamma; (void)beta; (void)mask;
   (void)nSize; (void)xySize; (void)cSize; (void)epsilon; (void)activation;
 #endif
 }
@@ -4190,6 +2133,36 @@ static bool tryLaunchRmsNormWaveRow(
 }
 #endif  // KATAGO_GPU_HIP
 
+// Vectorize whole pairs only. Each block must be a whole number of
+// CUDA warps or AMD wavefronts, with at most 512 threads.
+template<bool Residual>
+static void launchHalfRMSNormNHWC(
+  half* trunk, const half* input, half* out, const half* gamma, const half* beta, const half* mask,
+  int nSize, int xySize, int cSize, float epsilon, int activation, cudaStream_t stream
+) {
+  const int positions = nSize*xySize;
+#ifdef KATAGO_GPU_HIP
+  if(tryLaunchRmsNormWaveRow<Residual>(trunk,input,out,gamma,beta,mask,positions,cSize,epsilon,activation,stream))
+    return;
+#endif
+  if(cSize % 2 == 0) {
+    const int pairs = cSize/2;
+    auto tryPairs = [&](auto count) {
+      constexpr int elements = decltype(count)::value;
+      if(pairs % (elements*gpuWarpBlockMultiple) != 0 || pairs/elements > 512)
+        return false;
+      rmsNormGammaBetaNHWCHalfVecKernel<elements,Residual><<<positions,pairs/elements,0,stream>>>(
+        trunk,input,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation);
+      return true;
+    };
+    if(tryPairs(std::integral_constant<int,1>{}) || tryPairs(std::integral_constant<int,2>{}) ||
+       tryPairs(std::integral_constant<int,4>{}))
+      return;
+  }
+  launchRowRMSNorm<true,Residual>(trunk,input,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
+}
+
+
 void customCudaMaskedResidualAddRMSNormNHWC(
   float* trunk, const float* delta, float* out, const float* gamma, const float* beta, const float* mask,
   int nSize, int xySize, int cSize, float epsilon, int activation, cudaStream_t stream
@@ -4198,11 +2171,7 @@ void customCudaMaskedResidualAddRMSNormNHWC(
   int totalPositions = nSize * xySize;
   if(totalPositions <= 0)
     return;
-  int threads = 1;
-  while(threads < cSize && threads < targetNumThreads) threads *= 2;
-  int sharedMem = threads * sizeof(float);
-  residualAddRmsNormGammaBetaNHWCKernel<<<totalPositions, threads, sharedMem, stream>>>(
-    trunk, delta, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
+  launchRowRMSNorm<true,true,float>(trunk,delta,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
 }
 void customCudaMaskedResidualAddRMSNormNHWC(
   half* trunk, const half* delta, half* out, const half* gamma, const half* beta, const half* mask,
@@ -4212,34 +2181,7 @@ void customCudaMaskedResidualAddRMSNormNHWC(
   int totalPositions = nSize * xySize;
   if(totalPositions <= 0)
     return;
-#ifdef KATAGO_GPU_HIP
-  if(tryLaunchRmsNormWaveRow<true>(trunk, delta, out, gamma, beta, mask, totalPositions, cSize, epsilon, activation, stream))
-    return;
-#endif
-  // Same vectorized-path eligibility as customCudaRMSNormGammaBetaNHWC.
-  if(cSize % 2 == 0) {
-    int halfPairs = cSize / 2;
-    if(halfPairs <= 512 && halfPairs % gpuWarpBlockMultiple == 0) {
-      residualAddRmsNormGammaBetaNHWCHalfVecKernel<1><<<totalPositions, halfPairs, 0, stream>>>(
-        trunk, delta, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-      return;
-    }
-    if(halfPairs % (2 * gpuWarpBlockMultiple) == 0 && halfPairs / 2 <= 512) {
-      residualAddRmsNormGammaBetaNHWCHalfVecKernel<2><<<totalPositions, halfPairs / 2, 0, stream>>>(
-        trunk, delta, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-      return;
-    }
-    if(halfPairs % (4 * gpuWarpBlockMultiple) == 0 && halfPairs / 4 <= 512) {
-      residualAddRmsNormGammaBetaNHWCHalfVecKernel<4><<<totalPositions, halfPairs / 4, 0, stream>>>(
-        trunk, delta, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-      return;
-    }
-  }
-  int threads = 1;
-  while(threads < cSize && threads < targetNumThreads) threads *= 2;
-  int sharedMem = threads * sizeof(float);
-  residualAddRmsNormGammaBetaNHWCHalfKernel<<<totalPositions, threads, sharedMem, stream>>>(
-    trunk, delta, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
+  launchHalfRMSNormNHWC<true>(trunk,delta,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
 }
 
 void customCudaRMSNormGammaBetaNHWC(
@@ -4250,11 +2192,7 @@ void customCudaRMSNormGammaBetaNHWC(
   int totalPositions = nSize * xySize;
   if(totalPositions <= 0)
     return;
-  int threads = 1;
-  while(threads < cSize && threads < targetNumThreads) threads *= 2;
-  int sharedMem = threads * sizeof(float);
-  rmsNormGammaBetaNHWCKernel<<<totalPositions, threads, sharedMem, stream>>>(
-    in, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
+  launchRowRMSNorm<true,false,float>(nullptr,in,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
 }
 void customCudaRMSNormGammaBetaNHWC(
   const half* in, half* out, const half* gamma, const half* beta, const half* mask,
@@ -4285,125 +2223,7 @@ void customCudaRMSNormGammaBetaNHWC(
     }
   }
 #endif
-#ifdef KATAGO_GPU_HIP
-  if(tryLaunchRmsNormWaveRow<false>(NULL, in, out, gamma, beta, mask, totalPositions, cSize, epsilon, activation, stream))
-    return;
-#endif
-  // Vectorized path: cSize must be even (use half2). Pick ELTS_PER_THREAD so we end up with a
-  // thread count that is a whole number of warps and <= 512.
-  // For cSize=192 -> 96 half2 pairs -> 96 threads, 1 elt/thread.
-  // For cSize=320 -> 160 half2 pairs -> 160 threads, 1 elt/thread.
-  // On CUDA, multiples of 128 up to 1024 normally take the warp kernel above instead.
-  // Larger cSize -> 2 or more pairs per thread. Note the multi-pair branches engage only for
-  // cSize > 1024, wider than any model in the standard test suites. To validate changes to
-  // them, temporarily disable the earlier branches so an existing test model takes the
-  // multi-pair path (any whole-warp block size is valid) and run testgpuerror.
-  if(cSize % 2 == 0) {
-    int halfPairs = cSize / 2;
-    if(halfPairs <= 512 && halfPairs % gpuWarpBlockMultiple == 0) {
-      rmsNormGammaBetaNHWCHalfVecKernel<1><<<totalPositions, halfPairs, 0, stream>>>(
-        in, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-      return;
-    }
-    if(halfPairs % (2 * gpuWarpBlockMultiple) == 0 && halfPairs / 2 <= 512) {
-      rmsNormGammaBetaNHWCHalfVecKernel<2><<<totalPositions, halfPairs / 2, 0, stream>>>(
-        in, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-      return;
-    }
-    if(halfPairs % (4 * gpuWarpBlockMultiple) == 0 && halfPairs / 4 <= 512) {
-      rmsNormGammaBetaNHWCHalfVecKernel<4><<<totalPositions, halfPairs / 4, 0, stream>>>(
-        in, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-      return;
-    }
-  }
-  // Fallback to scalar kernel for shapes the vectorized path cannot cover.
-  int threads = 1;
-  while(threads < cSize && threads < targetNumThreads) threads *= 2;
-  int sharedMem = threads * sizeof(float);
-  rmsNormGammaBetaNHWCHalfKernel<<<totalPositions, threads, sharedMem, stream>>>(
-    in, out, gamma, beta, mask, nSize, xySize, cSize, epsilon, activation);
-}
-
-// NCHW variant: input/output [n, c, xy], gamma/beta [c], mask [n, xy]
-// Each block handles one (n, xy) position. Need to stride over channels.
-__global__
-void rmsNormGammaBetaNCHWKernel(
-  const float* in, float* out, const float* gamma, const float* beta, const float* mask,
-  int nSize, int cSize, int xySize, float epsilon, int activation
-) {
-  extern __shared__ float rmsShared[];
-  int pos = blockIdx.x; // n * xySize + xy
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
-    return;
-
-  float maskVal = (mask != NULL) ? mask[n * xySize + xy] : 1.0f;
-
-  float acc = 0.0f;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = in[(n * cSize + c) * xySize + xy] * maskVal;
-    acc += val * val;
-  }
-  rmsShared[tid] = acc;
-  __syncthreads();
-  for(int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if(tid < s) rmsShared[tid] += rmsShared[tid + s];
-    __syncthreads();
-  }
-  float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
-
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = in[(n * cSize + c) * xySize + xy] * maskVal * rms * gamma[c] + beta[c];
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    out[(n * cSize + c) * xySize + xy] = val;
-  }
-}
-
-__global__
-void rmsNormGammaBetaNCHWHalfKernel(
-  const half* in, half* out, const half* gamma, const half* beta, const half* mask,
-  int nSize, int cSize, int xySize, float epsilon, int activation
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  extern __shared__ float rmsShared[];
-  int pos = blockIdx.x;
-  int tid = threadIdx.x;
-  int n = pos / xySize;
-  int xy = pos % xySize;
-  if(n >= nSize)
-    return;
-
-  float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-
-  float acc = 0.0f;
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = __half2float(in[(n * cSize + c) * xySize + xy]) * maskVal;
-    acc += val * val;
-  }
-  rmsShared[tid] = acc;
-  __syncthreads();
-  for(int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if(tid < s) rmsShared[tid] += rmsShared[tid + s];
-    __syncthreads();
-  }
-  float rms = rsqrtf(rmsShared[0] / (float)cSize + epsilon);
-
-  for(int c = tid; c < cSize; c += blockDim.x) {
-    float val = __half2float(in[(n * cSize + c) * xySize + xy]) * maskVal * rms * __half2float(gamma[c]) + __half2float(beta[c]);
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    out[(n * cSize + c) * xySize + xy] = __float2half(val);
-  }
-#else
-  //Do nothing, FP16 not supported
-#endif
+  launchHalfRMSNormNHWC<false>(nullptr,in,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
 }
 
 void customCudaRMSNormGammaBetaNCHW(
@@ -4414,11 +2234,7 @@ void customCudaRMSNormGammaBetaNCHW(
   int totalPositions = nSize * xySize;
   if(totalPositions <= 0)
     return;
-  int threads = 1;
-  while(threads < cSize && threads < targetNumThreads) threads *= 2;
-  int sharedMem = threads * sizeof(float);
-  rmsNormGammaBetaNCHWKernel<<<totalPositions, threads, sharedMem, stream>>>(
-    in, out, gamma, beta, mask, nSize, cSize, xySize, epsilon, activation);
+  launchRowRMSNorm<false,false,float>(nullptr,in,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
 }
 void customCudaRMSNormGammaBetaNCHW(
   const half* in, half* out, const half* gamma, const half* beta, const half* mask,
@@ -4428,11 +2244,7 @@ void customCudaRMSNormGammaBetaNCHW(
   int totalPositions = nSize * xySize;
   if(totalPositions <= 0)
     return;
-  int threads = 1;
-  while(threads < cSize && threads < targetNumThreads) threads *= 2;
-  int sharedMem = threads * sizeof(float);
-  rmsNormGammaBetaNCHWHalfKernel<<<totalPositions, threads, sharedMem, stream>>>(
-    in, out, gamma, beta, mask, nSize, cSize, xySize, epsilon, activation);
+  launchRowRMSNorm<false,false,half>(nullptr,in,out,gamma,beta,mask,nSize,xySize,cSize,epsilon,activation,stream);
 }
 
 //--------------------------------------------------------------------------------------------------------------
@@ -4502,7 +2314,7 @@ void spatialRMSNormSumSqKernel(
 
 template<bool IS_NHWC>
 __global__
-void spatialRMSNormSumSqHalfKernel(
+void spatialRMSNormSumSqKernel(
   const half* in, const half* mask, float* partialBuf,
   int totalElems, int cSize, int xySize, int numBlocksPerBatch, int partialStride
 ) {
@@ -4565,149 +2377,53 @@ void spatialRMSNormReduceKernel(
   sumSqBuf[n * partialStride + numBlocksPerBatch] = total;
 }
 
-// Pass 3 (apply): NHWC. grid (numApplyBlocks, nSize). Flat over C*xy; recover c = i % cSize, xy = i / cSize.
-__global__
-void spatialRMSNormApplyNHWCKernel(
-  const float* in, float* out, const float* gamma, const float* beta, const float* mask,
-  const float* maskSum, const float* sumSqBuf,
-  int totalElems, int cSize, int xySize, float epsilon, int activation, int numBlocksPerBatch, int partialStride
+// Pass 3. The scalar path differs only in the mapping of a flat index to
+// (channel,xy). With even channels the NHWC half2 path shares a mask across
+// the two channels and keeps the original vectorized memory accesses.
+template<bool NHWC, class T>
+__global__ void applySpatialRMSNorm(
+  const T* in, T* out, const T* gamma, const T* beta, const T* mask,
+  const float* maskSum, const float* sumSq, int total, int channels, int spatial,
+  float epsilon, int activation, int partials, int partialStride
 ) {
-  int n = blockIdx.y;
-  float mSum = maskSum[n];
-  float totalSize = mSum * (float)cSize;
-  float rms = rsqrtf(sumSqBuf[n * partialStride + numBlocksPerBatch] / totalSize + epsilon);
-
-  const float* inRow = in + (size_t)n * totalElems;
-  float* outRow = out + (size_t)n * totalElems;
-
-  for(int i = blockIdx.x * blockDim.x + threadIdx.x; i < totalElems; i += blockDim.x * gridDim.x) {
-    int xy = i / cSize;
-    int c = i - xy * cSize;
-    float maskVal = (mask != NULL) ? mask[n * xySize + xy] : 1.0f;
-    float val = inRow[i] * maskVal * rms * gamma[c] + beta[c];
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[i] = val;
-  }
-}
-
-__global__
-void spatialRMSNormApplyNHWCHalfKernel(
-  const half* in, half* out, const half* gamma, const half* beta, const half* mask,
-  const float* maskSum, const float* sumSqBuf,
-  int totalElems, int cSize, int xySize, float epsilon, int activation, int numBlocksPerBatch, int partialStride
-) {
-#ifdef KATAGO_GPU_SUPPORTS_FP16
-  int n = blockIdx.y;
-  float mSum = maskSum[n];
-  float totalSize = mSum * (float)cSize;
-  float rms = rsqrtf(sumSqBuf[n * partialStride + numBlocksPerBatch] / totalSize + epsilon);
-
-  const half* inRow = in + (size_t)n * totalElems;
-  half* outRow = out + (size_t)n * totalElems;
-
-  // half2 path: a pair (i, i+1) shares xy/mask; gamma/beta indexed at c, c+1.
-  if((cSize & 1) == 0) {
-    int totalPairs = totalElems >> 1;
-    int cPairs = cSize >> 1;
-    const half2* inRow2 = reinterpret_cast<const half2*>(inRow);
-    const half2* gamma2 = reinterpret_cast<const half2*>(gamma);
-    const half2* beta2 = reinterpret_cast<const half2*>(beta);
-    half2* outRow2 = reinterpret_cast<half2*>(outRow);
-    for(int p = blockIdx.x * blockDim.x + threadIdx.x; p < totalPairs; p += blockDim.x * gridDim.x) {
-      int xy = p / cPairs;
-      int cp = p - xy * cPairs;
-      float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-      half2 v2 = inRow2[p];
-      half2 g2 = gamma2[cp];
-      half2 b2 = beta2[cp];
-      float o0 = __half2float(__low2half(v2)) * maskVal * rms * __half2float(__low2half(g2)) + __half2float(__low2half(b2));
-      float o1 = __half2float(__high2half(v2)) * maskVal * rms * __half2float(__high2half(g2)) + __half2float(__high2half(b2));
-      if(activation == ACTIVATION_RELU) { o0 = fmaxf(o0, 0.0f); o1 = fmaxf(o1, 0.0f); }
-      else if(activation == ACTIVATION_MISH) { o0 = mishf(o0); o1 = mishf(o1); }
-      else if(activation == ACTIVATION_SILU) { o0 = siluf(o0); o1 = siluf(o1); }
-      o0 *= maskVal; o1 *= maskVal;
-      outRow2[p] = __halves2half2(__float2half(o0), __float2half(o1));
-    }
-  }
-  else {
-    for(int i = blockIdx.x * blockDim.x + threadIdx.x; i < totalElems; i += blockDim.x * gridDim.x) {
-      int xy = i / cSize;
-      int c = i - xy * cSize;
-      float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-      float val = __half2float(inRow[i]) * maskVal * rms * __half2float(gamma[c]) + __half2float(beta[c]);
-      if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-      else if(activation == ACTIVATION_MISH) val = mishf(val);
-      else if(activation == ACTIVATION_SILU) val = siluf(val);
-      val *= maskVal;
-      outRow[i] = __float2half(val);
-    }
-  }
-#else
-  //Do nothing, FP16 not supported
+#ifndef KATAGO_GPU_SUPPORTS_FP16
+  if(std::is_same<T,half>::value)
+    return;
 #endif
-}
-
-// Pass 3 (apply): NCHW. Flat over C*xy; recover c = i / xySize, xy = i % xySize.
-__global__
-void spatialRMSNormApplyNCHWKernel(
-  const float* in, float* out, const float* gamma, const float* beta, const float* mask,
-  const float* maskSum, const float* sumSqBuf,
-  int totalElems, int cSize, int xySize, float epsilon, int activation, int numBlocksPerBatch, int partialStride
-) {
-  int n = blockIdx.y;
-  float mSum = maskSum[n];
-  float totalSize = mSum * (float)cSize;
-  float rms = rsqrtf(sumSqBuf[n * partialStride + numBlocksPerBatch] / totalSize + epsilon);
-
-  const float* inRow = in + (size_t)n * totalElems;
-  float* outRow = out + (size_t)n * totalElems;
-
-  for(int i = blockIdx.x * blockDim.x + threadIdx.x; i < totalElems; i += blockDim.x * gridDim.x) {
-    int c = i / xySize;
-    int xy = i - c * xySize;
-    float maskVal = (mask != NULL) ? mask[n * xySize + xy] : 1.0f;
-    float val = inRow[i] * maskVal * rms * gamma[c] + beta[c];
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[i] = val;
-  }
-}
-
-__global__
-void spatialRMSNormApplyNCHWHalfKernel(
-  const half* in, half* out, const half* gamma, const half* beta, const half* mask,
-  const float* maskSum, const float* sumSqBuf,
-  int totalElems, int cSize, int xySize, float epsilon, int activation, int numBlocksPerBatch, int partialStride
-) {
+  const int n = blockIdx.y;
+  const float denominator = maskSum[n] * (float)channels;
+  const float rms = rsqrtf(sumSq[n*partialStride + partials] / denominator + epsilon);
+  const T* src = in + (size_t)n * total;
+  T* dst = out + (size_t)n * total;
+  const int start = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = blockDim.x * gridDim.x;
 #ifdef KATAGO_GPU_SUPPORTS_FP16
-  int n = blockIdx.y;
-  float mSum = maskSum[n];
-  float totalSize = mSum * (float)cSize;
-  float rms = rsqrtf(sumSqBuf[n * partialStride + numBlocksPerBatch] / totalSize + epsilon);
-
-  const half* inRow = in + (size_t)n * totalElems;
-  half* outRow = out + (size_t)n * totalElems;
-
-  for(int i = blockIdx.x * blockDim.x + threadIdx.x; i < totalElems; i += blockDim.x * gridDim.x) {
-    int c = i / xySize;
-    int xy = i - c * xySize;
-    float maskVal = (mask != NULL) ? __half2float(mask[n * xySize + xy]) : 1.0f;
-    float val = __half2float(inRow[i]) * maskVal * rms * __half2float(gamma[c]) + __half2float(beta[c]);
-    if(activation == ACTIVATION_RELU) val = fmaxf(val, 0.0f);
-    else if(activation == ACTIVATION_MISH) val = mishf(val);
-    else if(activation == ACTIVATION_SILU) val = siluf(val);
-    val *= maskVal;
-    outRow[i] = __float2half(val);
+  if(NHWC && std::is_same<T,half>::value && channels%2 == 0) {
+    const int pairs = channels/2;
+    for(int i = start; i < total/2; i += stride) {
+      const int xy = i / pairs;
+      const int pair = i - xy*pairs;
+      const float m = mask != nullptr ? loadAsFloat(mask[n*spatial+xy]) : 1.0f;
+      const half2 v = reinterpret_cast<const half2*>(src)[i];
+      const half2 g = reinterpret_cast<const half2*>(gamma)[pair];
+      const half2 b = reinterpret_cast<const half2*>(beta)[pair];
+      const float lo = __half2float(__low2half(v)) * m * rms * __half2float(__low2half(g)) + __half2float(__low2half(b));
+      const float hi = __half2float(__high2half(v)) * m * rms * __half2float(__high2half(g)) + __half2float(__high2half(b));
+      reinterpret_cast<half2*>(dst)[i] = __halves2half2(
+        __float2half(rmsActivation(lo,activation)*m),__float2half(rmsActivation(hi,activation)*m));
+    }
+    return;
   }
-#else
-  //Do nothing, FP16 not supported
 #endif
+  for(int i = start; i < total; i += stride) {
+    const int xy = NHWC ? i / channels : i % spatial;
+    const int c = NHWC ? i % channels : i / spatial;
+    const float m = mask != nullptr ? loadAsFloat(mask[n*spatial+xy]) : 1.0f;
+    const float v = loadAsFloat(src[i]) * m * rms * loadAsFloat(gamma[c]) + loadAsFloat(beta[c]);
+    storeFromFloat(dst[i],rmsActivation(v,activation)*m);
+  }
 }
+
 
 //-- Host launchers ----------------------------------------------------------------------------------
 
@@ -4718,115 +2434,62 @@ static int spatialRMSNormApplyBlocks(int totalElems, int threads) {
   return blocks;
 }
 
+template<bool NHWC, class T>
+static void launchSpatialRMSNorm(
+  const T* in, T* out, const T* gamma, const T* beta, const T* mask, const float* maskSum,
+  int n, int c, int xy, float epsilon, int activation, float* scratch, cudaStream_t stream
+) {
+  if(n <= 0)
+    return;
+  const char* name = NHWC ? "customCudaSpatialRMSNormNHWC" : "customCudaSpatialRMSNormNCHW";
+  if(n > 65535)
+    throw std::runtime_error(std::string(name) + ": nSize too large");
+  checkBufferIndexFitsInt(n,c,xy,name);
+
+  const int total = xy*c;
+  const int partials = spatialRMSNormBlocksPerBatch(total);
+  constexpr int stride = CUDA_SPATIAL_RMSNORM_SUMSQ_STRIDE;
+  const int threads = targetNumThreads;
+  spatialRMSNormSumSqKernel<NHWC><<<dim3(partials,n),threads,threads*sizeof(float),stream>>>(
+    in,mask,scratch,total,c,xy,partials,stride);
+  spatialRMSNormReduceKernel<<<n,1,0,stream>>>(scratch,scratch,partials,stride);
+  // As before, count pairs for the common half NHWC shape. The grid-stride
+  // loop covers any remaining values when the channel count is odd.
+  const int work = NHWC && std::is_same<T,half>::value ? total/2 : total;
+  const int blocks = spatialRMSNormApplyBlocks(work,threads);
+  applySpatialRMSNorm<NHWC><<<dim3(blocks,n),threads,0,stream>>>(
+    in,out,gamma,beta,mask,maskSum,scratch,total,c,xy,epsilon,activation,partials,stride);
+}
+
+
 void customCudaSpatialRMSNormNHWC(
   const float* in, float* out, const float* gamma, const float* beta, const float* mask, const float* maskSum,
   int nSize, int xySize, int cSize, float epsilon, int activation, float* sumSqBuf, cudaStream_t stream
 ) {
-  if(nSize <= 0)
-    return;
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaSpatialRMSNormNHWC: nSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaSpatialRMSNormNHWC");
-  int totalElems = xySize * cSize;
-  int numBlocksPerBatch = spatialRMSNormBlocksPerBatch(totalElems);
-  int partialStride = SPATIAL_RMSNORM_BLOCKS_PER_BATCH + 1;
-
-  int threads1 = targetNumThreads;
-  int sharedMem1 = threads1 * sizeof(float);
-  dim3 grid1(numBlocksPerBatch, nSize);
-  spatialRMSNormSumSqKernel<true><<<grid1, threads1, sharedMem1, stream>>>(
-    in, mask, sumSqBuf, totalElems, cSize, xySize, numBlocksPerBatch, partialStride);
-
-  spatialRMSNormReduceKernel<<<nSize, 1, 0, stream>>>(sumSqBuf, sumSqBuf, numBlocksPerBatch, partialStride);
-
-  int threads2 = targetNumThreads;
-  int applyBlocks = spatialRMSNormApplyBlocks(totalElems, threads2);
-  dim3 grid2(applyBlocks, nSize);
-  spatialRMSNormApplyNHWCKernel<<<grid2, threads2, 0, stream>>>(
-    in, out, gamma, beta, mask, maskSum, sumSqBuf, totalElems, cSize, xySize, epsilon, activation, numBlocksPerBatch, partialStride);
+  launchSpatialRMSNorm<true>(
+    in,out,gamma,beta,mask,maskSum,nSize,cSize,xySize,epsilon,activation,sumSqBuf,stream);
 }
+
 void customCudaSpatialRMSNormNHWC(
   const half* in, half* out, const half* gamma, const half* beta, const half* mask, const float* maskSum,
   int nSize, int xySize, int cSize, float epsilon, int activation, float* sumSqBuf, cudaStream_t stream
 ) {
-  if(nSize <= 0)
-    return;
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaSpatialRMSNormNHWC: nSize too large");
-  checkBufferIndexFitsInt(nSize, xySize, cSize, "customCudaSpatialRMSNormNHWC");
-  int totalElems = xySize * cSize;
-  int numBlocksPerBatch = spatialRMSNormBlocksPerBatch(totalElems);
-  int partialStride = SPATIAL_RMSNORM_BLOCKS_PER_BATCH + 1;
-
-  int threads1 = targetNumThreads;
-  int sharedMem1 = threads1 * sizeof(float);
-  dim3 grid1(numBlocksPerBatch, nSize);
-  spatialRMSNormSumSqHalfKernel<true><<<grid1, threads1, sharedMem1, stream>>>(
-    in, mask, sumSqBuf, totalElems, cSize, xySize, numBlocksPerBatch, partialStride);
-
-  spatialRMSNormReduceKernel<<<nSize, 1, 0, stream>>>(sumSqBuf, sumSqBuf, numBlocksPerBatch, partialStride);
-
-  int threads2 = targetNumThreads;
-  //totalElems/2: the half kernel processes half2 pairs when cSize is even, the common case.
-  //For odd cSize it falls back to a scalar loop and this undercounts blocks, which
-  //grid-striding keeps correct.
-  int applyBlocks = spatialRMSNormApplyBlocks(totalElems / 2, threads2);
-  dim3 grid2(applyBlocks, nSize);
-  spatialRMSNormApplyNHWCHalfKernel<<<grid2, threads2, 0, stream>>>(
-    in, out, gamma, beta, mask, maskSum, sumSqBuf, totalElems, cSize, xySize, epsilon, activation, numBlocksPerBatch, partialStride);
+  launchSpatialRMSNorm<true>(
+    in,out,gamma,beta,mask,maskSum,nSize,cSize,xySize,epsilon,activation,sumSqBuf,stream);
 }
 
 void customCudaSpatialRMSNormNCHW(
   const float* in, float* out, const float* gamma, const float* beta, const float* mask, const float* maskSum,
   int nSize, int cSize, int xySize, float epsilon, int activation, float* sumSqBuf, cudaStream_t stream
 ) {
-  if(nSize <= 0)
-    return;
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaSpatialRMSNormNCHW: nSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaSpatialRMSNormNCHW");
-  int totalElems = cSize * xySize;
-  int numBlocksPerBatch = spatialRMSNormBlocksPerBatch(totalElems);
-  int partialStride = SPATIAL_RMSNORM_BLOCKS_PER_BATCH + 1;
-
-  int threads1 = targetNumThreads;
-  int sharedMem1 = threads1 * sizeof(float);
-  dim3 grid1(numBlocksPerBatch, nSize);
-  spatialRMSNormSumSqKernel<false><<<grid1, threads1, sharedMem1, stream>>>(
-    in, mask, sumSqBuf, totalElems, cSize, xySize, numBlocksPerBatch, partialStride);
-
-  spatialRMSNormReduceKernel<<<nSize, 1, 0, stream>>>(sumSqBuf, sumSqBuf, numBlocksPerBatch, partialStride);
-
-  int threads2 = targetNumThreads;
-  int applyBlocks = spatialRMSNormApplyBlocks(totalElems, threads2);
-  dim3 grid2(applyBlocks, nSize);
-  spatialRMSNormApplyNCHWKernel<<<grid2, threads2, 0, stream>>>(
-    in, out, gamma, beta, mask, maskSum, sumSqBuf, totalElems, cSize, xySize, epsilon, activation, numBlocksPerBatch, partialStride);
+  launchSpatialRMSNorm<false>(
+    in,out,gamma,beta,mask,maskSum,nSize,cSize,xySize,epsilon,activation,sumSqBuf,stream);
 }
+
 void customCudaSpatialRMSNormNCHW(
   const half* in, half* out, const half* gamma, const half* beta, const half* mask, const float* maskSum,
   int nSize, int cSize, int xySize, float epsilon, int activation, float* sumSqBuf, cudaStream_t stream
 ) {
-  if(nSize <= 0)
-    return;
-  if(nSize > 65535)
-    throw std::runtime_error("customCudaSpatialRMSNormNCHW: nSize too large");
-  checkBufferIndexFitsInt(nSize, cSize, xySize, "customCudaSpatialRMSNormNCHW");
-  int totalElems = cSize * xySize;
-  int numBlocksPerBatch = spatialRMSNormBlocksPerBatch(totalElems);
-  int partialStride = SPATIAL_RMSNORM_BLOCKS_PER_BATCH + 1;
-
-  int threads1 = targetNumThreads;
-  int sharedMem1 = threads1 * sizeof(float);
-  dim3 grid1(numBlocksPerBatch, nSize);
-  spatialRMSNormSumSqHalfKernel<false><<<grid1, threads1, sharedMem1, stream>>>(
-    in, mask, sumSqBuf, totalElems, cSize, xySize, numBlocksPerBatch, partialStride);
-
-  spatialRMSNormReduceKernel<<<nSize, 1, 0, stream>>>(sumSqBuf, sumSqBuf, numBlocksPerBatch, partialStride);
-
-  int threads2 = targetNumThreads;
-  int applyBlocks = spatialRMSNormApplyBlocks(totalElems, threads2);
-  dim3 grid2(applyBlocks, nSize);
-  spatialRMSNormApplyNCHWHalfKernel<<<grid2, threads2, 0, stream>>>(
-    in, out, gamma, beta, mask, maskSum, sumSqBuf, totalElems, cSize, xySize, epsilon, activation, numBlocksPerBatch, partialStride);
+  launchSpatialRMSNorm<false>(
+    in,out,gamma,beta,mask,maskSum,nSize,cSize,xySize,epsilon,activation,sumSqBuf,stream);
 }

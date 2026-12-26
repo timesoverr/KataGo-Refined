@@ -16,13 +16,13 @@
 #include "../program/playsettings.h"
 
 struct InitialPosition {
-  Board board;
-  BoardHistory hist;
-  Player pla;
-  bool isPlainFork;
-  bool isSekiFork;
-  bool isHintFork;
-  double trainingWeight;
+  Board board{};
+  BoardHistory hist{};
+  Player pla = C_EMPTY;
+  bool isPlainFork = false;
+  bool isSekiFork = false;
+  bool isHintFork = false;
+  double trainingWeight = 1.0;
 
   InitialPosition();
   InitialPosition(const Board& board, const BoardHistory& hist, Player pla, bool isPlainFork, bool isSekiFork, bool isHintFork, double trainingWeight);
@@ -128,11 +128,11 @@ class GameInitializer {
     Rules& rulesOut, int& encorePhaseOut, std::string& errorMessage
   ) const;
 
-  std::vector<std::pair<int,int>> getAllowedBSizes() const;
-  int getMinBoardXSize() const;
-  int getMinBoardYSize() const;
-  int getMaxBoardXSize() const;
-  int getMaxBoardYSize() const;
+  std::vector<std::pair<int,int>> getAllowedBSizes() const { return allowedBSizes; }
+  int getMinBoardXSize() const { return minBoardXSize; }
+  int getMinBoardYSize() const { return minBoardYSize; }
+  int getMaxBoardXSize() const { return maxBoardXSize; }
+  int getMaxBoardYSize() const { return maxBoardYSize; }
 
  private:
   void initShared(ConfigParser& cfg, Logger& logger);
@@ -225,7 +225,7 @@ class MatchPairer {
   MatchPairer& operator=(const MatchPairer&) = delete;
 
   //Get the total number of games that the matchpairer will generate
-  int64_t getNumGamesTotalToGenerate() const;
+  int64_t getNumGamesTotalToGenerate() const { return numGamesTotal; }
 
   //Get next matchup and log stuff
   bool getMatchup(
@@ -239,14 +239,14 @@ class MatchPairer {
   const std::vector<SearchParams> baseParamss;
   const std::vector<std::pair<int,int>> matchupsPerRound;
 
-  std::vector<std::pair<int,int>> nextMatchups;
-  Rand rand;
+  std::vector<std::pair<int,int>> nextMatchups{};
+  Rand rand{};
 
-  int64_t numGamesStartedSoFar;
+  int64_t numGamesStartedSoFar = 0;
   const int64_t numGamesTotal;
-  int64_t logGamesEvery;
+  int64_t logGamesEvery{};
 
-  std::mutex getMatchupMutex;
+  std::mutex getMatchupMutex{};
 
   std::pair<int,int> getMatchupPairUnsynchronized();
 };
@@ -327,12 +327,12 @@ namespace Play {
 //Class for running a game and enqueueing the result as training data.
 //Wraps together most of the neural-net-independent parameters to spawn and run a full game.
 class GameRunner {
-  bool logSearchInfo;
-  bool logMoves;
-  int maxMovesPerGame;
-  bool clearBotBeforeSearch;
+  bool logSearchInfo{};
+  bool logMoves{};
+  int maxMovesPerGame{};
+  bool clearBotBeforeSearch{};
   PlaySettings playSettings;
-  GameInitializer* gameInit;
+  GameInitializer* gameInit = nullptr;
 
 public:
   GameRunner(ConfigParser& cfg, const PlaySettings& playSettings, Logger& logger);
@@ -360,7 +360,7 @@ public:
     const InitialPosition* chosenFork = NULL
   );
 
-  const GameInitializer* getGameInitializer() const;
+  const GameInitializer* getGameInitializer() const { return gameInit; }
 
 };
 

@@ -88,20 +88,20 @@ struct BoardHistory {
   std::vector<Hash128> koHashHistory;
   //The index of the first turn for which we have a koHashHistory (since depending on rules, passes may clear it).
   //Index 0 = starting state, index 1 = state after move 0, index 2 = state after move 1, etc...
-  size_t firstTurnIdxWithKoHistory;
+  size_t firstTurnIdxWithKoHistory = 0;
 
   //The board and player to move as of the very start, before moveHistory.
   Board initialBoard;
-  Player initialPla;
-  int initialEncorePhase;
+  Player initialPla = P_BLACK;
+  int initialEncorePhase = 0;
   //The "turn number" as of the initial board. Does not affect any rules, but possibly uses may
   //care about this number, for cases where we set up a position from midgame.
-  int64_t initialTurnNumber;
+  int64_t initialTurnNumber = 0;
   //The scoring state as of the start of the history, before moveHistory.
   ScoringState initialScoringState;
   //How we count handicap at the start of the game. Set manually by some close-to-user-level apps or subcommands
-  bool assumeMultipleStartingBlackMovesAreHandicap;
-  int overrideNumHandicapStones;
+  bool assumeMultipleStartingBlackMovesAreHandicap = false;
+  int overrideNumHandicapStones = -1;
 
   //Modes controlling how derived computations are performed (see BoardHistoryModes).
   //Deliberately preserved by clear() - these are modes applying to the whole session of usage of
@@ -110,35 +110,35 @@ struct BoardHistory {
 
   static const int NUM_RECENT_BOARDS = 6;
   Board recentBoards[NUM_RECENT_BOARDS];
-  int currentRecentBoardIdx;
-  Player presumedNextMovePla;
+  int currentRecentBoardIdx = 0;
+  Player presumedNextMovePla = P_BLACK;
 
   //Did this board location ever have a stone there before, or was it ever played?
   //(Also includes locations of suicides)
-  bool wasEverOccupiedOrPlayed[Board::MAX_ARR_SIZE];
+  bool wasEverOccupiedOrPlayed[Board::MAX_ARR_SIZE]{};
   //Locations where the next player is not allowed to play due to superko
-  bool superKoBanned[Board::MAX_ARR_SIZE];
+  bool superKoBanned[Board::MAX_ARR_SIZE]{};
 
   //Number of consecutive passes made that count for ending the game or phase
-  int consecutiveEndingPasses;
+  int consecutiveEndingPasses = 0;
   //All ko hashes from which a player passed
   std::vector<Hash128> hashesBeforeBlackPass;
   std::vector<Hash128> hashesBeforeWhitePass;
 
   //Encore phase 0,1,2 for territory scoring
-  int encorePhase;
+  int encorePhase = 0;
   //How many turns of history do we have in the current main or encore phase?
-  int numTurnsThisPhase;
+  int numTurnsThisPhase = 0;
   //What's the longest suffix of the history we can include that still probably obey the rules
   //for this phase? Checks for if the game continued past passes that should have ended the game
   //but does not check self-capture rules or ko/superko violations
   //that were tolerated in a game record.
-  int numApproxValidTurnsThisPhase;
+  int numApproxValidTurnsThisPhase = 0;
   //Similar to numApproxValidTurnsThisPhase but resets to 0 upon a rules violation rather than game phase change.
-  int numConsecValidTurnsThisGame;
+  int numConsecValidTurnsThisGame = 0;
 
   //Ko-recapture-block locations for territory scoring in encore
-  bool koRecapBlocked[Board::MAX_ARR_SIZE];
+  bool koRecapBlocked[Board::MAX_ARR_SIZE]{};
   Hash128 koRecapBlockHash; //Hash contribution from ko-recap-block locations in encore.
 
   //Used to implement once-only rules for ko captures in encore
@@ -148,24 +148,24 @@ struct BoardHistory {
   //The scoring state as of now.
   ScoringState scoringState;
   //Amount that should be added to komi for handicap, from computeWhiteHandicapBonus.
-  float whiteHandicapBonusScore;
+  float whiteHandicapBonusScore = 0.0f;
 
   //Is the game been prolonged to stay in a given phase without proceeding to the next?
-  bool isPastNormalPhaseEnd;
+  bool isPastNormalPhaseEnd = false;
 
   //Is the game supposed to be ended now?
-  bool isGameFinished;
+  bool isGameFinished = false;
   //Winner of the game if the game is supposed to have ended now, C_EMPTY if it is a draw or isNoResult.
-  Player winner;
+  Player winner = C_EMPTY;
   //Score difference of the game if the game is supposed to have ended now, does NOT take into account whiteKomiAdjustmentForDrawUtility
   //Always an integer or half-integer.
-  float finalWhiteMinusBlackScore;
+  float finalWhiteMinusBlackScore = 0.0f;
   //True if this game is supposed to be ended with a score
-  bool isScored;
+  bool isScored = false;
   //True if this game is supposed to be ended but there is no result
-  bool isNoResult;
+  bool isNoResult = false;
   //True if this game is supposed to be ended but it was by resignation rather than an actual end position
-  bool isResignation;
+  bool isResignation = false;
 
   BoardHistory();
   ~BoardHistory();
@@ -203,7 +203,7 @@ struct BoardHistory {
   void setModes(const BoardHistoryModes& modes);
   //The suicide legality that should be passed to Board::calculateArea and calculateIndependentLifeArea
   //for all pass-alive area computations, taking modes.alwaysComputePassAliveUnderSuicideRules into account.
-  bool suicideLegalForPassAlive() const;
+  bool suicideLegalForPassAlive() const { return rules.multiStoneSuicideLegal || modes.alwaysComputePassAliveUnderSuicideRules; }
 
   //Returns a copy of this board history rewound to the initial board, pla, scoring state, etc, with other fields
   //(such as setInitialTurnNumber, setAssumeMultipleStartingBlackMovesAreHandicap) set identically.
@@ -233,7 +233,7 @@ struct BoardHistory {
   bool isPassForKo(const Board& board, Loc moveLoc, Player movePla) const;
 
   //Current turn number, based on initial turn number
-  int64_t getCurrentTurnNumber() const;
+  int64_t getCurrentTurnNumber() const { return std::max((int64_t)0,initialTurnNumber + (int64_t)moveHistory.size()); }
 
   //For all of the below, rootKoHashTable is optional and if provided will slightly speedup superko searches
   //This function should behave gracefully so long as it is pseudolegal (board.isLegal, but also still ok if the move is on board.ko_loc)
@@ -306,7 +306,7 @@ struct KoHashTable {
   KoHashTable(const KoHashTable& other) = delete;
   KoHashTable& operator=(const KoHashTable& other) = delete;
 
-  size_t size() const;
+  size_t size() const { return koHashHistorySortedByLowBits.size(); }
 
   void recompute(const BoardHistory& history);
   //Same as recompute, but faster when the table was computed for history without its latest move and that move

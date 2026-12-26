@@ -9,26 +9,21 @@ SelfplayManager::ModelData::ModelData(
   TrainingDataWriter* tdWriter, ofstream* sOut,
   double initialTime,
   bool hasDataLoop
-):
-  modelName(name),
-  nnEval(neval),
-  gameStartedCount(0),
-  gamesFinishedCount(0),
-  movesPlayedCount(0),
-  lastReleaseTime(initialTime),
-  hasDataWriteLoop(hasDataLoop),
-  finishedGameQueue(maxDQueueSize),
-  acquireCount(0),
-  tdataWriter(tdWriter),
-  sgfOut(sOut)
+)
+  :modelName(name),
+   nnEval(neval),
+   lastReleaseTime(initialTime),
+   hasDataWriteLoop(hasDataLoop),
+   finishedGameQueue(maxDQueueSize),
+   tdataWriter(tdWriter),
+   sgfOut(sOut)
 {
 }
 
 SelfplayManager::ModelData::~ModelData() {
   delete nnEval;
   delete tdataWriter;
-  if(sgfOut != NULL)
-    delete sgfOut;
+  delete sgfOut;
 }
 
 //------------------------------------------------------------------------------------
@@ -38,17 +33,11 @@ SelfplayManager::SelfplayManager(
   Logger* lg,
   int64_t logEvery,
   bool autoCleanup
-):
-  maxDataQueueSize(maxDQueueSize),
-  logger(lg),
-  logGamesEvery(logEvery),
-  autoCleanupAllButLatestIfUnused(autoCleanup),
-  timer(),
-  managerMutex(),
-  modelDatas(),
-  numDataWriteLoopsActive(0),
-  dataWriteLoopsAreDone(),
-  totalNumRowsProcessed(0)
+)
+  :maxDataQueueSize(maxDQueueSize),
+   logger(lg),
+   logGamesEvery(logEvery),
+   autoCleanupAllButLatestIfUnused(autoCleanup)
 {
 }
 
@@ -87,8 +76,7 @@ static void dataWriteLoop(SelfplayManager* manager, SelfplayManager::ModelData* 
 void SelfplayManager::maybeAutoCleanupAlreadyLocked() {
   if(autoCleanupAllButLatestIfUnused && modelDatas.size() > 0) {
     for(size_t i = 0; i<modelDatas.size()-1; i++) {
-      ModelData* foundData = modelDatas[i];
-      if(foundData->acquireCount <= 0) {
+      if(ModelData* foundData = modelDatas[i]; foundData->acquireCount <= 0) {
         testAssert(foundData->acquireCount == 0);
         //Trigger data writing loop to quit once it reaches end of its queue
         foundData->finishedGameQueue.setReadOnly();
@@ -134,55 +122,47 @@ void SelfplayManager::cleanupUnusedModelsOlderThan(double seconds) {
 void SelfplayManager::clearUnusedModelCaches() {
   std::lock_guard<std::mutex> lock(managerMutex);
   for(size_t i = 0; i<modelDatas.size(); i++) {
-    ModelData* foundData = modelDatas[i];
-    if(foundData->acquireCount <= 0) {
+    if(ModelData* foundData = modelDatas[i]; foundData->acquireCount <= 0) {
       foundData->nnEval->clearCache();
     }
   }
 }
 
 
-void SelfplayManager::loadModelAndStartDataWriting(
-  NNEvaluator* nnEval,
-  TrainingDataWriter* tdataWriter,
-  ofstream* sgfOut
-) {
-  string modelName = nnEval->getModelName();
-  std::lock_guard<std::mutex> lock(managerMutex);
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->modelName == modelName) {
-      throw StringError("SelfplayManager::loadModelAndStartDataWriting: Duplicate model name: " + modelName);
-    }
-  }
-
-  double initialTime = timer.getSeconds();
-  bool hasDataWriteLoop = true;
-  ModelData* newModel = new ModelData(modelName,nnEval,maxDataQueueSize,tdataWriter,sgfOut,initialTime,hasDataWriteLoop);
-  modelDatas.push_back(newModel);
-  numDataWriteLoopsActive++;
-  std::thread newThread(dataWriteLoop,this,newModel);
-  newThread.detach();
-
-  maybeAutoCleanupAlreadyLocked();
+SelfplayManager::ModelData* SelfplayManager::findAlreadyLocked(const string& name) const {
+  for(ModelData* model : modelDatas)
+    if(model->modelName == name)
+      return model;
+  return nullptr;
 }
 
-void SelfplayManager::loadModelNoDataWritingLoop(
-  NNEvaluator* nnEval,
-  TrainingDataWriter* tdataWriter,
-  ofstream* sgfOut
-) {
-  string modelName = nnEval->getModelName();
-  std::lock_guard<std::mutex> lock(managerMutex);
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->modelName == modelName) {
-      throw StringError("SelfplayManager::loadModelAndStartDataWriting: Duplicate model name: " + modelName);
-    }
-  }
+SelfplayManager::ModelData* SelfplayManager::findAlreadyLocked(NNEvaluator* evaluator) const {
+  for(ModelData* model : modelDatas)
+    if(model->nnEval == evaluator)
+      return model;
+  return nullptr;
+}
 
-  double initialTime = timer.getSeconds();
-  bool hasDataWriteLoop = false;
-  ModelData* newModel = new ModelData(modelName,nnEval,maxDataQueueSize,tdataWriter,sgfOut,initialTime,hasDataWriteLoop);
-  modelDatas.push_back(newModel);
+void SelfplayManager::loadModelAndStartDataWriting(NNEvaluator* nnEval, TrainingDataWriter* writer, ofstream* out) {
+  loadModel(nnEval,writer,out,/*startWriter=*/true);
+}
+
+void SelfplayManager::loadModelNoDataWritingLoop(NNEvaluator* nnEval, TrainingDataWriter* writer, ofstream* out) {
+  loadModel(nnEval,writer,out,/*startWriter=*/false);
+}
+
+void SelfplayManager::loadModel(NNEvaluator* nnEval, TrainingDataWriter* writer, ofstream* out, bool startWriter) {
+  const string name = nnEval->getModelName();
+  std::lock_guard<std::mutex> lock(managerMutex);
+  if(findAlreadyLocked(name))
+    throw StringError("SelfplayManager::loadModelAndStartDataWriting: Duplicate model name: " + name);
+
+  ModelData* model = new ModelData(name,nnEval,maxDataQueueSize,writer,out,timer.getSeconds(),startWriter);
+  modelDatas.push_back(model);
+  if(startWriter) {
+    numDataWriteLoopsActive++;
+    std::thread(dataWriteLoop,this,model).detach();
+  }
   maybeAutoCleanupAlreadyLocked();
 }
 
@@ -202,18 +182,13 @@ vector<string> SelfplayManager::modelNames() const {
 
 string SelfplayManager::getLatestModelName() const {
   std::lock_guard<std::mutex> lock(managerMutex);
-  if(modelDatas.size() <= 0)
-    throw StringError("SelfplayManager::getLatestModelName: no models loaded");
-  return modelDatas[modelDatas.size()-1]->modelName;
+  StringError::raiseIf(modelDatas.size() <= 0, "SelfplayManager::getLatestModelName: no models loaded");
+  return modelDatas.back()->modelName;
 }
 
 bool SelfplayManager::hasModel(const std::string& modelName) const {
   std::lock_guard<std::mutex> lock(managerMutex);
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->modelName == modelName)
-      return true;
-  }
-  return false;
+  return findAlreadyLocked(modelName) != nullptr;
 }
 
 bool SelfplayManager::makeLatestIfLoaded(const std::string& modelName) {
@@ -235,71 +210,39 @@ NNEvaluator* SelfplayManager::acquireModelAlreadyLocked(ModelData* foundData) {
   return foundData->nnEval;
 }
 void SelfplayManager::releaseAlreadyLocked(ModelData* foundData) {
+  if(foundData == nullptr)
+    return;
   foundData->lastReleaseTime = timer.getSeconds();
   foundData->acquireCount -= 1;
+  maybeAutoCleanupAlreadyLocked();
 }
 
 NNEvaluator* SelfplayManager::acquireModel(const string& modelName) {
   std::lock_guard<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->modelName == modelName) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
-  if(foundData != NULL)
-    return acquireModelAlreadyLocked(foundData);
-  return NULL;
+  ModelData* foundData = findAlreadyLocked(modelName);
+  return foundData != nullptr ? acquireModelAlreadyLocked(foundData) : nullptr;
 }
 
 NNEvaluator* SelfplayManager::acquireLatest() {
   std::lock_guard<std::mutex> lock(managerMutex);
-  if(modelDatas.size() <= 0)
-    return NULL;
-  ModelData* foundData = modelDatas[modelDatas.size()-1];
-  return acquireModelAlreadyLocked(foundData);
+  return modelDatas.empty() ? nullptr : acquireModelAlreadyLocked(modelDatas.back());
 }
 
 void SelfplayManager::release(const string& modelName) {
   std::lock_guard<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->modelName == modelName) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
-  if(foundData != NULL) {
-    releaseAlreadyLocked(foundData);
-    maybeAutoCleanupAlreadyLocked();
-  }
+  ModelData* foundData = findAlreadyLocked(modelName);
+  releaseAlreadyLocked(foundData);
 }
 
 void SelfplayManager::release(NNEvaluator* nnEval) {
   std::lock_guard<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->nnEval == nnEval) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
-  if(foundData != NULL) {
-    releaseAlreadyLocked(foundData);
-    maybeAutoCleanupAlreadyLocked();
-  }
+  ModelData* foundData = findAlreadyLocked(nnEval);
+  releaseAlreadyLocked(foundData);
 }
 
 void SelfplayManager::countOneGameStarted(NNEvaluator* nnEval) {
   std::unique_lock<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->nnEval == nnEval) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
+  ModelData* foundData = findAlreadyLocked(nnEval);
   if(foundData == NULL)
     throw StringError("SelfplayManager::countOneGameStarted: could not find model. Possible bug - client did not acquire model?");
 
@@ -326,13 +269,7 @@ void SelfplayManager::countOneGameStarted(NNEvaluator* nnEval) {
 
 void SelfplayManager::enqueueDataToWrite(const string& modelName, FinishedGameData* gameData) {
   std::unique_lock<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->modelName == modelName) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
+  ModelData* foundData = findAlreadyLocked(modelName);
   if(foundData == NULL)
     throw StringError("SelfplayManager::enqueueDataToWrite: could not find model. Possible bug - client did not acquire model?");
   testAssert(foundData->hasDataWriteLoop == true);
@@ -345,13 +282,7 @@ void SelfplayManager::enqueueDataToWrite(const string& modelName, FinishedGameDa
 
 void SelfplayManager::enqueueDataToWrite(NNEvaluator* nnEval, FinishedGameData* gameData) {
   std::unique_lock<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->nnEval == nnEval) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
+  ModelData* foundData = findAlreadyLocked(nnEval);
   if(foundData == NULL)
     throw StringError("SelfplayManager::enqueueDataToWrite: could not find model. Possible bug - client did not acquire model?");
 
@@ -379,8 +310,7 @@ void SelfplayManager::runDataWriteLoopImpl(ModelData* modelData) {
       );
 
     FinishedGameData* gameData;
-    bool suc = modelData->finishedGameQueue.waitPop(gameData);
-    if(!suc)
+    if(!modelData->finishedGameQueue.waitPop(gameData))
       break;
 
     testAssert(gameData != NULL);
@@ -461,13 +391,7 @@ void SelfplayManager::withDataWriters(
   const std::function<void(TrainingDataWriter* tdataWriter, std::ofstream* sgfOut)>& f
 ) {
   std::lock_guard<std::mutex> lock(managerMutex);
-  ModelData* foundData = NULL;
-  for(size_t i = 0; i<modelDatas.size(); i++) {
-    if(modelDatas[i]->nnEval == nnEval) {
-      foundData = modelDatas[i];
-      break;
-    }
-  }
+  ModelData* foundData = findAlreadyLocked(nnEval);
   if(foundData == NULL)
     throw StringError("SelfplayManager::withDataWriters: could not find model. Possible bug - client did not acquire model?");
   testAssert(foundData->hasDataWriteLoop == false);

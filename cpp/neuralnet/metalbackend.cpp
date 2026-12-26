@@ -2,6 +2,7 @@
 
 #include "../neuralnet/modelversion.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/nnoutputbatch.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/metalbackend.h"
@@ -507,7 +508,7 @@ ComputeContext::~ComputeContext() {
 
 // metalPadBatch: whether GPU (MPSGraph) batches run padded up to nnMaxBatchSize, see getBatchPolicy.
 static bool metalPadsBatch(ConfigParser& cfg) {
-  enabled_t padBatchMode = cfg.contains("metalPadBatch") ? cfg.getEnabled("metalPadBatch") : enabled_t::Auto;
+  enabled_t padBatchMode = cfg.getEnabledOr("metalPadBatch",enabled_t::Auto);
   if(padBatchMode == enabled_t::Auto)
     return !cfg.contains("nnMaxBatchSize");
   return padBatchMode == enabled_t::True;
@@ -515,12 +516,12 @@ static bool metalPadsBatch(ConfigParser& cfg) {
 
 ComputeContext* NeuralNet::createComputeContext(
   const vector<int>& gpuIdxs,
-  Logger* logger,
+  Logger* /*logger*/,
   int nnXLen,
   int nnYLen,
-  const string& homeDataDirOverride,
+  const string& /*homeDataDirOverride*/,
   enabled_t useFP16Mode,
-  const LoadedModel* loadedModel,
+  const LoadedModel* /*loadedModel*/,
   ConfigParser& cfg) {
 
   // Only ANE-only configurations may free the engine's in-memory weights: the
@@ -536,18 +537,11 @@ ComputeContext* NeuralNet::createComputeContext(
   for(int idx : gpuIdxs) {
     if(idx != METAL_MUX_ANE) { aneOnly = false; break; }
   }
-  (void)logger;
-  (void)homeDataDirOverride;
-  (void)loadedModel;
 
   ComputeContext* context = new ComputeContext(nnXLen, nnYLen, useFP16Mode);
   context->aneOnly = aneOnly;
   context->padBatch = metalPadsBatch(cfg);
   return context;
-}
-
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  delete computeContext;
 }
 
 //------------------------------------------------------------------------------
@@ -656,11 +650,11 @@ static swift::Optional<KataGoSwift::MPSGraphModelHandle> createMPSGraphHandleIfN
   ComputeContext* context,
   const LoadedModel* loadedModel,
   bool requireExactNNLen,
-  int maxBatchSize,
+  int /*maxBatchSize*/,
   int gpuIdx,
   int serverThreadIdx
 ) {
-  (void)maxBatchSize; // MPSGraph handles dynamic batches internally
+  // MPSGraph handles dynamic batches internally
 
   // Skip if this is an ANE thread - CoreML-only handle will be created instead
   if(gpuIdx == METAL_MUX_ANE) {
@@ -726,14 +720,13 @@ ComputeHandle::~ComputeHandle() {
 ComputeHandle* NeuralNet::createComputeHandle(
   ComputeContext* context,
   const LoadedModel* loadedModel,
-  Logger* logger,
+  Logger* /*logger*/,
   int maxBatchSize,
   bool requireExactNNLen,
   bool inputsUseNHWC,
   int gpuIdxForThisThread,
   int serverThreadIdx) {
 
-  (void)logger;
 
   int gpuIdx = (gpuIdxForThisThread == -1) ? 0 : gpuIdxForThisThread;
   if(gpuIdx != METAL_MUX_GPU && gpuIdx != METAL_MUX_ANE) {
@@ -784,23 +777,8 @@ ComputeHandle* NeuralNet::createComputeHandle(
   return handle;
 }
 
-void NeuralNet::freeComputeHandle(ComputeHandle* handle) {
-  delete handle;
-}
-
 bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
   return handle->useFP16;
-}
-
-bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
-  (void)handle;
-  (void)isWarmup;
-  return false;
-}
-
-NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) {
-  (void)handle;
-  return WarmupConfig();
 }
 
 //------------------------------------------------------------------------------
@@ -809,11 +787,6 @@ NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) 
 
 void NeuralNet::printDevices() {
   printMetalDevices();
-}
-
-std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
-  (void)cfg;
-  return std::string();
 }
 
 NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
@@ -827,8 +800,7 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   return metalPadsBatch(cfg) ? NeuralNet::BatchPolicy::FixedShape : NeuralNet::BatchPolicy::Dynamic;
 }
 
-int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
-  (void)cfg;
+int NeuralNet::getNumEffectiveDevices(ConfigParser& /*cfg*/, const std::vector<int>& gpuIdxByServerThread) {
   // -1 (no device configured) selects the GPU, the same as METAL_MUX_GPU, in createComputeHandle.
   std::set<int> distinctDevices;
   for(int gpuIdx : gpuIdxByServerThread)
@@ -846,14 +818,7 @@ InputBuffers::InputBuffers(const LoadedModel* loadedModel, int maxBatchSz, int n
   maxBatchSize = maxBatchSz;
   policyResultChannels = m.policyHead.p2Conv.outChannels;
 
-  if(m.modelVersion >= 17)
-    testAssert(policyResultChannels == 2 || policyResultChannels == 4);
-  else if(m.modelVersion >= 16)
-    testAssert(policyResultChannels == 4);
-  else if(m.modelVersion >= 12)
-    testAssert(policyResultChannels == 2);
-  else
-    testAssert(policyResultChannels == 1);
+  NNOutputBatch::checkPolicyChannels(m.modelVersion,policyResultChannels);
 
   singleSpatialElts = (size_t)m.numInputChannels * nnXLen * nnYLen;
   singleInputElts = (size_t)m.numInputChannels * nnXLen * nnYLen;
@@ -915,14 +880,6 @@ InputBuffers::~InputBuffers() {
   delete[] ownerMapBuffer;
   delete[] scoreValuesResults;
   delete[] userInputMaskBuffer;
-}
-
-InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
-  return new InputBuffers(loadedModel, maxBatchSize, nnXLen, nnYLen);
-}
-
-void NeuralNet::freeInputBuffers(InputBuffers* inputBuffers) {
-  delete inputBuffers;
 }
 
 //------------------------------------------------------------------------------
@@ -1109,50 +1066,8 @@ void MetalProcess::processScoreValues(
   NNOutput* currentOutput,
   const int modelVersion,
   const size_t row) {
-  const size_t offset = row * inputBuffers->singleScoreValuesResultElts;
-  const float* currentScoreValueData = &inputBuffers->scoreValuesResults[offset];
-
-  if(modelVersion >= 9) {
-    size_t numScoreValueChannels = inputBuffers->singleScoreValuesResultElts;
-    assert(numScoreValueChannels == 6);
-    currentOutput->whiteScoreMean = currentScoreValueData[0];
-    currentOutput->whiteScoreMeanSq = currentScoreValueData[1];
-    currentOutput->whiteLead = currentScoreValueData[2];
-    currentOutput->varTimeLeft = currentScoreValueData[3];
-    currentOutput->shorttermWinlossError = currentScoreValueData[4];
-    currentOutput->shorttermScoreError = currentScoreValueData[5];
-  }
-  else if(modelVersion >= 8) {
-    size_t numScoreValueChannels = inputBuffers->singleScoreValuesResultElts;
-    assert(numScoreValueChannels == 4);
-    currentOutput->whiteScoreMean = currentScoreValueData[0];
-    currentOutput->whiteScoreMeanSq = currentScoreValueData[1];
-    currentOutput->whiteLead = currentScoreValueData[2];
-    currentOutput->varTimeLeft = currentScoreValueData[3];
-    currentOutput->shorttermWinlossError = 0;
-    currentOutput->shorttermScoreError = 0;
-  }
-  else if(modelVersion >= 4) {
-    size_t numScoreValueChannels = inputBuffers->singleScoreValuesResultElts;
-    assert(numScoreValueChannels == 2);
-    currentOutput->whiteScoreMean = currentScoreValueData[0];
-    currentOutput->whiteScoreMeanSq = currentScoreValueData[1];
-    currentOutput->whiteLead = currentOutput->whiteScoreMean;
-    currentOutput->varTimeLeft = 0;
-    currentOutput->shorttermWinlossError = 0;
-    currentOutput->shorttermScoreError = 0;
-  }
-  else {
-    assert(modelVersion >= 3);
-    size_t numScoreValueChannels = inputBuffers->singleScoreValuesResultElts;
-    assert(numScoreValueChannels == 1);
-    currentOutput->whiteScoreMean = currentScoreValueData[0];
-    currentOutput->whiteScoreMeanSq = currentOutput->whiteScoreMean * currentOutput->whiteScoreMean;
-    currentOutput->whiteLead = currentOutput->whiteScoreMean;
-    currentOutput->varTimeLeft = 0;
-    currentOutput->shorttermWinlossError = 0;
-    currentOutput->shorttermScoreError = 0;
-  }
+  const size_t channels = inputBuffers->singleScoreValuesResultElts;
+  NNOutputBatch::copyScore(*currentOutput,&inputBuffers->scoreValuesResults[row*channels],modelVersion,channels);
 }
 
 void MetalProcess::processRow(
@@ -1536,7 +1451,7 @@ bool NeuralNet::testEvaluateConv(
   int batchSize,
   int nnXLen,
   int nnYLen,
-  bool useFP16,
+  bool /*useFP16*/,
   bool useNHWC,
   const vector<float>& inputBuffer,
   vector<float>& outputBuffer) {
@@ -1546,7 +1461,6 @@ bool NeuralNet::testEvaluateConv(
     return false;
 
   // useFP16 is ignored - MPSGraph tests use FP32
-  (void)useFP16;
 
   return MetalProcess::testEvaluateConv(desc, batchSize, nnXLen, nnYLen, inputBuffer, outputBuffer);
 }
@@ -1556,7 +1470,7 @@ bool NeuralNet::testEvaluateBatchNorm(
   int batchSize,
   int nnXLen,
   int nnYLen,
-  bool useFP16,
+  bool /*useFP16*/,
   bool useNHWC,
   const vector<float>& inputBuffer,
   const vector<float>& maskBuffer,
@@ -1567,7 +1481,6 @@ bool NeuralNet::testEvaluateBatchNorm(
     return false;
 
   // useFP16 is ignored - MPSGraph tests use FP32
-  (void)useFP16;
 
   return MetalProcess::testEvaluateBatchNorm(desc, batchSize, nnXLen, nnYLen, inputBuffer, maskBuffer, outputBuffer);
 }
@@ -1577,7 +1490,7 @@ bool NeuralNet::testEvaluateResidualBlock(
   int batchSize,
   int nnXLen,
   int nnYLen,
-  bool useFP16,
+  bool /*useFP16*/,
   bool useNHWC,
   const vector<float>& inputBuffer,
   const vector<float>& maskBuffer,
@@ -1588,7 +1501,6 @@ bool NeuralNet::testEvaluateResidualBlock(
     return false;
 
   // useFP16 is ignored - MPSGraph tests use FP32
-  (void)useFP16;
 
   return MetalProcess::testEvaluateResidualBlock(desc, batchSize, nnXLen, nnYLen, inputBuffer, maskBuffer, outputBuffer);
 }
@@ -1598,7 +1510,7 @@ bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
   int batchSize,
   int nnXLen,
   int nnYLen,
-  bool useFP16,
+  bool /*useFP16*/,
   bool useNHWC,
   const vector<float>& inputBuffer,
   const vector<float>& maskBuffer,
@@ -1609,9 +1521,10 @@ bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
     return false;
 
   // useFP16 is ignored - MPSGraph tests use FP32
-  (void)useFP16;
 
   return MetalProcess::testEvaluateGlobalPoolingResidualBlock(desc, batchSize, nnXLen, nnYLen, inputBuffer, maskBuffer, outputBuffer);
 }
+
+#include "../neuralnet/backenddefaults.inc"
 
 #endif // USE_METAL_BACKEND

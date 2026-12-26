@@ -5,12 +5,20 @@
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/sgfmetadata.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/nnoutputbatch.h"
+#include "../neuralnet/winogradweights.h"
+#include "../neuralnet/backendblocks.h"
+#include <type_traits>
 #include "../neuralnet/modelversion.h"
 #include "../neuralnet/openclkernels.h"
 #include "../neuralnet/opencltuner.h"
 #include "../neuralnet/activations.h"
 
 #include "../neuralnet/openclhelpers.h"
+#include "../neuralnet/openclhandles.h"
+#include <array>
+#include <atomic>
+#include <deque>
 
 #include "../core/simpleallocator.h"
 #include "../core/test.h"
@@ -47,45 +55,63 @@ using half_t = half_float::half;
 //Define this to try profiling some kernels
 //#define PROFILE_KERNELS
 
+// Profiling is optional. Each pending command owns one event until the batch
+// completes, including if a later command throws. Preserve first-seen order.
+struct KernelProfile {
 #ifdef PROFILE_KERNELS
-#define MAYBE_EVENT cl_event event
-#define MAYBE_EVENTREF &event
-#define MAYBE_FREE_EVENT (void)0
+  struct Timing {
+    string name;
+    uint64_t count;
+    double seconds;
+  };
+  struct Pending {
+    cl_event handle = nullptr;
+    size_t index = 0;
+    ~Pending() { if(handle != nullptr) clReleaseEvent(handle); }
+    Pending() = default;
+    KATAGO_DISABLE_COPY(Pending);
+  };
+  std::vector<Timing> times;
+  std::deque<Pending> pending;
 
-#define MAYBE_PROFILE(_name) {                                          \
-    const char* _profileName = (_name);                                 \
-    bool isNew = false;                                                 \
-    if(!contains(handle->profileAddeds,_profileName)) {                         \
-      handle->profileAddeds.push_back(_profileName);                            \
-      handle->counters[_profileName] = new int[1];                              \
-      handle->timeTakens[_profileName] = new double[1];                         \
-      handle->counters[_profileName][0] = 0;                            \
-      handle->timeTakens[_profileName][0] = 0.0;                        \
-      isNew = true;                                                     \
-    }                                                                   \
-    int* counter = handle->counters[_profileName];                              \
-    double* timeTaken = handle->timeTakens[_profileName];                       \
-    handle->profileEvents.push_back(event);                             \
-    handle->profileCallbacks.push_back(std::function<void()>([event,counter,timeTaken,_profileName]() { \
-          cl_int profileErr;                                            \
-          cl_ulong time_start, time_end;                                \
-          profileErr = clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_START, sizeof(time_start), &time_start, NULL); CHECK_ERR(profileErr); \
-          profileErr = clGetEventProfilingInfo(event, CL_PROFILING_COMMAND_END, sizeof(time_end), &time_end, NULL); CHECK_ERR(profileErr) ; \
-          *timeTaken += (time_end - time_start) * 1e-9;                 \
-          (*counter)++;                                                 \
-        }));                                                            \
-    if(isNew) {                                                         \
-      handle->profileResultPrinters.push_back(std::function<void()>([_profileName,counter,timeTaken]() { \
-            cout << "PROFILE " << _profileName << " " << *counter << " " << *timeTaken/ *counter << " " << *timeTaken << "\n"; \
-          }));                                                          \
-    }                                                                   \
+  cl_event* event(const char* name) {
+    size_t i = 0;
+    while(i < times.size() && times[i].name != name)
+      i++;
+    if(i == times.size())
+      times.push_back({name,0,0.0});
+    pending.emplace_back();
+    pending.back().index = i;
+    return &pending.back().handle;
+  }
+
+  void finish() {
+    for(const auto& op: pending) {
+      if(op.handle == nullptr)
+        continue;
+      CHECK_ERR(clWaitForEvents(1,&op.handle));
+      cl_ulong start, end;
+      CHECK_ERR(clGetEventProfilingInfo(op.handle,CL_PROFILING_COMMAND_START,sizeof(start),&start,nullptr));
+      CHECK_ERR(clGetEventProfilingInfo(op.handle,CL_PROFILING_COMMAND_END,sizeof(end),&end,nullptr));
+      auto& t = times[op.index];
+      t.seconds += (end-start)*1e-9;
+      t.count++;
+    }
+    pending.clear();
+    static std::atomic<uint64_t> batches{0};
+    if((batches.fetch_add(1,std::memory_order_relaxed)+1)%100 == 0) {
+      for(const auto& t: times) {
+        if(t.count > 0)
+          cout << "PROFILE " << t.name << " " << t.count << " " << t.seconds/t.count << " " << t.seconds << "\n";
+      }
+    }
   }
 #else
-#define MAYBE_EVENT (void)0
-#define MAYBE_EVENTREF NULL
-#define MAYBE_FREE_EVENT (void)0
-#define MAYBE_PROFILE(name) (void)0
+  cl_event* event(const char*) const { return nullptr; }
+  void finish() const {}
 #endif
+};
+
 
 template<typename T>
 static size_t byteSizeofVectorContents(const typename std::vector<T>& vec) {
@@ -109,36 +135,53 @@ void NeuralNet::globalCleanup() {
 
 //------------------------------------------------------------------------------
 
-struct LoadedModel {
-  ModelDesc modelDesc;
-
-  LoadedModel(const string& fileName, const string& expectedSha256) {
-    ModelDesc::loadFromFileMaybeGZipped(fileName,modelDesc,expectedSha256);
-    modelDesc.applyScale8ToReduceActivations();
-  }
-
-  LoadedModel() = delete;
-  LoadedModel(const LoadedModel&) = delete;
-  LoadedModel& operator=(const LoadedModel&) = delete;
-};
-
-LoadedModel* NeuralNet::loadModelFile(const string& file, const string& expectedSha256) {
-  LoadedModel* loadedModel = new LoadedModel(file,expectedSha256);
-  return loadedModel;
-}
-
-void NeuralNet::freeLoadedModel(LoadedModel* loadedModel) {
-  delete loadedModel;
-}
-
-const ModelDesc& NeuralNet::getModelDesc(const LoadedModel* loadedModel) {
-  return loadedModel->modelDesc;
-}
+#include "../neuralnet/nativemodel.inc"
 
 //---------------------------------------------------------------------------------------------------------
 
-// Wraps cl_program with a destructor that calls clReleaseProgram
-using CLProgram = WrappedWithDeleter<cl_program,int,clReleaseProgram>;
+namespace {
+struct ActivationSpec {
+  int activation;
+  const char* suffix;
+  const string* options;
+};
+const ActivationSpec activations[] = {
+  {ACTIVATION_IDENTITY, "",          &OpenCLKernels::actIdenDefine},
+  {ACTIVATION_RELU,     "Relu",      &OpenCLKernels::actReluDefine},
+  {ACTIVATION_MISH,     "Mish",      &OpenCLKernels::actMishDefine},
+  {ACTIVATION_MISH_SCALE8, "MishScale8", &OpenCLKernels::actMishScale8Define},
+  {ACTIVATION_SILU,     "Silu",      &OpenCLKernels::actSiluDefine},
+};
+
+// The activation constants are sparse. Group only the five compiled variants,
+// in the same order for programs and for per-thread kernels.
+template<class Handle>
+using ActivationVariants = std::array<Handle,sizeof(activations)/sizeof(activations[0])>;
+using ProgramVariants = ActivationVariants<OwnedProgram>;
+using KernelVariants = ActivationVariants<OwnedKernel>;
+
+static cl_kernel findActivation(const KernelVariants& kernels, int activation) {
+  for(size_t i = 0; i<kernels.size(); i++) {
+    if(activation == activations[i].activation)
+      return kernels[i];
+  }
+  return nullptr;
+}
+
+static OwnedKernel makeKernel(cl_program program, const char* name) {
+  cl_int err;
+  OwnedKernel kernel(clCreateKernel(program,name,&err));
+  CHECK_ERR(err);
+  return kernel;
+}
+
+static void makeKernels(KernelVariants& kernels, const ProgramVariants& programs, const char* name) {
+  for(size_t i = 0; i<programs.size(); i++) {
+    if(programs[i])
+      kernels[i] = makeKernel(programs[i],name);
+  }
+}
+}
 
 struct CompiledPrograms {
   const OpenCLTuneParams tuneParams;
@@ -148,45 +191,31 @@ struct CompiledPrograms {
   const bool usingFP16TensorCores;
   const bool usingFP16TensorCoresFor1x1;
 
-  CLProgram conv2dNCHWProgram;
-  CLProgram winogradConv3x3NCHWTransformProgram;
-  CLProgram winogradConv3x3NCHWBNReluTransformProgram;
-  CLProgram winogradConv3x3NCHWBNMishTransformProgram;
-  CLProgram winogradConv3x3NCHWBNMishScale8TransformProgram;
-  CLProgram winogradConv3x3NCHWBNSiluTransformProgram;
-  CLProgram winogradConv3x3NCHWUntransformProgram;
-  CLProgram winogradConv5x5NCHWTransformProgram;
-  CLProgram winogradConv5x5NCHWBNReluTransformProgram;
-  CLProgram winogradConv5x5NCHWBNMishTransformProgram;
-  CLProgram winogradConv5x5NCHWBNMishScale8TransformProgram;
-  CLProgram winogradConv5x5NCHWBNSiluTransformProgram;
-  CLProgram winogradConv5x5NCHWUntransformProgram;
-  CLProgram scaleBiasMaskNCHWProgram;
-  CLProgram scaleBiasMaskReluNCHWProgram;
-  CLProgram scaleBiasMaskMishNCHWProgram;
-  CLProgram scaleBiasMaskMishScale8NCHWProgram;
-  CLProgram scaleBiasMaskSiluNCHWProgram;
-  CLProgram transformerRMSNormProgram;
-  CLProgram transformerSpatialRMSNormSumSqProgram;
-  CLProgram transformerSpatialRMSNormReduceProgram;
-  CLProgram transformerSpatialRMSNormApplyProgram;
-  CLProgram transformerApplyRoPEProgram;
-  CLProgram transformerSwiGLUProgram;
-  CLProgram addPointWiseProgram;
-  CLProgram sumChannelsNCHWProgram;
-  CLProgram gPoolChannelsNCHWMaskProgram;
-  CLProgram valueHeadPoolChannelsNCHWProgram;
-  CLProgram addChannelBiasesNCHWProgram;
-  CLProgram addCBiasesNCProgram;
-  CLProgram addCBiasesNCReluProgram;
-  CLProgram addCBiasesNCMishProgram;
-  CLProgram addCBiasesNCMishScale8Program;
-  CLProgram addCBiasesNCSiluProgram;
-  CLProgram extractChannel0NCHWProgram;
-  CLProgram xgemmDirectProgram;
-  CLProgram xgemmDirectProgramAlwaysFP32;
-  CLProgram xgemmProgram;
-  CLProgram hgemmWmmaNCHWProgram;
+  OwnedProgram conv2dNCHWProgram;
+  OwnedProgram winogradConv3x3NCHWTransformProgram;
+  ProgramVariants winogradBN3Programs;
+  OwnedProgram winogradConv3x3NCHWUntransformProgram;
+  OwnedProgram winogradConv5x5NCHWTransformProgram;
+  ProgramVariants winogradBN5Programs;
+  OwnedProgram winogradConv5x5NCHWUntransformProgram;
+  ProgramVariants scaleBiasMaskPrograms;
+  OwnedProgram transformerRMSNormProgram;
+  OwnedProgram transformerSpatialRMSNormSumSqProgram;
+  OwnedProgram transformerSpatialRMSNormReduceProgram;
+  OwnedProgram transformerSpatialRMSNormApplyProgram;
+  OwnedProgram transformerApplyRoPEProgram;
+  OwnedProgram transformerSwiGLUProgram;
+  OwnedProgram addPointWiseProgram;
+  OwnedProgram sumChannelsNCHWProgram;
+  OwnedProgram gPoolChannelsNCHWMaskProgram;
+  OwnedProgram valueHeadPoolChannelsNCHWProgram;
+  OwnedProgram addChannelBiasesNCHWProgram;
+  ProgramVariants addCBiasesPrograms;
+  OwnedProgram extractChannel0NCHWProgram;
+  OwnedProgram xgemmDirectProgram;
+  OwnedProgram xgemmDirectProgramAlwaysFP32;
+  OwnedProgram xgemmProgram;
+  OwnedProgram hgemmWmmaNCHWProgram;
 
   CompiledPrograms(
     const cl_context& context,
@@ -209,6 +238,17 @@ struct CompiledPrograms {
     if(useFP16Compute)
       maybeFP16CompileOptions += OpenCLKernels::fp16ComputeDefine;
 
+    auto compileVariants = [&](ProgramVariants& programs, const char* prefix, const char* suffix,
+                               const string& source, const string& options, bool includeIdentity) {
+      for(size_t i = 0; i<programs.size(); i++) {
+        const auto& spec = activations[i];
+        if(spec.activation == ACTIVATION_IDENTITY && !includeIdentity)
+          continue;
+        const string name = string(prefix) + spec.suffix + suffix;
+        programs[i] = compileProgram(name,context,deviceIdsToUse,source,options + *spec.options);
+      }
+    };
+
     conv2dNCHWProgram = compileProgram(
       "conv2dNCHWProgram", context, deviceIdsToUse, OpenCLKernels::conv2dNCHW,
       maybeFP16CompileOptions
@@ -217,22 +257,9 @@ struct CompiledPrograms {
       "winogradConv3x3NCHWTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradTransformNCHW,
       tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions
     );
-    winogradConv3x3NCHWBNReluTransformProgram = compileProgram(
-      "winogradConv3x3NCHWBNReluTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actReluDefine
-    );
-    winogradConv3x3NCHWBNMishTransformProgram = compileProgram(
-      "winogradConv3x3NCHWBNMishTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actMishDefine
-    );
-    winogradConv3x3NCHWBNMishScale8TransformProgram = compileProgram(
-      "winogradConv3x3NCHWBNMishScale8TransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actMishScale8Define
-    );
-    winogradConv3x3NCHWBNSiluTransformProgram = compileProgram(
-      "winogradConv3x3NCHWBNSiluTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actSiluDefine
-    );
+    compileVariants(
+      winogradBN3Programs,"winogradConv3x3NCHWBN","TransformProgram",OpenCLKernels::winogradBNActTransformNCHW,
+      tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions,/*includeIdentity=*/false);
     winogradConv3x3NCHWUntransformProgram = compileProgram(
       "winogradConv3x3NCHWUntransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradUntransformNCHW,
       tuneParams.conv3x3.compileOptions() + maybeFP16CompileOptions
@@ -241,47 +268,17 @@ struct CompiledPrograms {
       "winogradConv5x5NCHWTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradTransformNCHW,
       tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions
     );
-    winogradConv5x5NCHWBNReluTransformProgram = compileProgram(
-      "winogradConv5x5NCHWBNReluTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actReluDefine
-    );
-    winogradConv5x5NCHWBNMishTransformProgram = compileProgram(
-      "winogradConv5x5NCHWBNMishTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actMishDefine
-    );
-    winogradConv5x5NCHWBNMishScale8TransformProgram = compileProgram(
-      "winogradConv5x5NCHWBNMishScale8TransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actMishScale8Define
-    );
-    winogradConv5x5NCHWBNSiluTransformProgram = compileProgram(
-      "winogradConv5x5NCHWBNSiluTransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradBNActTransformNCHW,
-      tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions + OpenCLKernels::actSiluDefine
-    );
+    compileVariants(
+      winogradBN5Programs,"winogradConv5x5NCHWBN","TransformProgram",OpenCLKernels::winogradBNActTransformNCHW,
+      tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions,/*includeIdentity=*/false);
     winogradConv5x5NCHWUntransformProgram = compileProgram(
       "winogradConv5x5NCHWUntransformProgram", context, deviceIdsToUse, OpenCLKernels::winogradUntransformNCHW,
       tuneParams.conv5x5.compileOptions() + maybeFP16CompileOptions
     );
 
-    scaleBiasMaskNCHWProgram = compileProgram(
-      "scaleBiasMaskNCHWProgram", context, deviceIdsToUse, OpenCLKernels::scaleBiasMaskActNCHW,
-      maybeFP16CompileOptions + OpenCLKernels::actIdenDefine
-    );
-    scaleBiasMaskReluNCHWProgram = compileProgram(
-      "scaleBiasMaskReluNCHWProgram", context, deviceIdsToUse, OpenCLKernels::scaleBiasMaskActNCHW,
-      maybeFP16CompileOptions + OpenCLKernels::actReluDefine
-    );
-    scaleBiasMaskMishNCHWProgram = compileProgram(
-      "scaleBiasMaskMishNCHWProgram", context, deviceIdsToUse, OpenCLKernels::scaleBiasMaskActNCHW,
-      maybeFP16CompileOptions + OpenCLKernels::actMishDefine
-    );
-    scaleBiasMaskMishScale8NCHWProgram = compileProgram(
-      "scaleBiasMaskMishScale8NCHWProgram", context, deviceIdsToUse, OpenCLKernels::scaleBiasMaskActNCHW,
-      maybeFP16CompileOptions + OpenCLKernels::actMishScale8Define
-    );
-    scaleBiasMaskSiluNCHWProgram = compileProgram(
-      "scaleBiasMaskSiluNCHWProgram", context, deviceIdsToUse, OpenCLKernels::scaleBiasMaskActNCHW,
-      maybeFP16CompileOptions + OpenCLKernels::actSiluDefine
-    );
+    compileVariants(
+      scaleBiasMaskPrograms,"scaleBiasMask","NCHWProgram",OpenCLKernels::scaleBiasMaskActNCHW,
+      maybeFP16CompileOptions,/*includeIdentity=*/true);
     transformerRMSNormProgram = compileProgram(
       "transformerRMSNormProgram", context, deviceIdsToUse, OpenCLKernels::transformerRMSNorm,
       tuneParams.transformerRMSNorm.compileOptions() + " " + maybeFP16CompileOptions
@@ -326,26 +323,9 @@ struct CompiledPrograms {
       "addChannelBiasesNCHWProgram", context, deviceIdsToUse, OpenCLKernels::addChannelBiasesNCHW,
       tuneParams.addChannelBiasesNCHW.compileOptions() + " " + maybeFP16CompileOptions
     );
-    addCBiasesNCProgram = compileProgram(
-      "addCBiasesNCProgram", context, deviceIdsToUse, OpenCLKernels::addCBiasesNCAct,
-      maybeFP16CompileOptions + OpenCLKernels::actIdenDefine
-    );
-    addCBiasesNCReluProgram = compileProgram(
-      "addCBiasesNCReluProgram", context, deviceIdsToUse, OpenCLKernels::addCBiasesNCAct,
-      maybeFP16CompileOptions + OpenCLKernels::actReluDefine
-    );
-    addCBiasesNCMishProgram = compileProgram(
-      "addCBiasesNCMishProgram", context, deviceIdsToUse, OpenCLKernels::addCBiasesNCAct,
-      maybeFP16CompileOptions + OpenCLKernels::actMishDefine
-    );
-    addCBiasesNCMishScale8Program = compileProgram(
-      "addCBiasesNCMishScale8Program", context, deviceIdsToUse, OpenCLKernels::addCBiasesNCAct,
-      maybeFP16CompileOptions + OpenCLKernels::actMishScale8Define
-    );
-    addCBiasesNCSiluProgram = compileProgram(
-      "addCBiasesNCSiluProgram", context, deviceIdsToUse, OpenCLKernels::addCBiasesNCAct,
-      maybeFP16CompileOptions + OpenCLKernels::actSiluDefine
-    );
+    compileVariants(
+      addCBiasesPrograms,"addCBiasesNC","Program",OpenCLKernels::addCBiasesNCAct,
+      maybeFP16CompileOptions,/*includeIdentity=*/true);
     extractChannel0NCHWProgram = compileProgram(
       "extractChannel0NCHWProgram", context, deviceIdsToUse, OpenCLKernels::extractChannel0NCHW,
       maybeFP16CompileOptions
@@ -384,12 +364,7 @@ struct CompiledPrograms {
     }
   }
 
-  ~CompiledPrograms() {
-  }
-
-  CompiledPrograms() = delete;
-  CompiledPrograms(const CompiledPrograms&) = delete;
-  CompiledPrograms& operator=(const CompiledPrograms&) = delete;
+  KATAGO_DISABLE_COPY(CompiledPrograms);
 };
 
 //---------------------------------------------------------------------------------------------------------
@@ -399,8 +374,8 @@ struct ComputeContext {
   const int nnYLen;
   const enabled_t usingFP16Mode;
 
-  DevicesContext* devicesContext;
-  std::map<cl_device_id,CompiledPrograms*> compiledProgramsByDeviceId;
+  std::unique_ptr<DevicesContext> devicesContext;
+  std::map<cl_device_id,std::unique_ptr<CompiledPrograms>> compiledProgramsByDeviceId;
 
 #ifdef PROFILE_KERNELS
   static constexpr bool liveProfilingKernels = true;
@@ -421,10 +396,9 @@ struct ComputeContext {
     usingFP16Mode(useFP16Mode)
   {
     vector<DeviceInfo> allDeviceInfos = DeviceInfo::getAllDeviceInfosOnSystem(logger);
-    devicesContext = new DevicesContext(allDeviceInfos,gIdxs,logger,liveProfilingKernels);
+    devicesContext = std::make_unique<DevicesContext>(allDeviceInfos,gIdxs,logger,liveProfilingKernels);
 
-    for(int i = 0; i<devicesContext->devicesToUse.size(); i++) {
-      const InitializedDevice* device = devicesContext->devicesToUse[i];
+    for(const InitializedDevice* device: devicesContext->devicesToUse) {
       const string& name = device->info.name;
       vector<cl_device_id> deviceIds = { device->info.deviceId };
 
@@ -461,25 +435,14 @@ struct ComputeContext {
       if(!useFP16TensorCores)
         useFP16TensorCoresFor1x1 = false;
 
-      CompiledPrograms* compiledPrograms = new CompiledPrograms(
+      compiledProgramsByDeviceId[device->info.deviceId] = std::make_unique<CompiledPrograms>(
         device->context, deviceIds, tuneParams,
         useFP16Storage, useFP16Compute, useFP16TensorCores, useFP16TensorCoresFor1x1
       );
-      compiledProgramsByDeviceId[device->info.deviceId] = compiledPrograms;
     }
   }
 
-  ~ComputeContext() {
-    for(auto it = compiledProgramsByDeviceId.begin(); it != compiledProgramsByDeviceId.end(); ++it) {
-      CompiledPrograms* compiledPrograms = it->second;
-      delete compiledPrograms;
-    }
-    delete devicesContext;
-  }
-
-  ComputeContext() = delete;
-  ComputeContext(const ComputeContext&) = delete;
-  ComputeContext& operator=(const ComputeContext&) = delete;
+  KATAGO_DISABLE_COPY(ComputeContext);
 
 };
 
@@ -493,9 +456,7 @@ static ComputeContext* createComputeContextForTesting(
   enabled_t useFP16Mode = useFP16 ? enabled_t::True : enabled_t::False;
 
   std::function<OpenCLTuneParams(const string&,int)> getParamsForDeviceName =
-    [](const string& name, int gpuIdxForTuning) noexcept {
-    (void)name;
-    (void)gpuIdxForTuning;
+    [](const string& /*name*/, int /*gpuIdxForTuning*/) noexcept {
     //Just use default values
     OpenCLTuneParams params = OpenCLTuneParams();
     //params.shouldUseFP16TensorCores = true;
@@ -514,8 +475,7 @@ ComputeContext* NeuralNet::createComputeContext(
   const LoadedModel* loadedModel,
   ConfigParser& cfg
 ) {
-  if(gpuIdxs.size() <= 0)
-    throw StringError("NeuralNet::createComputeContext - specified no gpus to use");
+  StringError::raiseIf(gpuIdxs.size() <= 0, "NeuralNet::createComputeContext - specified no gpus to use");
 
   // OpenCL-specific options, read directly off of the config.
   string openCLTunerFile;
@@ -550,22 +510,14 @@ ComputeContext* NeuralNet::createComputeContext(
   return new ComputeContext(gpuIdxs,logger,nnXLen,nnYLen,useFP16Mode,getParamsForDeviceName);
 }
 
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  delete computeContext;
-}
-
-
 //--------------------------------------------------------------
-
-// Wraps cl_kernel with a destructor that calls clReleaseKernel
-using CLKernel = WrappedWithDeleter<cl_kernel,int,clReleaseKernel>;
 
 struct TransformerAttentionKernelSet;
 
 struct ComputeHandleInternal {
   ComputeContext* computeContext;
   cl_context clContext;
-  cl_command_queue commandQueue;
+  OwnedCL<cl_command_queue,clReleaseCommandQueue> commandQueue;
   cl_device_id deviceId;
   OpenCLTuneParams tuneParams;
 
@@ -578,55 +530,36 @@ struct ComputeHandleInternal {
   bool usingFP16TensorCores;
   bool usingFP16TensorCoresFor1x1;
 
-  CLKernel conv2dNCHWKernel;
-  CLKernel winogradConv3x3NCHWTransformKernel;
-  CLKernel winogradConv3x3NCHWBNReluTransformKernel;
-  CLKernel winogradConv3x3NCHWBNMishTransformKernel;
-  CLKernel winogradConv3x3NCHWBNMishScale8TransformKernel;
-  CLKernel winogradConv3x3NCHWBNSiluTransformKernel;
-  CLKernel winogradConv3x3NCHWUntransformKernel;
-  CLKernel winogradConv5x5NCHWTransformKernel;
-  CLKernel winogradConv5x5NCHWBNReluTransformKernel;
-  CLKernel winogradConv5x5NCHWBNMishTransformKernel;
-  CLKernel winogradConv5x5NCHWBNMishScale8TransformKernel;
-  CLKernel winogradConv5x5NCHWBNSiluTransformKernel;
-  CLKernel winogradConv5x5NCHWUntransformKernel;
-  CLKernel scaleBiasMaskNCHWKernel;
-  CLKernel scaleBiasMaskReluNCHWKernel;
-  CLKernel scaleBiasMaskMishNCHWKernel;
-  CLKernel scaleBiasMaskMishScale8NCHWKernel;
-  CLKernel scaleBiasMaskSiluNCHWKernel;
-  CLKernel transformerRMSNormKernel;
-  CLKernel transformerSpatialRMSNormSumSqKernel;
-  CLKernel transformerSpatialRMSNormReduceKernel;
-  CLKernel transformerSpatialRMSNormApplyKernel;
-  CLKernel transformerApplyRoPEKernel;
-  CLKernel transformerSwiGLUKernel;
-  CLKernel addPointWiseKernel;
-  CLKernel sumChannelsNCHWKernel;
-  CLKernel gPoolChannelsNCHWMaskKernel;
-  CLKernel valueHeadPoolChannelsNCHWKernel;
-  CLKernel addChannelBiasesNCHWKernel;
-  CLKernel addCBiasesNCKernel;
-  CLKernel addCBiasesNCReluKernel;
-  CLKernel addCBiasesNCMishKernel;
-  CLKernel addCBiasesNCMishScale8Kernel;
-  CLKernel addCBiasesNCSiluKernel;
-  CLKernel extractChannel0NCHWKernel;
-  CLKernel xgemmDirectBatchedTTKernelAlwaysFP32;
-  CLKernel xgemmDirectStridedBatchedNNKernel;
-  CLKernel xgemmBatchedNNKernel;
-  CLKernel hgemmWmmaNCHWKernel;
+  OwnedKernel conv2dNCHWKernel;
+  OwnedKernel winogradConv3x3NCHWTransformKernel;
+  KernelVariants winogradBN3Kernels;
+  OwnedKernel winogradConv3x3NCHWUntransformKernel;
+  OwnedKernel winogradConv5x5NCHWTransformKernel;
+  KernelVariants winogradBN5Kernels;
+  OwnedKernel winogradConv5x5NCHWUntransformKernel;
+  KernelVariants scaleBiasMaskKernels;
+  OwnedKernel transformerRMSNormKernel;
+  OwnedKernel transformerSpatialRMSNormSumSqKernel;
+  OwnedKernel transformerSpatialRMSNormReduceKernel;
+  OwnedKernel transformerSpatialRMSNormApplyKernel;
+  OwnedKernel transformerApplyRoPEKernel;
+  OwnedKernel transformerSwiGLUKernel;
+  OwnedKernel addPointWiseKernel;
+  OwnedKernel sumChannelsNCHWKernel;
+  OwnedKernel gPoolChannelsNCHWMaskKernel;
+  OwnedKernel valueHeadPoolChannelsNCHWKernel;
+  OwnedKernel addChannelBiasesNCHWKernel;
+  KernelVariants addCBiasesKernels;
+  OwnedKernel extractChannel0NCHWKernel;
+  OwnedKernel xgemmDirectBatchedTTKernelAlwaysFP32;
+  OwnedKernel xgemmDirectStridedBatchedNNKernel;
+  OwnedKernel xgemmBatchedNNKernel;
+  OwnedKernel hgemmWmmaNCHWKernel;
 
   // Shared transformer attention kernel set (lazily created)
-  TransformerAttentionKernelSet* attnKernelSet;
+  std::unique_ptr<TransformerAttentionKernelSet> attnKernelSet;
 
-  std::vector<const char*> profileAddeds;
-  std::map<const char*, int*> counters;
-  std::map<const char*, double*> timeTakens;
-  vector<cl_event> profileEvents;
-  vector<std::function<void()>> profileCallbacks;
-  vector<std::function<void()>> profileResultPrinters;
+  KernelProfile profile;
 
   ComputeHandleInternal(ComputeContext* ctx, int gpuIdx, bool inputsUseNHWC) {
     computeContext = ctx;
@@ -644,7 +577,7 @@ struct ComputeHandleInternal {
       commandQueue = clCreateCommandQueue(clContext, deviceId, queueProps, &queueErr);
       CHECK_ERR(queueErr);
     }
-    CompiledPrograms* progs = computeContext->compiledProgramsByDeviceId[device->info.deviceId];
+    const auto* progs = computeContext->compiledProgramsByDeviceId.at(device->info.deviceId).get();
     testAssert(progs != NULL);
     tuneParams = progs->tuneParams;
 
@@ -661,100 +594,44 @@ struct ComputeHandleInternal {
 
     paddedNNXYLen = tuneParams.getPaddedNNXYLen(nnXLen, nnYLen, usingFP16TensorCoresFor1x1);
 
-    cl_int err;
-    conv2dNCHWKernel = clCreateKernel(progs->conv2dNCHWProgram, "conv2dNCHW", &err);
-    CHECK_ERR(err);
+    conv2dNCHWKernel = makeKernel(progs->conv2dNCHWProgram, "conv2dNCHW");
 
-    winogradConv3x3NCHWTransformKernel = clCreateKernel(progs->winogradConv3x3NCHWTransformProgram, "transform", &err);
-    CHECK_ERR(err);
-    winogradConv3x3NCHWBNReluTransformKernel = clCreateKernel(progs->winogradConv3x3NCHWBNReluTransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv3x3NCHWBNMishTransformKernel = clCreateKernel(progs->winogradConv3x3NCHWBNMishTransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv3x3NCHWBNMishScale8TransformKernel = clCreateKernel(progs->winogradConv3x3NCHWBNMishScale8TransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv3x3NCHWBNSiluTransformKernel = clCreateKernel(progs->winogradConv3x3NCHWBNSiluTransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv3x3NCHWUntransformKernel = clCreateKernel(progs->winogradConv3x3NCHWUntransformProgram, "untransform", &err);
-    CHECK_ERR(err);
+    winogradConv3x3NCHWTransformKernel = makeKernel(progs->winogradConv3x3NCHWTransformProgram, "transform");
+    makeKernels(winogradBN3Kernels,progs->winogradBN3Programs,"bnActTransform");
+    winogradConv3x3NCHWUntransformKernel = makeKernel(progs->winogradConv3x3NCHWUntransformProgram, "untransform");
 
-    winogradConv5x5NCHWTransformKernel = clCreateKernel(progs->winogradConv5x5NCHWTransformProgram, "transform", &err);
-    CHECK_ERR(err);
-    winogradConv5x5NCHWBNReluTransformKernel = clCreateKernel(progs->winogradConv5x5NCHWBNReluTransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv5x5NCHWBNMishTransformKernel = clCreateKernel(progs->winogradConv5x5NCHWBNMishTransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv5x5NCHWBNMishScale8TransformKernel = clCreateKernel(progs->winogradConv5x5NCHWBNMishScale8TransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv5x5NCHWBNSiluTransformKernel = clCreateKernel(progs->winogradConv5x5NCHWBNSiluTransformProgram, "bnActTransform", &err);
-    CHECK_ERR(err);
-    winogradConv5x5NCHWUntransformKernel = clCreateKernel(progs->winogradConv5x5NCHWUntransformProgram, "untransform", &err);
-    CHECK_ERR(err);
+    winogradConv5x5NCHWTransformKernel = makeKernel(progs->winogradConv5x5NCHWTransformProgram, "transform");
+    makeKernels(winogradBN5Kernels,progs->winogradBN5Programs,"bnActTransform");
+    winogradConv5x5NCHWUntransformKernel = makeKernel(progs->winogradConv5x5NCHWUntransformProgram, "untransform");
 
-    scaleBiasMaskNCHWKernel = clCreateKernel(progs->scaleBiasMaskNCHWProgram, "scaleBiasMaskActNCHW", &err);
-    CHECK_ERR(err);
-    scaleBiasMaskReluNCHWKernel = clCreateKernel(progs->scaleBiasMaskReluNCHWProgram, "scaleBiasMaskActNCHW", &err);
-    CHECK_ERR(err);
-    scaleBiasMaskMishNCHWKernel = clCreateKernel(progs->scaleBiasMaskMishNCHWProgram, "scaleBiasMaskActNCHW", &err);
-    CHECK_ERR(err);
-    scaleBiasMaskMishScale8NCHWKernel = clCreateKernel(progs->scaleBiasMaskMishScale8NCHWProgram, "scaleBiasMaskActNCHW", &err);
-    CHECK_ERR(err);
-    scaleBiasMaskSiluNCHWKernel = clCreateKernel(progs->scaleBiasMaskSiluNCHWProgram, "scaleBiasMaskActNCHW", &err);
-    CHECK_ERR(err);
-    transformerRMSNormKernel = clCreateKernel(progs->transformerRMSNormProgram, "transformerRMSNorm", &err);
-    CHECK_ERR(err);
-    transformerSpatialRMSNormSumSqKernel = clCreateKernel(progs->transformerSpatialRMSNormSumSqProgram, "transformerSpatialRMSNormSumSq", &err);
-    CHECK_ERR(err);
-    transformerSpatialRMSNormReduceKernel = clCreateKernel(progs->transformerSpatialRMSNormReduceProgram, "transformerSpatialRMSNormReduce", &err);
-    CHECK_ERR(err);
-    transformerSpatialRMSNormApplyKernel = clCreateKernel(progs->transformerSpatialRMSNormApplyProgram, "transformerSpatialRMSNormApply", &err);
-    CHECK_ERR(err);
-    transformerApplyRoPEKernel = clCreateKernel(progs->transformerApplyRoPEProgram, "transformerApplyRoPE", &err);
-    CHECK_ERR(err);
-    transformerSwiGLUKernel = clCreateKernel(progs->transformerSwiGLUProgram, "transformerSwiGLU", &err);
-    CHECK_ERR(err);
-    addPointWiseKernel = clCreateKernel(progs->addPointWiseProgram, "addPointWise", &err);
-    CHECK_ERR(err);
-    sumChannelsNCHWKernel = clCreateKernel(progs->sumChannelsNCHWProgram, "sumChannelsNCHW", &err);
-    CHECK_ERR(err);
-    gPoolChannelsNCHWMaskKernel = clCreateKernel(progs->gPoolChannelsNCHWMaskProgram, "gPoolChannelsNCHWMask", &err);
-    CHECK_ERR(err);
-    valueHeadPoolChannelsNCHWKernel = clCreateKernel(progs->valueHeadPoolChannelsNCHWProgram, "valueHeadPoolChannelsNCHW", &err);
-    CHECK_ERR(err);
-    addChannelBiasesNCHWKernel = clCreateKernel(progs->addChannelBiasesNCHWProgram, "addChannelBiasesNCHW", &err);
-    CHECK_ERR(err);
-    addCBiasesNCKernel = clCreateKernel(progs->addCBiasesNCProgram, "addCBiasesNCAct", &err);
-    CHECK_ERR(err);
-    addCBiasesNCReluKernel = clCreateKernel(progs->addCBiasesNCReluProgram, "addCBiasesNCAct", &err);
-    CHECK_ERR(err);
-    addCBiasesNCMishKernel = clCreateKernel(progs->addCBiasesNCMishProgram, "addCBiasesNCAct", &err);
-    CHECK_ERR(err);
-    addCBiasesNCMishScale8Kernel = clCreateKernel(progs->addCBiasesNCMishScale8Program, "addCBiasesNCAct", &err);
-    CHECK_ERR(err);
-    addCBiasesNCSiluKernel = clCreateKernel(progs->addCBiasesNCSiluProgram, "addCBiasesNCAct", &err);
-    CHECK_ERR(err);
-    extractChannel0NCHWKernel = clCreateKernel(progs->extractChannel0NCHWProgram, "extractChannel0NCHW", &err);
-    CHECK_ERR(err);
-    xgemmDirectBatchedTTKernelAlwaysFP32 = clCreateKernel(progs->xgemmDirectProgramAlwaysFP32, "XgemmDirectBatchedTT", &err);
-    CHECK_ERR(err);
-    xgemmDirectStridedBatchedNNKernel = clCreateKernel(progs->xgemmDirectProgram, "XgemmDirectStridedBatchedNN", &err);
-    CHECK_ERR(err);
+    makeKernels(scaleBiasMaskKernels,progs->scaleBiasMaskPrograms,"scaleBiasMaskActNCHW");
+    transformerRMSNormKernel = makeKernel(progs->transformerRMSNormProgram, "transformerRMSNorm");
+    transformerSpatialRMSNormSumSqKernel = makeKernel(progs->transformerSpatialRMSNormSumSqProgram, "transformerSpatialRMSNormSumSq");
+    transformerSpatialRMSNormReduceKernel = makeKernel(progs->transformerSpatialRMSNormReduceProgram, "transformerSpatialRMSNormReduce");
+    transformerSpatialRMSNormApplyKernel = makeKernel(progs->transformerSpatialRMSNormApplyProgram, "transformerSpatialRMSNormApply");
+    transformerApplyRoPEKernel = makeKernel(progs->transformerApplyRoPEProgram, "transformerApplyRoPE");
+    transformerSwiGLUKernel = makeKernel(progs->transformerSwiGLUProgram, "transformerSwiGLU");
+    addPointWiseKernel = makeKernel(progs->addPointWiseProgram, "addPointWise");
+    sumChannelsNCHWKernel = makeKernel(progs->sumChannelsNCHWProgram, "sumChannelsNCHW");
+    gPoolChannelsNCHWMaskKernel = makeKernel(progs->gPoolChannelsNCHWMaskProgram, "gPoolChannelsNCHWMask");
+    valueHeadPoolChannelsNCHWKernel = makeKernel(progs->valueHeadPoolChannelsNCHWProgram, "valueHeadPoolChannelsNCHW");
+    addChannelBiasesNCHWKernel = makeKernel(progs->addChannelBiasesNCHWProgram, "addChannelBiasesNCHW");
+    makeKernels(addCBiasesKernels,progs->addCBiasesPrograms,"addCBiasesNCAct");
+    extractChannel0NCHWKernel = makeKernel(progs->extractChannel0NCHWProgram, "extractChannel0NCHW");
+    xgemmDirectBatchedTTKernelAlwaysFP32 = makeKernel(progs->xgemmDirectProgramAlwaysFP32, "XgemmDirectBatchedTT");
+    xgemmDirectStridedBatchedNNKernel = makeKernel(progs->xgemmDirectProgram, "XgemmDirectStridedBatchedNN");
     if(usingFP16TensorCores)
-      xgemmBatchedNNKernel = clCreateKernel(progs->xgemmProgram, "hgemmWmmaBatched", &err);
+      xgemmBatchedNNKernel = makeKernel(progs->xgemmProgram, "hgemmWmmaBatched");
     else
-      xgemmBatchedNNKernel = clCreateKernel(progs->xgemmProgram, "XgemmBatched", &err);
-    CHECK_ERR(err);
+      xgemmBatchedNNKernel = makeKernel(progs->xgemmProgram, "XgemmBatched");
     if(usingFP16TensorCoresFor1x1) {
-      hgemmWmmaNCHWKernel = clCreateKernel(progs->hgemmWmmaNCHWProgram, "hgemmWmmaNCHW", &err);
-      CHECK_ERR(err);
+      hgemmWmmaNCHWKernel = makeKernel(progs->hgemmWmmaNCHWProgram, "hgemmWmmaNCHW");
     }
   }
 
   ~ComputeHandleInternal();
 
-  ComputeHandleInternal() = delete;
-  ComputeHandleInternal(const ComputeHandleInternal&) = delete;
-  ComputeHandleInternal& operator=(const ComputeHandleInternal&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandleInternal);
 
   const TransformerAttentionKernelSet* getOrCreateAttnKernels(int qHeadDim, int vHeadDim);
 
@@ -809,29 +686,18 @@ static cl_mem createReadWriteBuffer(ComputeHandleInternal* handle, size_t numElt
 }
 
 static void addChannelBiases(ComputeHandleInternal* handle, cl_mem src, cl_mem bias, int ncSize, int nnXYLen) {
-  cl_int err;
   int xyEltsPerThread = handle->tuneParams.addChannelBiasesNCHW.XY_ELTS_PER_THREAD;
   int ncEltsPerThread = handle->tuneParams.addChannelBiasesNCHW.NC_ELTS_PER_THREAD;
   size_t xyThreads = ((size_t)nnXYLen + xyEltsPerThread - 1) / xyEltsPerThread;
   size_t ncThreads = ((size_t)ncSize + ncEltsPerThread - 1) / ncEltsPerThread;
 
-  static constexpr int nKernelDims = 2;
-  size_t globalSizes[nKernelDims] = {roundUpToMultiple(xyThreads, (size_t)32), ncThreads};
-  size_t localSizes[nKernelDims] = {32, 1};
+  size_t globalSizes[2] = {roundUpToMultiple(xyThreads, (size_t)32), ncThreads};
+  size_t localSizes[2] = {32, 1};
 
   cl_kernel kernel = handle->addChannelBiasesNCHWKernel;
-  clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&src);
-  clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&bias);
-  clSetKernelArg(kernel, 2, sizeof(int), (const void *)&ncSize);
-  clSetKernelArg(kernel, 3, sizeof(int), (const void *)&nnXYLen);
+  CHECK_ERR(setKernelArgs(kernel,src,bias,ncSize,nnXYLen));
 
-  MAYBE_EVENT;
-  err = clEnqueueNDRangeKernel(
-    handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-  );
-  CHECK_ERR(err);
-  MAYBE_PROFILE("AddChannelBiases");
-  MAYBE_FREE_EVENT;
+  CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("AddChannelBiases")));
 }
 
 // The elementwise/transformer OpenCL kernels index buffers with 32-bit int. For every size KataGo
@@ -848,46 +714,30 @@ static int checkedTotalElts(int64_t a, int64_t b, int64_t c, const char* whatKer
 }
 
 static void addPointWise(ComputeHandleInternal* handle, cl_mem acc, cl_mem value, int totalSize) {
-  cl_int err;
-  MAYBE_EVENT;
-  err = OpenCLHelpers::doAddPointWise(handle->addPointWiseKernel, handle->commandQueue, handle->tuneParams, acc, value, totalSize, MAYBE_EVENTREF);
-  CHECK_ERR(err);
-  MAYBE_PROFILE("AddPointWise");
-  MAYBE_FREE_EVENT;
+  CHECK_ERR(OpenCLHelpers::doAddPointWise(handle->addPointWiseKernel, handle->commandQueue, handle->tuneParams, acc, value, totalSize, handle->profile.event("AddPointWise")));
 }
 
 static void performGPoolMask(ComputeHandleInternal* handle, int batchSize, int gpoolChannels, int nnXYLen, cl_mem gpoolConvOut, cl_mem gpoolConcat, cl_mem mask, cl_mem maskSum) {
-  cl_int err;
-  MAYBE_EVENT;
-  err = OpenCLHelpers::performGPoolMask(
+  CHECK_ERR(OpenCLHelpers::performGPoolMask(
     handle->gPoolChannelsNCHWMaskKernel,
     handle->commandQueue,
     handle->tuneParams,
     batchSize, gpoolChannels, nnXYLen,
     gpoolConvOut, gpoolConcat, mask, maskSum,
-    MAYBE_EVENTREF
-  );
-  CHECK_ERR(err);
-  MAYBE_PROFILE("PerformGPoolMask");
-  MAYBE_FREE_EVENT;
+    handle->profile.event("PerformGPoolMask")
+  ));
 }
 
 static void performValueHeadPool(ComputeHandleInternal* handle, int batchSize, int gpoolChannels, int nnXYLen, cl_mem gpoolConvOut, cl_mem gpoolConcat, cl_mem maskSum) {
-  cl_int err;
-  MAYBE_EVENT;
-  err = OpenCLHelpers::performValueHeadPool(
+  CHECK_ERR(OpenCLHelpers::performValueHeadPool(
     handle->valueHeadPoolChannelsNCHWKernel,
     handle->commandQueue,
     handle->tuneParams,
     batchSize, gpoolChannels, nnXYLen,
     gpoolConvOut, gpoolConcat, maskSum,
-    MAYBE_EVENTREF
-  );
-  CHECK_ERR(err);
-  MAYBE_PROFILE("PerformVHPool");
-  MAYBE_FREE_EVENT;
+    handle->profile.event("PerformVHPool")
+  ));
 }
-
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
 static void debugPrint2D(const string& name, ComputeHandleInternal* handle, cl_mem deviceBuf, int batchSize, int cSize) {
@@ -938,32 +788,20 @@ struct ScratchBuffers {
   const size_t batchXYBytes;
   const size_t batchBytes;
 
-  ComputeHandleInternal* handle;
-  SimpleAllocator<cl_mem>* allocator;
+  SimpleAllocator<cl_mem> allocator;
 
-  ScratchBuffers() = delete;
-  ScratchBuffers(const ScratchBuffers&) = delete;
-  ScratchBuffers& operator=(const ScratchBuffers&) = delete;
+  KATAGO_DISABLE_COPY(ScratchBuffers);
 
   ScratchBuffers(ComputeHandleInternal* handle_, int maxBatchSize)
     : batchXYFloatBytes((size_t)maxBatchSize * handle_->paddedNNXYLen * sizeof(float)),
       batchFloatBytes((size_t)maxBatchSize * sizeof(float)),
       batchXYBytes((size_t)maxBatchSize * handle_->paddedNNXYLen * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
       batchBytes((size_t)maxBatchSize * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
-      handle(handle_)
-  {
-    std::function<cl_mem(size_t)> allocateFunc = [this](size_t size) {
-      return createReadWriteBufferBytes(handle->clContext, size);
-    };
-    std::function<void(cl_mem)> releaseFunc = [this](cl_mem buf) {
-      clReleaseMemObject(buf);
-    };
-
-    allocator = new SimpleAllocator<cl_mem>(allocateFunc, releaseFunc);
-  }
-  ~ScratchBuffers() {
-    delete allocator;
-  }
+      allocator(
+        [handle_](size_t size) { return createReadWriteBufferBytes(handle_->clContext,size); },
+        [](cl_mem buf) { clReleaseMemObject(buf); }
+      )
+  {}
 
   size_t getBufSizeXY(int channels) const {
     return channels * batchXYBytes;
@@ -1005,11 +843,10 @@ struct BatchNormLayer {
   const int activation;
 
   const int paddedNNXYLen;
-  cl_mem mergedScaleBuf;
-  cl_mem mergedBiasBuf;
+  OwnedBuffer mergedScaleBuf;
+  OwnedBuffer mergedBiasBuf;
 
-  static constexpr int nKernelDims = 2;
-  size_t globalSizes[nKernelDims];
+  size_t globalSizes[2];
 
   BatchNormLayer(
     ComputeHandleInternal* handle,
@@ -1039,51 +876,20 @@ struct BatchNormLayer {
     globalSizes[1] = powerOf2ify(numChannels);
   }
 
-  ~BatchNormLayer() {
-    clReleaseMemObject(mergedScaleBuf);
-    clReleaseMemObject(mergedBiasBuf);
-  }
-
   void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input, cl_mem output, cl_mem mask) const {
-    cl_kernel kernel;
-    if(activation == ACTIVATION_IDENTITY)
-      kernel = handle->scaleBiasMaskNCHWKernel;
-    else if(activation == ACTIVATION_RELU)
-      kernel = handle->scaleBiasMaskReluNCHWKernel;
-    else if(activation == ACTIVATION_MISH)
-      kernel = handle->scaleBiasMaskMishNCHWKernel;
-    else if(activation == ACTIVATION_MISH_SCALE8)
-      kernel = handle->scaleBiasMaskMishScale8NCHWKernel;
-    else if(activation == ACTIVATION_SILU)
-      kernel = handle->scaleBiasMaskSiluNCHWKernel;
-    else {
-      assert(false);
+    cl_kernel kernel = findActivation(handle->scaleBiasMaskKernels,activation);
+    if(kernel == nullptr)
       Global::fatalError("bad activation");
-    }
 
-    clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-    clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&output);
-    clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&mergedScaleBuf);
-    clSetKernelArg(kernel, 3, sizeof(cl_mem), (const void *)&mergedBiasBuf);
-    clSetKernelArg(kernel, 4, sizeof(cl_mem), (const void *)&mask);
-    clSetKernelArg(kernel, 5, sizeof(int), (const void *)&batchSize);
-    clSetKernelArg(kernel, 6, sizeof(int), (const void *)&numChannels);
-    clSetKernelArg(kernel, 7, sizeof(int), (const void *)&paddedNNXYLen);
+    CHECK_ERR(setKernelArgs(
+      kernel,input,output,mergedScaleBuf,mergedBiasBuf,mask,batchSize,numChannels,paddedNNXYLen
+    ));
 
-    cl_int err;
     size_t* localSizes = NULL; //TODO actually pick these with tuning? Or fuse with conv untransform?
-    MAYBE_EVENT;
-    err = clEnqueueNDRangeKernel(
-      handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-    );
-    CHECK_ERR(err);
-    MAYBE_PROFILE("BatchNorm");
-    MAYBE_FREE_EVENT;
+    CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("BatchNorm")));
   }
 
-  BatchNormLayer() = delete;
-  BatchNormLayer(const BatchNormLayer&) = delete;
-  BatchNormLayer& operator=(const BatchNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(BatchNormLayer);
 };
 
 //--------------------------------------------------------------
@@ -1110,9 +916,8 @@ struct ConvLayer {
   int inTileXYSize;
   int outTileXYSize;
 
-  cl_mem filter;
+  OwnedBuffer filter;
 
-  static constexpr int nKernelDims = 3;
 
   ConvLayer(
     ComputeHandleInternal* handle,
@@ -1175,93 +980,10 @@ struct ConvLayer {
       inTileXYSize = inTileXSize * inTileYSize;
       outTileXYSize = outTileXSize * outTileYSize;
 
-      static constexpr int maxTileXSize = 6;
-      static constexpr int maxTileYSize = 6;
-
       testAssert((convXSize == 3 && convYSize == 3) ? (inTileXSize == 4 && outTileXSize == 2) || (inTileXSize == 6 && outTileXSize == 4) : true);
       testAssert((convXSize == 5 && convYSize == 5) ? (inTileYSize == 6 && outTileYSize == 2) : true);
 
-      //INTILE_YSIZE, INTILE_XSIZE, ic, oc
-      vector<float> transWeights(inTileXYSize * inChannelsPadded * outChannelsPadded);
-      auto transform3x3_4 = [](float& a0, float& a1, float& a2, float& a3) {
-        float z0 = a0; float z1 = a1; float z2 = a2;
-        a0 = z0;
-        a1 = 0.5f * (z0 + z1 + z2);
-        a2 = 0.5f * (z0 - z1 + z2);
-        a3 = z2;
-      };
-      auto transform3x3_6 = [](float& a0, float& a1, float& a2, float& a3, float& a4, float& a5) {
-        float z0 = a0; float z1 = a1; float z2 = a2;
-        // Low error winograd
-        // double sqrt2 = sqrt(2.0);
-        // a0 = z0;
-        // a1 = (float)( (1.0 / 3.0) * (-2.0*z0 - sqrt2*z1 - z2) );
-        // a2 = (float)( (1.0 / 3.0) * (-2.0*z0 + sqrt2*z1 - z2) );
-        // a3 = (float)( (1.0 / 6.0) * (z0 + sqrt2*z1 + 2.0*z2) );
-        // a4 = (float)( (1.0 / 6.0) * (z0 - sqrt2*z1 + 2.0*z2) );
-        // a5 = z2;
-        a0 = 0.25f * z0;
-        a1 = (float)( (1.0 / 6.0) * (-z0 - z1 - z2) );
-        a2 = (float)( (1.0 / 6.0) * (-z0 + z1 - z2) );
-        a3 = (float)( (1.0 / 24.0) * (z0 + 2.0*z1 + 4.0*z2) );
-        a4 = (float)( (1.0 / 24.0) * (z0 - 2.0*z1 + 4.0*z2) );
-        a5 = 1.0f * z2;
-      };
-      auto transform5x5_6 = [](float& a0, float& a1, float& a2, float& a3, float& a4, float& a5) {
-        float z0 = a0; float z1 = a1; float z2 = a2; float z3 = a3; float z4 = a4;
-        a0 = 0.25f * z0;
-        a1 = (float)( (1.0 / 6.0) * (-z0 - z1 - z2 - z3 - z4) );
-        a2 = (float)( (1.0 / 6.0) * (-z0 + z1 - z2 + z3 - z4) );
-        a3 = (float)( (1.0 / 24.0) * (z0 + 2.0*z1 + 4.0*z2 + 8.0*z3 + 16.0*z4) );
-        a4 = (float)( (1.0 / 24.0) * (z0 - 2.0*z1 + 4.0*z2 - 8.0*z3 + 16.0*z4) );
-        a5 = 1.0f * z4;
-      };
-
-      for(int oc = 0; oc < outChannelsPadded; oc++) {
-        for(int ic = 0; ic < inChannelsPadded; ic++) {
-          float tmp[maxTileYSize][maxTileXSize];
-          for(int subY = 0; subY < convYSize; subY++) {
-            for(int subX = 0; subX < convXSize; subX++) {
-              if(oc < outChannels && ic < inChannels)
-                tmp[subY][subX] = desc->weights[((oc * inChannels + ic) * convYSize + subY) * convXSize + subX];
-              else
-                tmp[subY][subX] = 0.0f;
-            }
-          }
-
-          if(convXSize == 3 && inTileXSize == 4) {
-            for(int subY = 0; subY < convYSize; subY++)
-              transform3x3_4(tmp[subY][0], tmp[subY][1], tmp[subY][2], tmp[subY][3]);
-          }
-          else if(convXSize == 3 && inTileXSize == 6) {
-            for(int subY = 0; subY < convYSize; subY++)
-              transform3x3_6(tmp[subY][0], tmp[subY][1], tmp[subY][2], tmp[subY][3], tmp[subY][4], tmp[subY][5]);
-          }
-          else if(convXSize == 5 && inTileXSize == 6) {
-            for(int subY = 0; subY < convYSize; subY++)
-              transform5x5_6(tmp[subY][0], tmp[subY][1], tmp[subY][2], tmp[subY][3], tmp[subY][4], tmp[subY][5]);
-          }
-
-          if(convYSize == 3 && inTileYSize == 4) {
-            for(int subX = 0; subX < inTileXSize; subX++)
-              transform3x3_4(tmp[0][subX], tmp[1][subX], tmp[2][subX], tmp[3][subX]);
-          }
-          else if(convYSize == 3 && inTileYSize == 6) {
-            for(int subX = 0; subX < inTileXSize; subX++)
-              transform3x3_6(tmp[0][subX], tmp[1][subX], tmp[2][subX], tmp[3][subX], tmp[4][subX], tmp[5][subX]);
-          }
-          else if(convYSize == 5 && inTileYSize == 6) {
-            for(int subX = 0; subX < inTileXSize; subX++)
-              transform5x5_6(tmp[0][subX], tmp[1][subX], tmp[2][subX], tmp[3][subX], tmp[4][subX], tmp[5][subX]);
-          }
-
-          for(int subY = 0; subY < inTileYSize; subY++) {
-            for(int subX = 0; subX < inTileXSize; subX++) {
-              transWeights[((subY*inTileXSize + subX)*inChannelsPadded + ic)*outChannelsPadded + oc] = tmp[subY][subX];
-            }
-          }
-        }
-      }
+      auto transWeights = WinogradWeights::pack(*desc,inTileXSize,inTileYSize,inChannelsPadded,outChannelsPadded);
 
       filter = createReadOnlyBuffer(handle,transWeights,useFP16);
     }
@@ -1269,10 +991,6 @@ struct ConvLayer {
       vector<float> weights = desc->weights;
       filter = createReadOnlyBuffer(handle,weights,useFP16);
     }
-  }
-
-  ~ConvLayer() {
-    clReleaseMemObject(filter);
   }
 
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
@@ -1289,15 +1007,66 @@ struct ConvLayer {
     return elts;
   }
 
+  void finishWinograd(
+    ComputeHandleInternal* handle, int batchSize, cl_mem output,
+    cl_mem convWorkspace, cl_mem convWorkspace2, bool fusedBN
+  ) const {
+    (void)fusedBN;
+    {
+      int numTilesTotalPadded = roundUpToMultipleInt(batchSize * numTilesX * numTilesY, handle->getXGemmMPaddingMult());
+      int outChannelsPadded = roundUpToMultipleInt(outChannels, handle->getXGemmNPaddingMult());
+      int inChannelsPadded = roundUpToMultipleInt(inChannels, handle->getXGemmKPaddingMult());
+
+      const char* profileName = convXSize == 3 && convYSize == 3 ? (fusedBN ? "MATMULCONV3x3BNACT" : "MATMULCONV3x3") : (fusedBN ? "MATMULCONV5x5BNACT" : "MATMULCONV5x5");
+      if(handle->usingFP16TensorCores) {
+        CHECK_ERR(doBatchedHGemmWmma_KM_KN_NM(
+          handle->xgemmBatchedNNKernel,
+          handle->commandQueue,
+          handle->tuneParams,
+          numTilesTotalPadded, outChannelsPadded, inChannelsPadded,
+          convWorkspace, filter, convWorkspace2,
+          inTileXYSize,
+          handle->profile.event(profileName)
+        ));
+      }
+      else {
+        CHECK_ERR(doBatchedXGemm_KM_KN_NM(
+          handle->xgemmBatchedNNKernel,
+          handle->commandQueue,
+          handle->usingFP16Compute ? handle->tuneParams.xGemm16 : handle->tuneParams.xGemm,
+          numTilesTotalPadded, outChannelsPadded, inChannelsPadded,
+          convWorkspace, filter, convWorkspace2,
+          inTileXYSize,
+          handle->profile.event(profileName)
+        ));
+      }
+    }
+
+    {
+      const char* profileName = convXSize == 3 && convYSize == 3 ? (fusedBN ? "3x3UNTRANSFORMBNACT" : "3x3UNTRANSFORM") : (fusedBN ? "5x5UNTRANSFORMBNACT" : "5x5UNTRANSFORM");
+      CHECK_ERR(doWinogradUntransform(
+        (convXSize == 3 && convYSize == 3) ?
+        handle->winogradConv3x3NCHWUntransformKernel :
+        handle->winogradConv5x5NCHWUntransformKernel,
+        handle->commandQueue,
+        handle->tuneParams,
+        convWorkspace2,output,
+        nnXLen,nnYLen,paddedNNXYLen,
+        batchSize,numTilesX,numTilesY,handle->getXGemmMPaddingMult(), //M in gemm
+        outChannels,handle->getXGemmNPaddingMult(),                   //N in gemm
+        convXSize,
+        handle->profile.event(profileName)
+      ));
+    }
+  }
+
   void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input, cl_mem output, cl_mem convWorkspace, cl_mem convWorkspace2) const {
     if(convXSize == 1 && convYSize == 1) {
       if(!usingHGemmWmmaNCHW) {
         int filterStride = 0; //Reuse same filter for all matrices in batch
         int inputStride = paddedNNXYLen * inChannels;
         int outputStride = paddedNNXYLen * outChannels;
-        cl_int err;
-        MAYBE_EVENT;
-        err = doStridedBatchedXGemmDirect_KM_KN_NM(
+        CHECK_ERR(doStridedBatchedXGemmDirect_KM_KN_NM(
           handle->xgemmDirectStridedBatchedNNKernel,
           handle->commandQueue,
           handle->tuneParams,
@@ -1305,35 +1074,26 @@ struct ConvLayer {
           inputStride, filterStride, outputStride,
           input, filter, output,
           batchSize,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("MATMULCONV1x1");
-        MAYBE_FREE_EVENT;
+          handle->profile.event("MATMULCONV1x1")
+        ));
       }
       else {
         // Input is already padded to paddedNNXYLen which satisfies WMMA alignment
-        cl_int err;
-        MAYBE_EVENT;
-        err = doHGemmWmma_NCHW_ICOC(
+        CHECK_ERR(doHGemmWmma_NCHW_ICOC(
           handle->hgemmWmmaNCHWKernel,
           handle->commandQueue,
           handle->tuneParams,
           batchSize, inChannels, paddedNNXYLen, outChannels,
           input, filter, output,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("HGEMM1x1");
-        MAYBE_FREE_EVENT;
+          handle->profile.event("HGEMM1x1")
+        ));
       }
     }
     else if((convXSize == 3 && convYSize == 3) || (convXSize == 5 && convYSize == 5)) {
 
       {
-        cl_int err;
-        MAYBE_EVENT;
-        err = doWinogradTransform(
+        const char* profileName = convXSize == 3 && convYSize == 3 ? ("3x3TRANSFORM") : ("5x5TRANSFORM");
+        CHECK_ERR(doWinogradTransform(
           (convXSize == 3 && convYSize == 3) ?
           handle->winogradConv3x3NCHWTransformKernel :
           handle->winogradConv5x5NCHWTransformKernel,
@@ -1344,78 +1104,16 @@ struct ConvLayer {
           batchSize,numTilesX,numTilesY,handle->getXGemmMPaddingMult(), //M in gemm
           inChannels,handle->getXGemmKPaddingMult(),                    //K in gemm
           convXSize,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        if(convXSize == 3 && convYSize == 3) { MAYBE_PROFILE("3x3TRANSFORM"); }
-        else { MAYBE_PROFILE("5x5TRANSFORM"); }
-        MAYBE_FREE_EVENT;
+          handle->profile.event(profileName)
+        ));
       }
 
-      {
-        int numTilesTotalPadded = roundUpToMultipleInt(batchSize * numTilesX * numTilesY, handle->getXGemmMPaddingMult());
-        int outChannelsPadded = roundUpToMultipleInt(outChannels, handle->getXGemmNPaddingMult());
-        int inChannelsPadded = roundUpToMultipleInt(inChannels, handle->getXGemmKPaddingMult());
-
-        cl_int err;
-        MAYBE_EVENT;
-        if(handle->usingFP16TensorCores) {
-          err = doBatchedHGemmWmma_KM_KN_NM(
-            handle->xgemmBatchedNNKernel,
-            handle->commandQueue,
-            handle->tuneParams,
-            numTilesTotalPadded, outChannelsPadded, inChannelsPadded,
-            convWorkspace, filter, convWorkspace2,
-            inTileXYSize,
-            MAYBE_EVENTREF
-          );
-        }
-        else {
-          err = doBatchedXGemm_KM_KN_NM(
-            handle->xgemmBatchedNNKernel,
-            handle->commandQueue,
-            handle->usingFP16Compute ? handle->tuneParams.xGemm16 : handle->tuneParams.xGemm,
-            numTilesTotalPadded, outChannelsPadded, inChannelsPadded,
-            convWorkspace, filter, convWorkspace2,
-            inTileXYSize,
-            MAYBE_EVENTREF
-          );
-        }
-        CHECK_ERR(err);
-        if(convXSize == 3 && convYSize == 3) { MAYBE_PROFILE("MATMULCONV3x3"); }
-        else { MAYBE_PROFILE("MATMULCONV5x5"); }
-        MAYBE_FREE_EVENT;
-      }
-
-      {
-        cl_int err;
-        MAYBE_EVENT;
-        err = doWinogradUntransform(
-          (convXSize == 3 && convYSize == 3) ?
-          handle->winogradConv3x3NCHWUntransformKernel :
-          handle->winogradConv5x5NCHWUntransformKernel,
-          handle->commandQueue,
-          handle->tuneParams,
-          convWorkspace2,output,
-          nnXLen,nnYLen,paddedNNXYLen,
-          batchSize,numTilesX,numTilesY,handle->getXGemmMPaddingMult(), //M in gemm
-          outChannels,handle->getXGemmNPaddingMult(),                   //N in gemm
-          convXSize,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        if(convXSize == 3 && convYSize == 3) { MAYBE_PROFILE("3x3UNTRANSFORM"); }
-        else { MAYBE_PROFILE("5x5UNTRANSFORM"); }
-        MAYBE_FREE_EVENT;
-      }
+      finishWinograd(handle,batchSize,output,convWorkspace,convWorkspace2,false);
 
     }
 
     else {
       cl_kernel kernel = handle->conv2dNCHWKernel;
-      clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-      clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&filter);
-      clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&output);
 
       //TODO throw this all away and just use winograd entirely
       static const size_t TILE_XSIZE = 32;
@@ -1423,42 +1121,27 @@ struct ConvLayer {
       static const size_t TILE_CHANNELS = 4;
       const size_t inputTileXSize = TILE_XSIZE + 2*convXRadius;
       const size_t inputTileYSize = TILE_YSIZE + 2*convYRadius;
-      clSetKernelArg(kernel, 3, sizeof(float) * TILE_CHANNELS * inputTileXSize * inputTileYSize, NULL);
-      clSetKernelArg(kernel, 4, sizeof(float) * TILE_XSIZE * TILE_YSIZE, NULL);
-      clSetKernelArg(kernel, 5, sizeof(int), (const void *)&batchSize);
-      clSetKernelArg(kernel, 6, sizeof(int), (const void *)&nnXLen);
-      clSetKernelArg(kernel, 7, sizeof(int), (const void *)&nnYLen);
-      clSetKernelArg(kernel, 8, sizeof(int), (const void *)&outChannels);
-      clSetKernelArg(kernel, 9, sizeof(int), (const void *)&inChannels);
-      clSetKernelArg(kernel, 10, sizeof(int), (const void *)&convXRadius);
-      clSetKernelArg(kernel, 11, sizeof(int), (const void *)&convYRadius);
-      clSetKernelArg(kernel, 12, sizeof(int), (const void *)&paddedNNXYLen);
+      CHECK_ERR(setKernelArgs(
+        kernel,input,filter,output,
+        LocalBytes{sizeof(float) * TILE_CHANNELS * inputTileXSize * inputTileYSize},
+        LocalBytes{sizeof(float) * TILE_XSIZE * TILE_YSIZE},batchSize,nnXLen,nnYLen,outChannels,inChannels,
+        convXRadius,convYRadius,paddedNNXYLen
+      ));
 
       static const int workPerThreadX = 1;
       static const int workPerThreadY = 1;
-      size_t localSizes[nKernelDims];
+      size_t localSizes[3];
       localSizes[0] = TILE_XSIZE / workPerThreadX;
       localSizes[1] = TILE_YSIZE / workPerThreadY;
       localSizes[2] = 1;
 
-      size_t globalSizes[nKernelDims];
+      size_t globalSizes[3];
       globalSizes[0] = roundUpToMultiple(nnXLen,TILE_XSIZE);
       globalSizes[1] = roundUpToMultiple(nnYLen,TILE_YSIZE);
       globalSizes[2] = outChannels;
 
-      cl_int err;
-      MAYBE_EVENT;
-      err = clEnqueueNDRangeKernel(
-        handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-      );
-      CHECK_ERR(err);
-      if(convXRadius == 2 && convYRadius == 2) {
-        MAYBE_PROFILE("CONV5");
-      }
-      else {
-        MAYBE_PROFILE("CONV");
-      }
-      MAYBE_FREE_EVENT;
+      const char* profileName = convXRadius == 2 && convYRadius == 2 ? "CONV5" : "CONV";
+      CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event(profileName)));
     }
   }
 
@@ -1472,34 +1155,15 @@ struct ConvLayer {
   ) const {
     if((convXSize == 3 && convYSize == 3) || (convXSize == 5 && convYSize == 5)) {
       {
-        cl_kernel bnActKernel;
-        if(convXSize == 3 && convYSize == 3) {
-          if(bnLayer->activation == ACTIVATION_RELU)
-            bnActKernel = handle->winogradConv3x3NCHWBNReluTransformKernel;
-          else if(bnLayer->activation == ACTIVATION_MISH)
-            bnActKernel = handle->winogradConv3x3NCHWBNMishTransformKernel;
-          else if(bnLayer->activation == ACTIVATION_SILU)
-            bnActKernel = handle->winogradConv3x3NCHWBNSiluTransformKernel;
-          else if(bnLayer->activation == ACTIVATION_MISH_SCALE8)
-            bnActKernel = handle->winogradConv3x3NCHWBNMishScale8TransformKernel;
-          else
-            throw StringError("ConvLayer::applyWithBNAct: Unsupported activation for 3x3 conv: " + Global::intToString(bnLayer->activation));
-        }
-        else {
-          if(bnLayer->activation == ACTIVATION_RELU)
-            bnActKernel = handle->winogradConv5x5NCHWBNReluTransformKernel;
-          else if(bnLayer->activation == ACTIVATION_MISH)
-            bnActKernel = handle->winogradConv5x5NCHWBNMishTransformKernel;
-          else if(bnLayer->activation == ACTIVATION_SILU)
-            bnActKernel = handle->winogradConv5x5NCHWBNSiluTransformKernel;
-          else if(bnLayer->activation == ACTIVATION_MISH_SCALE8)
-            bnActKernel = handle->winogradConv5x5NCHWBNMishScale8TransformKernel;
-          else
-            throw StringError("ConvLayer::applyWithBNAct: Unsupported activation for 5x5 conv: " + Global::intToString(bnLayer->activation));
-        }
-        cl_int err;
-        MAYBE_EVENT;
-        err = doWinogradTransformWithBNAct(
+        const bool small = convXSize == 3 && convYSize == 3;
+        const auto& kernels = small ? handle->winogradBN3Kernels : handle->winogradBN5Kernels;
+        cl_kernel bnActKernel = findActivation(kernels,bnLayer->activation);
+        if(bnActKernel == nullptr)
+          throw StringError(
+            string("ConvLayer::applyWithBNAct: Unsupported activation for ") + (small ? "3x3" : "5x5") +
+            " conv: " + Global::intToString(bnLayer->activation));
+        const char* profileName = convXSize == 3 && convYSize == 3 ? ("3x3TRANSFORMBNACT") : ("5x5TRANSFORMBNACT");
+        CHECK_ERR(doWinogradTransformWithBNAct(
           bnActKernel,
           handle->commandQueue,
           handle->tuneParams,
@@ -1511,70 +1175,11 @@ struct ConvLayer {
           batchSize,numTilesX,numTilesY,handle->getXGemmMPaddingMult(), //M in gemm
           inChannels,handle->getXGemmKPaddingMult(),                    //K in gemm
           convXSize,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        if(convXSize == 3 && convYSize == 3) { MAYBE_PROFILE("3x3TRANSFORMBNACT"); }
-        else { MAYBE_PROFILE("5x5TRANSFORMBNACT"); }
-        MAYBE_FREE_EVENT;
+          handle->profile.event(profileName)
+        ));
       }
 
-      {
-        int numTilesTotalPadded = roundUpToMultipleInt(batchSize * numTilesX * numTilesY, handle->getXGemmMPaddingMult());
-        int outChannelsPadded = roundUpToMultipleInt(outChannels, handle->getXGemmNPaddingMult());
-        int inChannelsPadded = roundUpToMultipleInt(inChannels, handle->getXGemmKPaddingMult());
-
-        cl_int err;
-        MAYBE_EVENT;
-        if(handle->usingFP16TensorCores) {
-          err = doBatchedHGemmWmma_KM_KN_NM(
-            handle->xgemmBatchedNNKernel,
-            handle->commandQueue,
-            handle->tuneParams,
-            numTilesTotalPadded, outChannelsPadded, inChannelsPadded,
-            convWorkspace, filter, convWorkspace2,
-            inTileXYSize,
-            MAYBE_EVENTREF
-          );
-        }
-        else {
-          err = doBatchedXGemm_KM_KN_NM(
-            handle->xgemmBatchedNNKernel,
-            handle->commandQueue,
-            handle->usingFP16Compute ? handle->tuneParams.xGemm16 : handle->tuneParams.xGemm,
-            numTilesTotalPadded, outChannelsPadded, inChannelsPadded,
-            convWorkspace, filter, convWorkspace2,
-            inTileXYSize,
-            MAYBE_EVENTREF
-          );
-        }
-        CHECK_ERR(err);
-        if(convXSize == 3 && convYSize == 3) { MAYBE_PROFILE("MATMULCONV3x3BNACT"); }
-        else { MAYBE_PROFILE("MATMULCONV5x5BNACT"); }
-        MAYBE_FREE_EVENT;
-      }
-
-      {
-        cl_int err;
-        MAYBE_EVENT;
-        err = doWinogradUntransform(
-          (convXSize == 3 && convYSize == 3) ?
-          handle->winogradConv3x3NCHWUntransformKernel :
-          handle->winogradConv5x5NCHWUntransformKernel,
-          handle->commandQueue,
-          handle->tuneParams,
-          convWorkspace2,output,
-          nnXLen,nnYLen,paddedNNXYLen,
-          batchSize,numTilesX,numTilesY,handle->getXGemmMPaddingMult(), //M in gemm
-          outChannels,handle->getXGemmNPaddingMult(),                   //N in gemm
-          convXSize,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        if(convXSize == 3 && convYSize == 3) { MAYBE_PROFILE("3x3UNTRANSFORMBNACT"); }
-        else { MAYBE_PROFILE("5x5UNTRANSFORMBNACT"); }
-        MAYBE_FREE_EVENT;
-      }
+      finishWinograd(handle,batchSize,output,convWorkspace,convWorkspace2,true);
 
     }
     else {
@@ -1582,9 +1187,7 @@ struct ConvLayer {
     }
   }
 
-  ConvLayer() = delete;
-  ConvLayer(const ConvLayer&) = delete;
-  ConvLayer& operator=(const ConvLayer&) = delete;
+  KATAGO_DISABLE_COPY(ConvLayer);
 };
 
 //--------------------------------------------------------------
@@ -1594,7 +1197,7 @@ struct MatMulLayer {
   const int inChannels;
   const int outChannels;
 
-  cl_mem matBuf;
+  OwnedBuffer matBuf;
 
   MatMulLayer(ComputeHandleInternal* handle, const MatMulLayerDesc* desc)
     : name(desc->name),
@@ -1611,39 +1214,27 @@ struct MatMulLayer {
         }
       }
       //See notes about FP16 conventions at the top of file
-      bool useFP16 = false;
-      matBuf = createReadOnlyBuffer(handle,weights,useFP16);
+      matBuf = createReadOnlyBuffer(handle,weights,/*useFP16=*/false);
     }
     else {
       matBuf = (cl_mem)(NULL);
     }
   }
 
-  ~MatMulLayer() {
-    if(inChannels > 0 && outChannels > 0)
-      clReleaseMemObject(matBuf);
-  }
-
   void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input, cl_mem output) const {
-    MAYBE_EVENT;
-    cl_int err = doBatchedXGemmDirect_MK_NK_MN(
+    CHECK_ERR(doBatchedXGemmDirect_MK_NK_MN(
       handle->xgemmDirectBatchedTTKernelAlwaysFP32,
       handle->commandQueue,
       handle->tuneParams,
       batchSize, outChannels, inChannels,
       input, matBuf, output,
       1,
-      MAYBE_EVENTREF
+      handle->profile.event("PLAINMATMUL")
 
-    );
-    CHECK_ERR(err);
-    MAYBE_PROFILE("PLAINMATMUL");
-    MAYBE_FREE_EVENT;
+    ));
   }
 
-  MatMulLayer() = delete;
-  MatMulLayer(const MatMulLayer&) = delete;
-  MatMulLayer& operator=(const MatMulLayer&) = delete;
+  KATAGO_DISABLE_COPY(MatMulLayer);
 };
 
 //--------------------------------------------------------------
@@ -1653,7 +1244,7 @@ struct MatBiasLayer {
   const int numChannels;
   const int activation;
 
-  cl_mem biasBuf;
+  OwnedBuffer biasBuf;
 
   MatBiasLayer(ComputeHandleInternal* handle, const MatBiasLayerDesc* desc, int activation_)
     : name(desc->name),
@@ -1664,57 +1255,26 @@ struct MatBiasLayer {
       testAssert(desc->weights.size() == numChannels);
       vector<float> weights = desc->weights;
       //See notes about FP16 conventions at the top of file
-      bool useFP16 = false;
-      biasBuf = createReadOnlyBuffer(handle,weights,useFP16);
+      biasBuf = createReadOnlyBuffer(handle,weights,/*useFP16=*/false);
     }
     else {
       biasBuf = (cl_mem)(NULL);
     }
   }
 
-  ~MatBiasLayer() {
-    if(numChannels > 0)
-      clReleaseMemObject(biasBuf);
-  }
-
   void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input) const {
-    cl_kernel kernel;
-    if(activation == ACTIVATION_IDENTITY)
-      kernel = handle->addCBiasesNCKernel;
-    else if(activation == ACTIVATION_RELU)
-      kernel = handle->addCBiasesNCReluKernel;
-    else if(activation == ACTIVATION_MISH)
-      kernel = handle->addCBiasesNCMishKernel;
-    else if(activation == ACTIVATION_MISH_SCALE8)
-      kernel = handle->addCBiasesNCMishScale8Kernel;
-    else if(activation == ACTIVATION_SILU)
-      kernel = handle->addCBiasesNCSiluKernel;
-    else {
-      assert(false);
+    cl_kernel kernel = findActivation(handle->addCBiasesKernels,activation);
+    if(kernel == nullptr)
       Global::fatalError("bad activation");
-    }
 
-    clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-    clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&biasBuf);
-    clSetKernelArg(kernel, 2, sizeof(int), (const void *)&batchSize);
-    clSetKernelArg(kernel, 3, sizeof(int), (const void *)&numChannels);
+    CHECK_ERR(setKernelArgs(kernel,input,biasBuf,batchSize,numChannels));
 
-    cl_int err;
-    static constexpr int nKernelDims = 2;
-    size_t globalSizes[nKernelDims] = {powerOf2ify((size_t)numChannels), powerOf2ify((size_t)batchSize)};
+    size_t globalSizes[2] = {powerOf2ify((size_t)numChannels), powerOf2ify((size_t)batchSize)};
     size_t* localSizes = NULL;
-    MAYBE_EVENT;
-    err = clEnqueueNDRangeKernel(
-      handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-    );
-    CHECK_ERR(err);
-    MAYBE_PROFILE("MatBias");
-    MAYBE_FREE_EVENT;
+    CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("MatBias")));
   }
 
-  MatBiasLayer() = delete;
-  MatBiasLayer(const MatBiasLayer&) = delete;
-  MatBiasLayer& operator=(const MatBiasLayer&) = delete;
+  KATAGO_DISABLE_COPY(MatBiasLayer);
 };
 
 //--------------------------------------------------------------
@@ -1742,9 +1302,6 @@ struct NormActConv {
     testAssert(norm.numChannels == conv.inChannels);
   }
 
-  ~NormActConv() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     return conv.requiredConvWorkspaceElts(handle,maxBatchSize);
   }
@@ -1767,12 +1324,9 @@ struct NormActConv {
     }
   }
 
-  NormActConv() = delete;
-  NormActConv(const NormActConv&) = delete;
-  NormActConv& operator=(const NormActConv&) = delete;
+  KATAGO_DISABLE_COPY(NormActConv);
 
 };
-
 
 //--------------------------------------------------------------
 
@@ -1796,9 +1350,6 @@ struct ResidualBlock {
   {
   }
 
-  ~ResidualBlock() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     return ConvWorkspaceEltsNeeded::getMax(
       normActConv1.requiredConvWorkspaceElts(handle,maxBatchSize),
@@ -1816,15 +1367,13 @@ struct ResidualBlock {
     cl_mem convWorkspace,
     cl_mem convWorkspace2
   ) const {
-    SizedBuf<cl_mem> mid(scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
+    SizedBuf<cl_mem> mid(&scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
     normActConv1.apply(handle,batchSize,trunk,trunkScratch,mid.buf,mask,convWorkspace,convWorkspace2);
     normActConv2.apply(handle,batchSize,mid.buf,mid.buf,trunkScratch,mask,convWorkspace,convWorkspace2);
     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, normActConv2.outChannels, paddedNNXYLen, "OpenCL addPointWise"));
   }
 
-  ResidualBlock() = delete;
-  ResidualBlock(const ResidualBlock&) = delete;
-  ResidualBlock& operator=(const ResidualBlock&) = delete;
+  KATAGO_DISABLE_COPY(ResidualBlock);
 
 };
 
@@ -1863,9 +1412,6 @@ struct GlobalPoolingResidualBlock {
   {
   }
 
-  ~GlobalPoolingResidualBlock() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     ConvWorkspaceEltsNeeded maxElts;
     maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,regularConv.requiredConvWorkspaceElts(handle,maxBatchSize));
@@ -1885,10 +1431,10 @@ struct GlobalPoolingResidualBlock {
     cl_mem convWorkspace,
     cl_mem convWorkspace2
   ) const {
-    SizedBuf<cl_mem> regularOut(scratch->allocator, scratch->getBufSizeXY(regularChannels));
-    SizedBuf<cl_mem> gpoolOut(scratch->allocator, scratch->getBufSizeXY(gpoolChannels));
-    SizedBuf<cl_mem> gpoolConcat(scratch->allocator, scratch->getBufSizeFloat(gpoolChannels*3));
-    SizedBuf<cl_mem> gpoolBias(scratch->allocator, scratch->getBufSizeFloat(regularChannels));
+    SizedBuf<cl_mem> regularOut(&scratch->allocator, scratch->getBufSizeXY(regularChannels));
+    SizedBuf<cl_mem> gpoolOut(&scratch->allocator, scratch->getBufSizeXY(gpoolChannels));
+    SizedBuf<cl_mem> gpoolConcat(&scratch->allocator, scratch->getBufSizeFloat(gpoolChannels*3));
+    SizedBuf<cl_mem> gpoolBias(&scratch->allocator, scratch->getBufSizeFloat(regularChannels));
 
     preBN.apply(handle,batchSize,trunk,trunkScratch,mask);
     regularConv.apply(handle,batchSize,trunkScratch,regularOut.buf,convWorkspace,convWorkspace2);
@@ -1910,9 +1456,7 @@ struct GlobalPoolingResidualBlock {
     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, normActConv2.outChannels, paddedNNXYLen, "OpenCL addPointWise"));
   }
 
-  GlobalPoolingResidualBlock() = delete;
-  GlobalPoolingResidualBlock(const GlobalPoolingResidualBlock&) = delete;
-  GlobalPoolingResidualBlock& operator=(const GlobalPoolingResidualBlock&) = delete;
+  KATAGO_DISABLE_COPY(GlobalPoolingResidualBlock);
 
 };
 
@@ -1925,9 +1469,7 @@ struct BlockStack {
   const int nnYLen;
   vector<pair<int,unique_ptr_void>> blocks;
 
-  BlockStack() = delete;
-  BlockStack(const BlockStack&) = delete;
-  BlockStack& operator=(const BlockStack&) = delete;
+  KATAGO_DISABLE_COPY(BlockStack);
 
   BlockStack(
     ComputeHandleInternal* handle,
@@ -1980,9 +1522,6 @@ struct NestedBottleneckResidualBlock {
   {
   }
 
-  ~NestedBottleneckResidualBlock() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     return ConvWorkspaceEltsNeeded::getMax(
       normActConv1.requiredConvWorkspaceElts(handle,maxBatchSize),
@@ -2004,17 +1543,15 @@ struct NestedBottleneckResidualBlock {
     cl_mem convWorkspace,
     cl_mem convWorkspace2
   ) const {
-    SizedBuf<cl_mem> mid(scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
-    SizedBuf<cl_mem> midScratch(scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
+    SizedBuf<cl_mem> mid(&scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
+    SizedBuf<cl_mem> midScratch(&scratch->allocator, scratch->getBufSizeXY(normActConv1.outChannels));
     normActConv1.apply(handle,batchSize,trunk,trunkScratch,mid.buf,mask,convWorkspace,convWorkspace2);
     blocks.apply(handle,scratch,batchSize,mid.buf,midScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
     normActConv2.apply(handle,batchSize,mid.buf,mid.buf,trunkScratch,mask,convWorkspace,convWorkspace2);
     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, normActConv2.outChannels, paddedNNXYLen, "OpenCL addPointWise"));
   }
 
-  NestedBottleneckResidualBlock() = delete;
-  NestedBottleneckResidualBlock(const NestedBottleneckResidualBlock&) = delete;
-  NestedBottleneckResidualBlock& operator=(const NestedBottleneckResidualBlock&) = delete;
+  KATAGO_DISABLE_COPY(NestedBottleneckResidualBlock);
 
 };
 
@@ -2025,8 +1562,8 @@ struct TransformerRMSNormLayer {
   const int numChannels;
   const float epsilon;
   const int paddedNNXYLen;
-  cl_mem weightBuf;
-  cl_mem zeroBetaBuf;  // TransformerRMSNorm has no bias; the shared kernel takes a per-channel beta, so pass zeros.
+  OwnedBuffer weightBuf;
+  OwnedBuffer zeroBetaBuf;  // TransformerRMSNorm has no bias; the shared kernel takes a per-channel beta, so pass zeros.
 
   TransformerRMSNormLayer(
     ComputeHandleInternal* handle,
@@ -2045,43 +1582,22 @@ struct TransformerRMSNormLayer {
     zeroBetaBuf = createReadOnlyBuffer(handle, zeroBeta, useFP16);
   }
 
-  ~TransformerRMSNormLayer() {
-    clReleaseMemObject(weightBuf);
-    clReleaseMemObject(zeroBetaBuf);
-  }
-
   void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input, cl_mem output, cl_mem mask) const {
     cl_kernel kernel = handle->transformerRMSNormKernel;
 
-    clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-    clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&output);
-    clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&weightBuf);
-    clSetKernelArg(kernel, 3, sizeof(cl_mem), (const void *)&zeroBetaBuf);
-    clSetKernelArg(kernel, 4, sizeof(cl_mem), (const void *)&mask);
-    clSetKernelArg(kernel, 5, sizeof(int), (const void *)&batchSize);
-    clSetKernelArg(kernel, 6, sizeof(int), (const void *)&numChannels);
-    clSetKernelArg(kernel, 7, sizeof(int), (const void *)&paddedNNXYLen);
-    clSetKernelArg(kernel, 8, sizeof(float), (const void *)&epsilon);
+    CHECK_ERR(setKernelArgs(
+      kernel,input,output,weightBuf,zeroBetaBuf,mask,batchSize,numChannels,paddedNNXYLen,epsilon
+    ));
 
-    cl_int err;
     int wgCSize = handle->tuneParams.transformerRMSNorm.WG_C_SIZE;
     int wgXYSize = handle->tuneParams.transformerRMSNorm.WG_XY_SIZE;
     int numXYGroups = (paddedNNXYLen + wgXYSize - 1) / wgXYSize;
-    static constexpr int nKernelDims = 2;
-    size_t globalSizes[nKernelDims] = {(size_t)(wgCSize * wgXYSize) * (size_t)numXYGroups, (size_t)batchSize};
-    size_t localSizes[nKernelDims] = {(size_t)(wgCSize * wgXYSize), 1};
-    MAYBE_EVENT;
-    err = clEnqueueNDRangeKernel(
-      handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-    );
-    CHECK_ERR(err);
-    MAYBE_PROFILE("TransformerRMSNorm");
-    MAYBE_FREE_EVENT;
+    size_t globalSizes[2] = {(size_t)(wgCSize * wgXYSize) * (size_t)numXYGroups, (size_t)batchSize};
+    size_t localSizes[2] = {(size_t)(wgCSize * wgXYSize), 1};
+    CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("TransformerRMSNorm")));
   }
 
-  TransformerRMSNormLayer() = delete;
-  TransformerRMSNormLayer(const TransformerRMSNormLayer&) = delete;
-  TransformerRMSNormLayer& operator=(const TransformerRMSNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(TransformerRMSNormLayer);
 };
 
 //--------------------------------------------------------------
@@ -2093,10 +1609,10 @@ struct RMSNormLayer {
   const bool spatial;
   const int paddedNNXYLen;
   const int activation;
-  cl_mem gammaBuf;
-  cl_mem betaBuf;
-  cl_mem actOnesBuf;
-  cl_mem actZerosBuf;
+  OwnedBuffer gammaBuf;
+  OwnedBuffer betaBuf;
+  OwnedBuffer actOnesBuf;
+  OwnedBuffer actZerosBuf;
 
   // Spatial RMSNorm precomputed sizing
   OpenCLHelpers::SpatialRMSNormSizing sizing;
@@ -2140,13 +1656,6 @@ struct RMSNormLayer {
     }
   }
 
-  ~RMSNormLayer() {
-    clReleaseMemObject(gammaBuf);
-    clReleaseMemObject(betaBuf);
-    if(actOnesBuf != NULL) clReleaseMemObject(actOnesBuf);
-    if(actZerosBuf != NULL) clReleaseMemObject(actZerosBuf);
-  }
-
   // Report scratch space needed for spatial RMSNorm reduction buffers.
   // Uses convWorkspace for partial sums and convWorkspace2 for final sums.
   // Both are float buffers reinterpreted from the (possibly FP16) workspace,
@@ -2167,30 +1676,14 @@ struct RMSNormLayer {
       // it stays correct for every batch element (NOT batchSize*numChannels, which would read
       // past the end of the per-channel beta buffer for batch elements beyond the first).
       cl_kernel kernel = handle->transformerRMSNormKernel;
-      clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-      clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&output);
-      clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&gammaBuf);
-      clSetKernelArg(kernel, 3, sizeof(cl_mem), (const void *)&betaBuf);
-      clSetKernelArg(kernel, 4, sizeof(cl_mem), (const void *)&mask);
-      clSetKernelArg(kernel, 5, sizeof(int), (const void *)&batchSize);
-      clSetKernelArg(kernel, 6, sizeof(int), (const void *)&numChannels);
-      clSetKernelArg(kernel, 7, sizeof(int), (const void *)&paddedNNXYLen);
-      clSetKernelArg(kernel, 8, sizeof(float), (const void *)&epsilon);
+      CHECK_ERR(setKernelArgs(kernel,input,output,gammaBuf,betaBuf,mask,batchSize,numChannels,paddedNNXYLen,epsilon));
 
-      cl_int err;
       int wgCSize = handle->tuneParams.transformerRMSNorm.WG_C_SIZE;
       int wgXYSize = handle->tuneParams.transformerRMSNorm.WG_XY_SIZE;
       int numXYGroups = (paddedNNXYLen + wgXYSize - 1) / wgXYSize;
-      static constexpr int nKernelDims = 2;
-      size_t globalSizes[nKernelDims] = {(size_t)(wgCSize * wgXYSize) * (size_t)numXYGroups, (size_t)batchSize};
-      size_t localSizes[nKernelDims] = {(size_t)(wgCSize * wgXYSize), 1};
-      MAYBE_EVENT;
-      err = clEnqueueNDRangeKernel(
-        handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-      );
-      CHECK_ERR(err);
-      MAYBE_PROFILE("RMSNorm");
-      MAYBE_FREE_EVENT;
+      size_t globalSizes[2] = {(size_t)(wgCSize * wgXYSize) * (size_t)numXYGroups, (size_t)batchSize};
+      size_t localSizes[2] = {(size_t)(wgCSize * wgXYSize), 1};
+      CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("RMSNorm")));
     }
     else {
       // Spatial RMSNorm: deterministic three-kernel approach
@@ -2199,40 +1692,31 @@ struct RMSNormLayer {
 
       // Pass 1: SumSq
       {
-        MAYBE_EVENT;
-        cl_int err = OpenCLHelpers::doSpatialRMSNormSumSq(
+        CHECK_ERR(OpenCLHelpers::doSpatialRMSNormSumSq(
           handle->transformerSpatialRMSNormSumSqKernel,
           handle->commandQueue,
           batchSize, numChannels, paddedNNXYLen,
           tileSize, sizing.tilesPerGroupPass1, sizing.numCHWWorkgroups,
           input, mask, convWorkspace,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("SpatialRMSNormSumSq");
-        MAYBE_FREE_EVENT;
+          handle->profile.event("SpatialRMSNormSumSq")
+        ));
       }
 
       // Pass 2: Reduce partial sums to final sum
       {
-        MAYBE_EVENT;
-        cl_int err = OpenCLHelpers::doSpatialRMSNormReduce(
+        CHECK_ERR(OpenCLHelpers::doSpatialRMSNormReduce(
           handle->transformerSpatialRMSNormReduceKernel,
           handle->commandQueue,
           batchSize, sizing.numCHWWorkgroups,
           tileSize, sizing.tilesPerGroupPass2,
           convWorkspace, convWorkspace2,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("SpatialRMSNormReduce");
-        MAYBE_FREE_EVENT;
+          handle->profile.event("SpatialRMSNormReduce")
+        ));
       }
 
       // Apply normalization
       {
-        MAYBE_EVENT;
-        cl_int err = OpenCLHelpers::doSpatialRMSNormApply(
+        CHECK_ERR(OpenCLHelpers::doSpatialRMSNormApply(
           handle->transformerSpatialRMSNormApplyKernel,
           handle->commandQueue,
           handle->tuneParams,
@@ -2241,40 +1725,25 @@ struct RMSNormLayer {
           input, output,
           gammaBuf, betaBuf,
           mask, maskSum, convWorkspace2,
-          MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("SpatialRMSNormApply");
-        MAYBE_FREE_EVENT;
+          handle->profile.event("SpatialRMSNormApply")
+        ));
       }
     }
 
     // Apply activation in-place on output if needed
     if(activation == ACTIVATION_SILU) {
-      cl_kernel actKernel = handle->scaleBiasMaskSiluNCHWKernel;
-      clSetKernelArg(actKernel, 0, sizeof(cl_mem), (const void *)&output);
-      clSetKernelArg(actKernel, 1, sizeof(cl_mem), (const void *)&output);
-      clSetKernelArg(actKernel, 2, sizeof(cl_mem), (const void *)&actOnesBuf);
-      clSetKernelArg(actKernel, 3, sizeof(cl_mem), (const void *)&actZerosBuf);
-      clSetKernelArg(actKernel, 4, sizeof(cl_mem), (const void *)&mask);
-      clSetKernelArg(actKernel, 5, sizeof(int), (const void *)&batchSize);
-      clSetKernelArg(actKernel, 6, sizeof(int), (const void *)&numChannels);
-      clSetKernelArg(actKernel, 7, sizeof(int), (const void *)&paddedNNXYLen);
+      cl_kernel actKernel = findActivation(handle->scaleBiasMaskKernels,ACTIVATION_SILU);
+      CHECK_ERR(setKernelArgs(
+        actKernel,output,output,actOnesBuf,actZerosBuf,mask,batchSize,numChannels,paddedNNXYLen
+      ));
 
-      cl_int err;
       size_t actGlobalSizes[2] = {powerOf2ify((size_t)paddedNNXYLen), powerOf2ify((size_t)numChannels)};
       size_t* actLocalSizes = NULL;
-      MAYBE_EVENT;
-      err = clEnqueueNDRangeKernel(handle->commandQueue, actKernel, 2, NULL, actGlobalSizes, actLocalSizes, 0, NULL, MAYBE_EVENTREF);
-      CHECK_ERR(err);
-      MAYBE_PROFILE("RMSNormSiLU");
-      MAYBE_FREE_EVENT;
+      CHECK_ERR(enqueueKernel(handle->commandQueue,actKernel,actGlobalSizes,actLocalSizes,handle->profile.event("RMSNormSiLU")));
     }
   }
 
-  RMSNormLayer() = delete;
-  RMSNormLayer(const RMSNormLayer&) = delete;
-  RMSNormLayer& operator=(const RMSNormLayer&) = delete;
+  KATAGO_DISABLE_COPY(RMSNormLayer);
 };
 
 //--------------------------------------------------------------
@@ -2286,7 +1755,7 @@ struct TransformerMatMulLayer {
   const int paddedNNXYLen;
   bool usingHGemmWmmaNCHW;
 
-  cl_mem filter;
+  OwnedBuffer filter;
 
   TransformerMatMulLayer(
     ComputeHandleInternal* handle,
@@ -2312,22 +1781,15 @@ struct TransformerMatMulLayer {
     }
   }
 
-  ~TransformerMatMulLayer() {
-    clReleaseMemObject(filter);
-  }
-
   // Apply per-position linear projection: input NCHW -> output NCHW
   // This is identical to a 1x1 convolution: output[n,oc,xy] = sum_ic input[n,ic,xy] * weight[ic,oc]
-  void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input, cl_mem output, cl_mem mask, cl_mem convWorkspace) const {
-    (void)mask;
+  void apply(ComputeHandleInternal* handle, int batchSize, cl_mem input, cl_mem output, cl_mem /*mask*/, cl_mem convWorkspace) const {
     if(!usingHGemmWmmaNCHW) {
       (void)convWorkspace;
       int filterStride = 0; // Reuse same filter for all batch elements
       int inputStride = paddedNNXYLen * inChannels;
       int outputStride = paddedNNXYLen * outChannels;
-      cl_int err;
-      MAYBE_EVENT;
-      err = doStridedBatchedXGemmDirect_KM_KN_NM(
+      CHECK_ERR(doStridedBatchedXGemmDirect_KM_KN_NM(
         handle->xgemmDirectStridedBatchedNNKernel,
         handle->commandQueue,
         handle->tuneParams,
@@ -2335,41 +1797,29 @@ struct TransformerMatMulLayer {
         inputStride, filterStride, outputStride,
         input, filter, output,
         batchSize,
-        MAYBE_EVENTREF
-      );
-      CHECK_ERR(err);
-      MAYBE_PROFILE("TransformerMatMul");
-      MAYBE_FREE_EVENT;
+        handle->profile.event("TransformerMatMul")
+      ));
     }
     else {
       // Input is already padded to paddedNNXYLen which satisfies WMMA alignment
       (void)convWorkspace;
-      cl_int err;
-      MAYBE_EVENT;
-      err = doHGemmWmma_NCHW_ICOC(
+      CHECK_ERR(doHGemmWmma_NCHW_ICOC(
         handle->hgemmWmmaNCHWKernel,
         handle->commandQueue,
         handle->tuneParams,
         batchSize, inChannels, paddedNNXYLen, outChannels,
         input, filter, output,
-        MAYBE_EVENTREF
-      );
-      CHECK_ERR(err);
-      MAYBE_PROFILE("TransformerMatMulHGemm");
-      MAYBE_FREE_EVENT;
+        handle->profile.event("TransformerMatMulHGemm")
+      ));
     }
   }
 
-  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
+  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* /*handle*/, size_t /*maxBatchSize*/) const {
     // No separate pad buffer needed - input is pre-padded to paddedNNXYLen
-    (void)handle;
-    (void)maxBatchSize;
     return ConvWorkspaceEltsNeeded();
   }
 
-  TransformerMatMulLayer() = delete;
-  TransformerMatMulLayer(const TransformerMatMulLayer&) = delete;
-  TransformerMatMulLayer& operator=(const TransformerMatMulLayer&) = delete;
+  KATAGO_DISABLE_COPY(TransformerMatMulLayer);
 };
 
 //--------------------------------------------------------------
@@ -2378,8 +1828,8 @@ struct TransformerMatMulLayer {
 // Owned by ComputeHandleInternal, lazily created on first use.
 // Supports both tiled and naive approaches based on tuned parameters.
 struct TransformerAttentionKernelSet {
-  cl_program program;
-  cl_kernel kernel;
+  OwnedProgram program;
+  OwnedKernel kernel;
   int attnBlockQ;   // workgroup size for dim 0 (tiled mode), or 0 if naive
   bool useTiled;
   int headDim;
@@ -2403,63 +1853,33 @@ struct TransformerAttentionKernelSet {
 
     vector<cl_device_id> deviceIdsToUse = {handle->deviceId};
 
-    if(useTiled) {
-      int blockKV = handle->tuneParams.transformer.ATTN_BLOCK_KV;
-      compileOpts += " -DATTN_BLOCK_Q=" + Global::intToString(attnBlockQ);
-      compileOpts += " -DATTN_BLOCK_KV=" + Global::intToString(blockKV);
-      compileOpts += " -DQ_PER_THREAD=" + Global::intToString(handle->tuneParams.transformer.Q_PER_THREAD);
-      program = OpenCLHelpers::compileProgram(
-        "transformerAttentionProgram", handle->clContext, deviceIdsToUse,
-        OpenCLKernels::transformerScaledDotProductAttention,
-        compileOpts
-      );
-      cl_int err;
-      kernel = clCreateKernel(program, "scaledDotProductAttention", &err);
-      CHECK_ERR(err);
-    }
-    else {
-      program = OpenCLHelpers::compileProgram(
-        "transformerAttentionNaiveProgram", handle->clContext, deviceIdsToUse,
-        OpenCLKernels::transformerScaledDotProductAttentionNaive,
-        compileOpts
-      );
-      cl_int err;
-      kernel = clCreateKernel(program, "scaledDotProductAttentionNaive", &err);
-      CHECK_ERR(err);
-    }
+    if(useTiled)
+      compileOpts += " " + handle->tuneParams.transformer.compileOptions();
+    program = OpenCLHelpers::compileProgram(
+      useTiled ? "transformerAttentionProgram" : "transformerAttentionNaiveProgram",
+      handle->clContext,deviceIdsToUse,
+      useTiled ? OpenCLKernels::transformerScaledDotProductAttention : OpenCLKernels::transformerScaledDotProductAttentionNaive,
+      compileOpts);
+    kernel = makeKernel(program,useTiled ? "scaledDotProductAttention" : "scaledDotProductAttentionNaive");
   }
 
-  ~TransformerAttentionKernelSet() {
-    if(kernel != NULL)
-      clReleaseKernel(kernel);
-    if(program != NULL)
-      clReleaseProgram(program);
-  }
-
-  TransformerAttentionKernelSet() = delete;
-  TransformerAttentionKernelSet(const TransformerAttentionKernelSet&) = delete;
-  TransformerAttentionKernelSet& operator=(const TransformerAttentionKernelSet&) = delete;
+  KATAGO_DISABLE_COPY(TransformerAttentionKernelSet);
 };
 
 ComputeHandleInternal::~ComputeHandleInternal() {
-  delete attnKernelSet;
-  for(int i = 0; i<profileEvents.size(); i++) {
-    if(profileEvents[i] != NULL)
-      clReleaseEvent(profileEvents[i]);
-  }
+  attnKernelSet.reset();
   clFinish(commandQueue);
-  clReleaseCommandQueue(commandQueue);
 }
 
 const TransformerAttentionKernelSet* ComputeHandleInternal::getOrCreateAttnKernels(int qHeadDim, int vHeadDim) {
   if(attnKernelSet == nullptr) {
-    attnKernelSet = new TransformerAttentionKernelSet(this, qHeadDim, vHeadDim);
+    attnKernelSet = std::make_unique<TransformerAttentionKernelSet>(this,qHeadDim,vHeadDim);
   }
   else {
     testAssert(attnKernelSet->headDim == qHeadDim);
     testAssert(attnKernelSet->vHeadDim == vHeadDim);
   }
-  return attnKernelSet;
+  return attnKernelSet.get();
 }
 
 struct TransformerAttentionBlock {
@@ -2484,8 +1904,8 @@ struct TransformerAttentionBlock {
   const TransformerMatMulLayer outProj;
 
   // RoPE data
-  cl_mem ropeCosTable;
-  cl_mem ropeSinTable;
+  OwnedBuffer ropeCosTable;
+  OwnedBuffer ropeSinTable;
   int ropeNumPairs;
 
   // Shared attention kernel (not owned by this block)
@@ -2532,13 +1952,6 @@ struct TransformerAttentionBlock {
     }
   }
 
-  ~TransformerAttentionBlock() {
-    if(ropeCosTable != NULL)
-      clReleaseMemObject(ropeCosTable);
-    if(ropeSinTable != NULL)
-      clReleaseMemObject(ropeSinTable);
-  }
-
   void apply(
     ComputeHandleInternal* handle,
     ScratchBuffers* scratch,
@@ -2564,9 +1977,9 @@ struct TransformerAttentionBlock {
 #endif
 
     // Step 2: Q/K/V projections using tuned xgemm (same as 1x1 conv)
-    SizedBuf<cl_mem> qBuf(scratch->allocator, scratch->getBufSizeXY(qTotalDim));
-    SizedBuf<cl_mem> kBuf(scratch->allocator, scratch->getBufSizeXY(kTotalDim));
-    SizedBuf<cl_mem> vBuf(scratch->allocator, scratch->getBufSizeXY(vTotalDim));
+    SizedBuf<cl_mem> qBuf(&scratch->allocator, scratch->getBufSizeXY(qTotalDim));
+    SizedBuf<cl_mem> kBuf(&scratch->allocator, scratch->getBufSizeXY(kTotalDim));
+    SizedBuf<cl_mem> vBuf(&scratch->allocator, scratch->getBufSizeXY(vTotalDim));
 
     qProj.apply(handle, batchSize, trunkScratch, qBuf.buf, mask, convWorkspace);
     kProj.apply(handle, batchSize, trunkScratch, kBuf.buf, mask, convWorkspace);
@@ -2582,75 +1995,46 @@ struct TransformerAttentionBlock {
       int learnableInt = learnableRope ? 1 : 0;
 
       // Apply to Q - Q is (N, numHeads*qHeadDim, HW), reshape as (N*numHeads, qHeadDim, HW)
-      clSetKernelArg(ropeKernel, 0, sizeof(cl_mem), (const void *)&qBuf.buf);
-      clSetKernelArg(ropeKernel, 1, sizeof(cl_mem), (const void *)&ropeCosTable);
-      clSetKernelArg(ropeKernel, 2, sizeof(cl_mem), (const void *)&ropeSinTable);
-      clSetKernelArg(ropeKernel, 3, sizeof(int), (const void *)&batchSize);
-      clSetKernelArg(ropeKernel, 4, sizeof(int), (const void *)&numHeads);
-      clSetKernelArg(ropeKernel, 5, sizeof(int), (const void *)&numKVHeads);
-      clSetKernelArg(ropeKernel, 6, sizeof(int), (const void *)&qHeadDim);
-      clSetKernelArg(ropeKernel, 7, sizeof(int), (const void *)&seqLen);
-      clSetKernelArg(ropeKernel, 8, sizeof(int), (const void *)&ropeNumPairs);
-      clSetKernelArg(ropeKernel, 9, sizeof(int), (const void *)&learnableInt);
+      CHECK_ERR(setKernelArgs(
+        ropeKernel,qBuf.buf,ropeCosTable,ropeSinTable,batchSize,numHeads,numKVHeads,qHeadDim,seqLen,
+        ropeNumPairs,learnableInt
+      ));
 
       size_t* localSizes = NULL;
       {
-        cl_int err;
         size_t globalSizes[3] = {
           powerOf2ify((size_t)seqLen),
           powerOf2ify((size_t)ropeNumPairs),
           powerOf2ify((size_t)(batchSize * numHeads))
         };
-        MAYBE_EVENT;
-        err = clEnqueueNDRangeKernel(
-          handle->commandQueue, ropeKernel, 3, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("RoPE_Q");
-        MAYBE_FREE_EVENT;
+        CHECK_ERR(enqueueKernel(handle->commandQueue,ropeKernel,globalSizes,localSizes,handle->profile.event("RoPE_Q")));
       }
 
       // Apply to K
-      clSetKernelArg(ropeKernel, 0, sizeof(cl_mem), (const void *)&kBuf.buf);
-      clSetKernelArg(ropeKernel, 4, sizeof(int), (const void *)&numKVHeads);
-      clSetKernelArg(ropeKernel, 5, sizeof(int), (const void *)&numKVHeads);
+      CHECK_ERR(setArg(ropeKernel,0,kBuf.buf));
+      CHECK_ERR(setArg(ropeKernel,4,numKVHeads));
+      CHECK_ERR(setArg(ropeKernel,5,numKVHeads));
 
       {
-        cl_int err;
         size_t globalSizesK[3] = {
           powerOf2ify((size_t)seqLen),
           powerOf2ify((size_t)ropeNumPairs),
           powerOf2ify((size_t)(batchSize * numKVHeads))
         };
-        MAYBE_EVENT;
-        err = clEnqueueNDRangeKernel(
-          handle->commandQueue, ropeKernel, 3, NULL, globalSizesK, localSizes, 0, NULL, MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("RoPE_K");
-        MAYBE_FREE_EVENT;
+        CHECK_ERR(enqueueKernel(handle->commandQueue,ropeKernel,globalSizesK,localSizes,handle->profile.event("RoPE_K")));
       }
     }
 
     // Step 4: Scaled dot product attention
     // Q: (N*numHeads, qHeadDim, seqLen), K: (N*numKVHeads, qHeadDim, seqLen), V: (N*numKVHeads, vHeadDim, seqLen)
     // Output: (N*numHeads, vHeadDim, seqLen)
-    SizedBuf<cl_mem> attnOut(scratch->allocator, scratch->getBufSizeXY(numHeads * vHeadDim));
+    SizedBuf<cl_mem> attnOut(&scratch->allocator, scratch->getBufSizeXY(numHeads * vHeadDim));
     {
       cl_kernel kernel = attnKernels->kernel;
       float scale = 1.0f / sqrtf((float)qHeadDim);
 
-      clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&qBuf.buf);
-      clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&kBuf.buf);
-      clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&vBuf.buf);
-      clSetKernelArg(kernel, 3, sizeof(cl_mem), (const void *)&attnOut.buf);
-      clSetKernelArg(kernel, 4, sizeof(cl_mem), (const void *)&mask);
-      clSetKernelArg(kernel, 5, sizeof(int), (const void *)&seqLen);
-      clSetKernelArg(kernel, 6, sizeof(int), (const void *)&numHeads);
-      clSetKernelArg(kernel, 7, sizeof(int), (const void *)&numKVHeads);
-      clSetKernelArg(kernel, 8, sizeof(float), (const void *)&scale);
+      CHECK_ERR(setKernelArgs(kernel,qBuf.buf,kBuf.buf,vBuf.buf,attnOut.buf,mask,seqLen,numHeads,numKVHeads,scale));
 
-      cl_int err;
       if(attnKernels->useTiled) {
         int blockQ = attnKernels->attnBlockQ;
         int qPerThread = handle->tuneParams.transformer.Q_PER_THREAD;
@@ -2661,13 +2045,7 @@ struct TransformerAttentionBlock {
           (size_t)(batchSize * numHeads)
         };
         size_t localSizes[2] = {(size_t)blockQ, 1};
-        MAYBE_EVENT;
-        err = clEnqueueNDRangeKernel(
-          handle->commandQueue, kernel, 2, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("Attention");
-        MAYBE_FREE_EVENT;
+        CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("Attention")));
       }
       else {
         size_t globalSizes[2] = {
@@ -2675,13 +2053,7 @@ struct TransformerAttentionBlock {
           (size_t)(batchSize * numHeads)
         };
         size_t* localSizes = NULL;
-        MAYBE_EVENT;
-        err = clEnqueueNDRangeKernel(
-          handle->commandQueue, kernel, 2, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("Attention");
-        MAYBE_FREE_EVENT;
+        CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("Attention")));
       }
     }
 
@@ -2709,9 +2081,7 @@ struct TransformerAttentionBlock {
     return maxElts;
   }
 
-  TransformerAttentionBlock() = delete;
-  TransformerAttentionBlock(const TransformerAttentionBlock&) = delete;
-  TransformerAttentionBlock& operator=(const TransformerAttentionBlock&) = delete;
+  KATAGO_DISABLE_COPY(TransformerAttentionBlock);
 };
 
 //--------------------------------------------------------------
@@ -2742,13 +2112,8 @@ struct TransformerFFNBlock {
     linear1(handle, &desc->linear1),
     linear2(handle, &desc->linear2)
   {
-    if(!useSwiGLU) {
-      throw StringError("Non-SwiGLU transformer FFN is not yet supported in OpenCL backend");
-    }
+    StringError::raiseIf(!useSwiGLU, "Non-SwiGLU transformer FFN is not yet supported in OpenCL backend");
     linearGate = std::make_unique<TransformerMatMulLayer>(handle, &desc->linearGate);
-  }
-
-  ~TransformerFFNBlock() {
   }
 
   void apply(
@@ -2771,25 +2136,20 @@ struct TransformerFFNBlock {
 #endif
 
     // Step 2: linear1 projection -> ffn buffer
-    SizedBuf<cl_mem> ffnBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
+    SizedBuf<cl_mem> ffnBuf(&scratch->allocator, scratch->getBufSizeXY(ffnChannels));
     linear1.apply(handle, batchSize, trunkScratch, ffnBuf.buf, mask, convWorkspace);
 
     // Non-SwiGLU FFN is rejected at construction, so useSwiGLU is guaranteed true here.
     // Step 2b: gate projection
-    SizedBuf<cl_mem> gateBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
+    SizedBuf<cl_mem> gateBuf(&scratch->allocator, scratch->getBufSizeXY(ffnChannels));
     linearGate->apply(handle, batchSize, trunkScratch, gateBuf.buf, mask, convWorkspace);
 
     // Step 3: SwiGLU: output = SiLU(linear1) * gate (no mask needed, inputs already masked)
     int totalSize = checkedTotalElts(batchSize, ffnChannels, paddedNNXYLen, "OpenCL SwiGLU");
-    cl_int err;
-    MAYBE_EVENT;
-    err = OpenCLHelpers::doSwiGLU(
+    CHECK_ERR(OpenCLHelpers::doSwiGLU(
       handle->transformerSwiGLUKernel, handle->commandQueue, handle->tuneParams,
-      ffnBuf.buf, gateBuf.buf, ffnBuf.buf, totalSize, MAYBE_EVENTREF
-    );
-    CHECK_ERR(err);
-    MAYBE_PROFILE("SwiGLU");
-    MAYBE_FREE_EVENT;
+      ffnBuf.buf, gateBuf.buf, ffnBuf.buf, totalSize, handle->profile.event("SwiGLU")
+    ));
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
     debugPrint3D("OPENCL FFN SwiGLU", handle, ffnBuf.buf, batchSize, ffnChannels, mask);
@@ -2815,13 +2175,14 @@ struct TransformerFFNBlock {
     return maxElts;
   }
 
-  TransformerFFNBlock() = delete;
-  TransformerFFNBlock(const TransformerFFNBlock&) = delete;
-  TransformerFFNBlock& operator=(const TransformerFFNBlock&) = delete;
+  KATAGO_DISABLE_COPY(TransformerFFNBlock);
 };
 
-
 //--------------------------------------------------------------
+
+using RuntimeBlocks = BackendBlocks<
+  ResidualBlock,GlobalPoolingResidualBlock,NestedBottleneckResidualBlock,TransformerAttentionBlock,TransformerFFNBlock
+>;
 
 BlockStack::BlockStack(
   ComputeHandleInternal* handle,
@@ -2837,99 +2198,28 @@ BlockStack::BlockStack(
   nnXLen(nnX),
   nnYLen(nnY)
 {
-  testAssert(descBlocks.size() == numBlocks);
-  for(int i = 0; i<numBlocks; i++) {
-    if(descBlocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlockDesc* blockDesc = (ResidualBlockDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new ResidualBlock(
-          handle,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16
-        )
-      );
-      blocks.emplace_back(ORDINARY_BLOCK_KIND,std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlockDesc* blockDesc = (GlobalPoolingResidualBlockDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new GlobalPoolingResidualBlock(
-          handle,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16
-        )
-      );
-      blocks.emplace_back(GLOBAL_POOLING_BLOCK_KIND,std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlockDesc* blockDesc = (NestedBottleneckResidualBlockDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new NestedBottleneckResidualBlock(
-          handle,
-          blockDesc,
-          nnXLen,
-          nnYLen,
-          useFP16
-        )
-      );
-      blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND,std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionDesc* blockDesc = (TransformerAttentionDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new TransformerAttentionBlock(handle, blockDesc, nnXLen, nnYLen)
-      );
-      blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(blockPtr));
-    }
-    else if(descBlocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNDesc* blockDesc = (TransformerFFNDesc*)descBlocks[i].second.get();
-      unique_ptr_void blockPtr = make_unique_void(
-        new TransformerFFNBlock(handle, blockDesc)
-      );
-      blocks.emplace_back(TRANSFORMER_FFN_BLOCK_KIND, std::move(blockPtr));
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  testAssert(descBlocks.size() == (size_t)numBlocks);
+  RuntimeBlocks::build(descBlocks,blocks,[&](auto types, const auto* desc) {
+    using Layer = typename decltype(types)::Layer;
+    if constexpr(std::is_same_v<Layer,TransformerFFNBlock>)
+      return make_unique_void(new Layer(handle,desc));
+    else if constexpr(decltype(types)::transformer)
+      return make_unique_void(new Layer(handle,desc,nnXLen,nnYLen));
+    else
+      return make_unique_void(new Layer(handle,desc,nnXLen,nnYLen,useFP16));
+  });
 }
 
-BlockStack::~BlockStack() {
-}
+BlockStack::~BlockStack() = default;
 
 ConvWorkspaceEltsNeeded BlockStack::requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
-  ConvWorkspaceEltsNeeded maxElts;
-
-  for(int i = 0; i<blocks.size(); i++) {
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlock* block = (ResidualBlock*)blocks[i].second.get();
-      maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,block->requiredConvWorkspaceElts(handle,maxBatchSize));
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlock* block = (GlobalPoolingResidualBlock*)blocks[i].second.get();
-      maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,block->requiredConvWorkspaceElts(handle,maxBatchSize));
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlock* block = (NestedBottleneckResidualBlock*)blocks[i].second.get();
-      maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,block->requiredConvWorkspaceElts(handle,maxBatchSize));
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionBlock* block = (TransformerAttentionBlock*)blocks[i].second.get();
-      maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,block->requiredConvWorkspaceElts(handle,maxBatchSize));
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNBlock* block = (TransformerFFNBlock*)blocks[i].second.get();
-      maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,block->requiredConvWorkspaceElts(handle,maxBatchSize));
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
+  ConvWorkspaceEltsNeeded result;
+  for(const auto& block: blocks) {
+    RuntimeBlocks::visit(block,[&](auto* layer) {
+      result = ConvWorkspaceEltsNeeded::getMax(result,layer->requiredConvWorkspaceElts(handle,maxBatchSize));
+    });
   }
-  return maxElts;
+  return result;
 }
 
 void BlockStack::apply(
@@ -2948,58 +2238,15 @@ void BlockStack::apply(
     debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask);
 #endif
 
-    if(blocks[i].first == ORDINARY_BLOCK_KIND) {
-      ResidualBlock* block = (ResidualBlock*)blocks[i].second.get();
-      block->apply(
-        handle,
-        scratch,
-        batchSize,
-        trunk,
-        trunkScratch,
-        mask,
-        convWorkspace,
-        convWorkspace2
-      );
-    }
-    else if(blocks[i].first == GLOBAL_POOLING_BLOCK_KIND) {
-      GlobalPoolingResidualBlock* block = (GlobalPoolingResidualBlock*)blocks[i].second.get();
-      block->apply(
-        handle,
-        scratch,
-        batchSize,
-        trunk,
-        trunkScratch,
-        mask,
-        maskSum,
-        convWorkspace,
-        convWorkspace2
-      );
-    }
-    else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      NestedBottleneckResidualBlock* block = (NestedBottleneckResidualBlock*)blocks[i].second.get();
-      block->apply(
-        handle,
-        scratch,
-        batchSize,
-        trunk,
-        trunkScratch,
-        mask,
-        maskSum,
-        convWorkspace,
-        convWorkspace2
-      );
-    }
-    else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      TransformerAttentionBlock* block = (TransformerAttentionBlock*)blocks[i].second.get();
-      block->apply(handle, scratch, batchSize, trunk, trunkScratch, mask, maskSum, convWorkspace);
-    }
-    else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
-      TransformerFFNBlock* block = (TransformerFFNBlock*)blocks[i].second.get();
-      block->apply(handle, scratch, batchSize, trunk, trunkScratch, mask, maskSum, convWorkspace);
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
+    RuntimeBlocks::visit(blocks[i],[&](auto* block) {
+      using Layer = std::remove_pointer_t<decltype(block)>;
+      if constexpr(std::is_same_v<Layer,ResidualBlock>)
+        block->apply(handle,scratch,batchSize,trunk,trunkScratch,mask,convWorkspace,convWorkspace2);
+      else if constexpr(std::is_same_v<Layer,GlobalPoolingResidualBlock> || std::is_same_v<Layer,NestedBottleneckResidualBlock>)
+        block->apply(handle,scratch,batchSize,trunk,trunkScratch,mask,maskSum,convWorkspace,convWorkspace2);
+      else
+        block->apply(handle,scratch,batchSize,trunk,trunkScratch,mask,maskSum,convWorkspace);
+    });
 
   }
 }
@@ -3028,9 +2275,6 @@ struct SGFMetadataEncoder {
   {
   }
 
-  ~SGFMetadataEncoder() {
-  }
-
   void apply(
     ComputeHandleInternal* handle,
     ScratchBuffers* scratch,
@@ -3038,8 +2282,8 @@ struct SGFMetadataEncoder {
     cl_mem input,
     cl_mem output
   ) const {
-    SizedBuf<cl_mem> internalBuf1(scratch->allocator, scratch->getBufSizeFloat(std::max(mul1.outChannels,mul2.outChannels)));
-    SizedBuf<cl_mem> internalBuf2(scratch->allocator, scratch->getBufSizeFloat(std::max(mul1.outChannels,mul2.outChannels)));
+    SizedBuf<cl_mem> internalBuf1(&scratch->allocator, scratch->getBufSizeFloat(std::max(mul1.outChannels,mul2.outChannels)));
+    SizedBuf<cl_mem> internalBuf2(&scratch->allocator, scratch->getBufSizeFloat(std::max(mul1.outChannels,mul2.outChannels)));
     mul1.apply(handle,batchSize,input,internalBuf1.buf);
     bias1.apply(handle,batchSize,internalBuf1.buf);
     mul2.apply(handle,batchSize,internalBuf1.buf,internalBuf2.buf);
@@ -3047,12 +2291,9 @@ struct SGFMetadataEncoder {
     mul3.apply(handle,batchSize,internalBuf2.buf,output);
   }
 
-  SGFMetadataEncoder() = delete;
-  SGFMetadataEncoder(const SGFMetadataEncoder&) = delete;
-  SGFMetadataEncoder& operator=(const SGFMetadataEncoder&) = delete;
+  KATAGO_DISABLE_COPY(SGFMetadataEncoder);
 
 };
-
 
 //--------------------------------------------------------------
 
@@ -3076,9 +2317,7 @@ struct Trunk {
   std::unique_ptr<BatchNormLayer> trunkTipBN;
   std::unique_ptr<RMSNormLayer> trunkTipRMSNorm;
 
-  Trunk() = delete;
-  Trunk(const Trunk&) = delete;
-  Trunk& operator=(const Trunk&) = delete;
+  KATAGO_DISABLE_COPY(Trunk);
 
   Trunk(
     ComputeHandleInternal* handle,
@@ -3119,9 +2358,6 @@ struct Trunk {
     }
   }
 
-  ~Trunk() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     ConvWorkspaceEltsNeeded maxElts = ConvWorkspaceEltsNeeded::getMax(
       initialConv->requiredConvWorkspaceElts(handle,maxBatchSize),
@@ -3146,7 +2382,7 @@ struct Trunk {
     cl_mem convWorkspace2
   ) const {
 
-    SizedBuf<cl_mem> trunkScratch(scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
+    SizedBuf<cl_mem> trunkScratch(&scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
 
     initialConv->apply(handle,batchSize,input,trunk,convWorkspace,convWorkspace2);
 
@@ -3158,7 +2394,7 @@ struct Trunk {
     //The matmul and metadata encoder outputs are FP32 per batch and channel, so they get their own buffer.
     //Writing them into trunkScratch would leave FP32 bit patterns in its spatial padding, which no later kernel
     //overwrites, and the residual adds would carry them into the trunk as arbitrary FP16 values, including inf/NaN.
-    SizedBuf<cl_mem> channelBiases(scratch->allocator, scratch->getBufSizeFloat(trunkNumChannels));
+    SizedBuf<cl_mem> channelBiases(&scratch->allocator, scratch->getBufSizeFloat(trunkNumChannels));
     initialMatMul->apply(handle,batchSize,inputGlobal,channelBiases.buf);
     //Then accumulate it into trunk, broadcasting during the process
     addChannelBiases(handle, trunk, channelBiases.buf, batchSize * trunkNumChannels, paddedNNXYLen);
@@ -3212,9 +2448,7 @@ struct PolicyHead {
   std::unique_ptr<MatBiasLayer> gpoolToPassBias;
   std::unique_ptr<MatMulLayer> gpoolToPassMul2;
 
-  PolicyHead() = delete;
-  PolicyHead(const PolicyHead&) = delete;
-  PolicyHead& operator=(const PolicyHead&) = delete;
+  KATAGO_DISABLE_COPY(PolicyHead);
 
   PolicyHead(
     ComputeHandleInternal* handle,
@@ -3243,9 +2477,6 @@ struct PolicyHead {
     gpoolToPassMul2 = std::make_unique<MatMulLayer>(handle,&desc->gpoolToPassMul2);
   }
 
-  ~PolicyHead() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     ConvWorkspaceEltsNeeded maxElts;
     maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,p1Conv->requiredConvWorkspaceElts(handle,maxBatchSize));
@@ -3266,11 +2497,11 @@ struct PolicyHead {
     cl_mem convWorkspace,
     cl_mem convWorkspace2
   ) const {
-    SizedBuf<cl_mem> p1Out(scratch->allocator, scratch->getBufSizeXY(p1Channels));
-    SizedBuf<cl_mem> gpoolOut(scratch->allocator, scratch->getBufSizeXY(g1Channels));
-    SizedBuf<cl_mem> gpoolConcat(scratch->allocator, scratch->getBufSizeFloat(g1Channels*3));
-    SizedBuf<cl_mem> gpoolBias(scratch->allocator, scratch->getBufSizeFloat(p1Channels));
-    SizedBuf<cl_mem> p1Pass(scratch->allocator, scratch->getBufSizeFloat(p1Channels));
+    SizedBuf<cl_mem> p1Out(&scratch->allocator, scratch->getBufSizeXY(p1Channels));
+    SizedBuf<cl_mem> gpoolOut(&scratch->allocator, scratch->getBufSizeXY(g1Channels));
+    SizedBuf<cl_mem> gpoolConcat(&scratch->allocator, scratch->getBufSizeFloat(g1Channels*3));
+    SizedBuf<cl_mem> gpoolBias(&scratch->allocator, scratch->getBufSizeFloat(p1Channels));
+    SizedBuf<cl_mem> p1Pass(&scratch->allocator, scratch->getBufSizeFloat(p1Channels));
 
     p1Conv->apply(handle,batchSize,trunk,p1Out.buf,convWorkspace,convWorkspace2);
 
@@ -3335,9 +2566,7 @@ struct ValueHead {
   std::unique_ptr<MatBiasLayer> sv3Bias;
   std::unique_ptr<ConvLayer> vOwnershipConv;
 
-  ValueHead() = delete;
-  ValueHead(const ValueHead&) = delete;
-  ValueHead& operator=(const ValueHead&) = delete;
+  KATAGO_DISABLE_COPY(ValueHead);
 
   ValueHead(
     ComputeHandleInternal* handle,
@@ -3368,9 +2597,6 @@ struct ValueHead {
     vOwnershipConv = std::make_unique<ConvLayer>(handle,&desc->vOwnershipConv,nnXLen,nnYLen,useFP16);
   }
 
-  ~ValueHead() {
-  }
-
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
     ConvWorkspaceEltsNeeded maxElts;
     maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts,v1Conv->requiredConvWorkspaceElts(handle,maxBatchSize));
@@ -3391,9 +2617,9 @@ struct ValueHead {
     cl_mem convWorkspace,
     cl_mem convWorkspace2
   ) const {
-    SizedBuf<cl_mem> v1Out(scratch->allocator, scratch->getBufSizeXY(v1Channels));
-    SizedBuf<cl_mem> v1Mean(scratch->allocator, scratch->getBufSizeFloat(v1Channels*3));
-    SizedBuf<cl_mem> v2Out(scratch->allocator, scratch->getBufSizeFloat(v2Channels));
+    SizedBuf<cl_mem> v1Out(&scratch->allocator, scratch->getBufSizeXY(v1Channels));
+    SizedBuf<cl_mem> v1Mean(&scratch->allocator, scratch->getBufSizeFloat(v1Channels*3));
+    SizedBuf<cl_mem> v2Out(&scratch->allocator, scratch->getBufSizeFloat(v2Channels));
 
     v1Conv->apply(handle,batchSize,trunk,v1Out.buf,convWorkspace,convWorkspace2);
     v1BN->apply(handle,batchSize,v1Out.buf,v1Out.buf,mask);
@@ -3428,9 +2654,7 @@ static void computeMaskSums(
   int batchSize,
   int paddedNNXYLen
 ) {
-  cl_int err;
-  MAYBE_EVENT;
-  err = OpenCLHelpers::computeMaskSums(
+  CHECK_ERR(OpenCLHelpers::computeMaskSums(
     handle->sumChannelsNCHWKernel,
     handle->commandQueue,
     handle->tuneParams,
@@ -3438,13 +2662,9 @@ static void computeMaskSums(
     maskSum,
     batchSize,
     paddedNNXYLen,
-    MAYBE_EVENTREF
-  );
-  CHECK_ERR(err);
-  MAYBE_PROFILE("MaskSums");
-  MAYBE_FREE_EVENT;
+    handle->profile.event("MaskSums")
+  ));
 }
-
 
 //--------------------------------------------------------------
 
@@ -3467,9 +2687,7 @@ struct Model {
   std::unique_ptr<PolicyHead> policyHead;
   std::unique_ptr<ValueHead> valueHead;
 
-  Model() = delete;
-  Model(const Model&) = delete;
-  Model& operator=(const Model&) = delete;
+  KATAGO_DISABLE_COPY(Model);
 
   Model(
     ComputeHandleInternal* handle,
@@ -3511,8 +2729,7 @@ struct Model {
     numScoreValueChannels = desc->numScoreValueChannels;
     numOwnershipChannels = desc->numOwnershipChannels;
 
-    int numFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
-    if(numInputChannels != numFeatures)
+    if(int numFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion); numInputChannels != numFeatures)
       throw StringError(Global::strprintf("Neural net numInputChannels (%d) was not the expected number based on version (%d)",
         numInputChannels, numFeatures
       ));
@@ -3541,10 +2758,6 @@ struct Model {
     policyHead = std::make_unique<PolicyHead>(handle,&desc->policyHead,nnXLen,nnYLen,useFP16);
     valueHead = std::make_unique<ValueHead>(handle,&desc->valueHead,nnXLen,nnYLen,useFP16);
   }
-
-  ~Model() {
-  }
-
 
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle) const {
     return requiredConvWorkspaceElts(handle, maxBatchSize);
@@ -3582,7 +2795,6 @@ struct Model {
       "would exceed " + Global::uint64ToString(maxElts) + " elements). Lower nnMaxBatchSize.");
   }
 
-
   void apply(
     ComputeHandleInternal* handle,
     ScratchBuffers* scratch,
@@ -3608,23 +2820,11 @@ struct Model {
 
     {
       cl_kernel kernel = handle->extractChannel0NCHWKernel;
-      clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&input);
-      clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&mask);
-      clSetKernelArg(kernel, 2, sizeof(int), (const void *)&batchSize);
-      clSetKernelArg(kernel, 3, sizeof(int), (const void *)&numInputChannels);
-      clSetKernelArg(kernel, 4, sizeof(int), (const void *)&paddedNNXYLen);
+      CHECK_ERR(setKernelArgs(kernel,input,mask,batchSize,numInputChannels,paddedNNXYLen));
 
-      cl_int err;
-      static constexpr int nKernelDims = 2;
-      size_t globalSizes[nKernelDims] = {powerOf2ify((size_t)paddedNNXYLen), powerOf2ify((size_t)batchSize)};
+      size_t globalSizes[2] = {powerOf2ify((size_t)paddedNNXYLen), powerOf2ify((size_t)batchSize)};
       size_t* localSizes = NULL;
-      MAYBE_EVENT;
-      err = clEnqueueNDRangeKernel(
-        handle->commandQueue, kernel, nKernelDims, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-      );
-      CHECK_ERR(err);
-      MAYBE_PROFILE("ExtractMask");
-      MAYBE_FREE_EVENT;
+      CHECK_ERR(enqueueKernel(handle->commandQueue,kernel,globalSizes,localSizes,handle->profile.event("ExtractMask")));
     }
 
     computeMaskSums(handle,mask,maskSum,batchSize,paddedNNXYLen);
@@ -3674,36 +2874,34 @@ struct Model {
 //--------------------------------------------------------------
 
 struct Buffers {
-  cl_mem input;
-  cl_mem inputGlobal;
-  cl_mem inputMeta;
+  OwnedBuffer input;
+  OwnedBuffer inputGlobal;
+  OwnedBuffer inputMeta;
   size_t inputElts;
   size_t inputGlobalElts;
   size_t inputMetaElts;
 
-  cl_mem mask;
-  cl_mem maskSum;
+  OwnedBuffer mask;
+  OwnedBuffer maskSum;
 
-  cl_mem trunk;
+  OwnedBuffer trunk;
 
-  cl_mem policyPass;
-  cl_mem policy;
+  OwnedBuffer policyPass;
+  OwnedBuffer policy;
   size_t policyPassElts;
   size_t policyElts;
 
-  cl_mem value;
+  OwnedBuffer value;
   size_t valueElts;
-  cl_mem scoreValue;
+  OwnedBuffer scoreValue;
   size_t scoreValueElts;
-  cl_mem ownership;
+  OwnedBuffer ownership;
   size_t ownershipElts;
 
-  cl_mem convWorkspace;
-  cl_mem convWorkspace2;
+  OwnedBuffer convWorkspace;
+  OwnedBuffer convWorkspace2;
 
-  Buffers() = delete;
-  Buffers(const Buffers&) = delete;
-  Buffers& operator=(const Buffers&) = delete;
+  KATAGO_DISABLE_COPY(Buffers);
 
   Buffers(ComputeHandleInternal* handle, const Model& m) {
     size_t batchXYElts = (size_t)m.maxBatchSize * m.paddedNNXYLen;
@@ -3717,26 +2915,14 @@ struct Buffers {
 
     input = createReadWriteBuffer(handle, inputElts, useFP16);
     inputGlobal = createReadWriteBuffer(handle, inputGlobalElts, false);
-    if(m.numInputMetaChannels > 0) {
-      inputMeta = createReadWriteBuffer(handle, inputMetaElts, false);
-    }
-    else {
-      inputMeta = NULL;
-    }
+    inputMeta = m.numInputMetaChannels > 0 ? createReadWriteBuffer(handle, inputMetaElts, false) : nullptr;
 
     mask = createReadWriteBuffer(handle, batchXYElts, useFP16);
     maskSum = createReadWriteBuffer(handle, batchElts, false);
 
     trunk = createReadWriteBuffer(handle, m.trunk->trunkNumChannels * batchXYElts, useFP16);
 
-    if(m.modelVersion >= 17)
-      testAssert(m.policyHead->p2Channels == 2 || m.policyHead->p2Channels == 4);
-    else if(m.modelVersion >= 16)
-      testAssert(m.policyHead->p2Channels == 4);
-    else if(m.modelVersion >= 12)
-      testAssert(m.policyHead->p2Channels == 2);
-    else
-      testAssert(m.policyHead->p2Channels == 1);
+    NNOutputBatch::checkPolicyChannels(m.modelVersion,m.policyHead->p2Channels);
 
     policyPassElts = m.policyHead->p2Channels * batchElts;
     policyPass = createReadWriteBuffer(handle, policyPassElts, false);
@@ -3758,32 +2944,7 @@ struct Buffers {
     convWorkspace2 = createReadWriteBuffer(handle, convWorkspaceElts.size2, useFP16);
   }
 
-  ~Buffers() {
-    clReleaseMemObject(input);
-    clReleaseMemObject(inputGlobal);
-    if(inputMeta != NULL)
-      clReleaseMemObject(inputMeta);
-
-    clReleaseMemObject(mask);
-    clReleaseMemObject(maskSum);
-
-    clReleaseMemObject(trunk);
-
-    clReleaseMemObject(policyPass);
-    clReleaseMemObject(policy);
-
-    clReleaseMemObject(value);
-    clReleaseMemObject(scoreValue);
-    clReleaseMemObject(ownership);
-
-    clReleaseMemObject(convWorkspace);
-    clReleaseMemObject(convWorkspace2);
-
-  }
-
 };
-
-
 
 //--------------------------------------------------------------
 
@@ -3811,12 +2972,7 @@ struct ComputeHandle {
     buffers = std::make_unique<Buffers>(handle.get(), *model);
   }
 
-  ~ComputeHandle() {
-  }
-
-  ComputeHandle() = delete;
-  ComputeHandle(const ComputeHandle&) = delete;
-  ComputeHandle& operator=(const ComputeHandle&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandle);
 };
 
 ComputeHandle* NeuralNet::createComputeHandle(
@@ -3824,15 +2980,13 @@ ComputeHandle* NeuralNet::createComputeHandle(
   const LoadedModel* loadedModel,
   Logger* logger,
   int maxBatchSize,
-  bool requireExactNNLen,
+  bool /*requireExactNNLen*/,
   bool inputsUseNHWC,
   int gpuIdxForThisThread,
   int serverThreadIdx
 ) {
   auto deviceStr = [&]() {
-    if(gpuIdxForThisThread < 0)
-      return string("");
-    return " Device " + Global::intToString(gpuIdxForThisThread);
+    return gpuIdxForThisThread < 0 ? string("") : " Device " + Global::intToString(gpuIdxForThisThread);
   };
 
   if(logger != NULL) {
@@ -3841,7 +2995,6 @@ ComputeHandle* NeuralNet::createComputeHandle(
   }
 
   //Current implementation always tolerates excess nn len
-  (void)requireExactNNLen;
   ComputeHandle* handle = new ComputeHandle(context,loadedModel,maxBatchSize,gpuIdxForThisThread,inputsUseNHWC);
 
   if(logger != NULL) {
@@ -3856,10 +3009,6 @@ ComputeHandle* NeuralNet::createComputeHandle(
   return handle;
 }
 
-void NeuralNet::freeComputeHandle(ComputeHandle* handle) {
-  delete handle;
-}
-
 bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
   return (
     handle->handle->usingFP16Storage ||
@@ -3869,23 +3018,11 @@ bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
   );
 }
 
-bool NeuralNet::setIsWarmup(const ComputeHandle* handle, bool isWarmup) {
-  (void)handle;
-  (void)isWarmup;
-  return false;
-}
-
-NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* handle) {
-  (void)handle;
-  return WarmupConfig();
-}
-
 //------------------------------------------------------------------------------
 
 void NeuralNet::printDevices() {
   vector<DeviceInfo> devices = DeviceInfo::getAllDeviceInfosOnSystem(NULL);
-  for(int i = 0; i<devices.size(); i++) {
-    const DeviceInfo& device = devices[i];
+  for(const DeviceInfo& device: devices) {
     string msg =
       "Found OpenCL Device " + Global::intToString(device.gpuIdx) + ": " + device.name + " (" + device.vendor + ")" +
       " (score " + Global::intToString(device.defaultDesirability) + ")";
@@ -3893,135 +3030,52 @@ void NeuralNet::printDevices() {
   }
 }
 
-std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
-  (void)cfg;
-  return std::string();
-}
-
-NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
-  (void)cfg;
-  return NeuralNet::BatchPolicy::Dynamic;
-}
-
-int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
-  (void)cfg;
+int NeuralNet::getNumEffectiveDevices(ConfigParser& /*cfg*/, const std::vector<int>& gpuIdxByServerThread) {
   std::set<int> distinctDevices(gpuIdxByServerThread.begin(), gpuIdxByServerThread.end());
   return std::max(1, (int)distinctDevices.size());
 }
 
 //--------------------------------------------------------------
 
-struct InputBuffers {
-  int maxBatchSize;
+struct InputBuffers : NNOutputBatch::Shape {
+  std::unique_ptr<float[]> userInputBuffer;
+  std::unique_ptr<half_t[]> userInputBufferHalf;
+  std::unique_ptr<float[]> userInputGlobalBuffer;
+  std::unique_ptr<float[]> userInputMetaBuffer;
 
-  size_t singleInputElts;
-  size_t singleInputGlobalElts;
-  size_t singleInputMetaElts;
-  size_t singlePolicyPassResultElts;
-  size_t singlePolicyResultElts;
-  size_t singleValueResultElts;
-  size_t singleScoreValueResultElts;
-  size_t singleOwnershipResultElts;
-
-  size_t userInputBufferElts;
-  size_t userInputGlobalBufferElts;
-  size_t userInputMetaBufferElts;
-  size_t policyPassResultBufferElts;
-  size_t policyResultBufferElts;
-  size_t valueResultBufferElts;
-  size_t scoreValueResultBufferElts;
-  size_t ownershipResultBufferElts;
-
-  float* userInputBuffer; //Host pointer
-  half_t* userInputBufferHalf; //Host pointer
-  float* userInputGlobalBuffer; //Host pointer
-  float* userInputMetaBuffer; //Host pointer
-
-  float* policyPassResults; //Host pointer
-  float* policyResults; //Host pointer
-  half_t* policyResultsHalf; //Host pointer
-  float* valueResults; //Host pointer
-  float* scoreValueResults; //Host pointer
-  float* ownershipResults; //Host pointer
-  half_t* ownershipResultsHalf; //Host pointer
+  std::unique_ptr<float[]> policyPassResults;
+  std::unique_ptr<float[]> policyResults;
+  std::unique_ptr<half_t[]> policyResultsHalf;
+  std::unique_ptr<float[]> valueResults;
+  std::unique_ptr<float[]> scoreValueResults;
+  std::unique_ptr<float[]> ownershipResults;
+  std::unique_ptr<half_t[]> ownershipResultsHalf;
 
   InputBuffers(const LoadedModel* loadedModel, int maxBatchSz, int nnXLen, int nnYLen) {
     const ModelDesc& m = loadedModel->modelDesc;
+    initShape(m,maxBatchSz,nnXLen,nnYLen);
 
-    maxBatchSize = maxBatchSz;
-    singleInputElts = (size_t)m.numInputChannels * nnXLen * nnYLen;
-    singleInputGlobalElts = (size_t)m.numInputGlobalChannels;
-    singleInputMetaElts = (size_t)m.numInputMetaChannels;
-    singlePolicyPassResultElts = (size_t)(m.numPolicyChannels);
-    singlePolicyResultElts = (size_t)(m.numPolicyChannels * nnXLen * nnYLen);
-    singleValueResultElts = (size_t)m.numValueChannels;
-    singleScoreValueResultElts = (size_t)m.numScoreValueChannels;
-    singleOwnershipResultElts = (size_t)m.numOwnershipChannels * nnXLen * nnYLen;
-
-    testAssert(NNModelVersion::getNumSpatialFeatures(m.modelVersion) == m.numInputChannels);
-    testAssert(NNModelVersion::getNumGlobalFeatures(m.modelVersion) == m.numInputGlobalChannels);
-    if(m.numInputMetaChannels > 0) {
-      testAssert(SGFMetadata::METADATA_INPUT_NUM_CHANNELS == m.numInputMetaChannels);
-    }
-
-    userInputBufferElts = (size_t)m.numInputChannels * maxBatchSize * nnXLen * nnYLen;
-    userInputGlobalBufferElts = (size_t)m.numInputGlobalChannels * maxBatchSize;
-    userInputMetaBufferElts = (size_t)m.numInputMetaChannels * maxBatchSize;
-    policyPassResultBufferElts = (size_t)maxBatchSize * m.numPolicyChannels;
-    policyResultBufferElts = (size_t)maxBatchSize * m.numPolicyChannels * nnXLen * nnYLen;
-    valueResultBufferElts = (size_t)maxBatchSize * m.numValueChannels;
-    scoreValueResultBufferElts = (size_t)maxBatchSize * m.numScoreValueChannels;
-    ownershipResultBufferElts = (size_t)maxBatchSize * nnXLen * nnYLen * m.numOwnershipChannels;
-
-    userInputBuffer = new float[(size_t)m.numInputChannels * maxBatchSize * nnXLen * nnYLen];
+    userInputBuffer.reset(new float[spatialShape.total]);
     // Allocate half buffer large enough for padded spatial dimensions (paddedNNXYLen may be larger than nnXLen*nnYLen)
     int maxPaddedNNXYLen = roundUpToMultipleInt(nnXLen * nnYLen, OpenCLParams::HGemmWmmaNCHWParams::MAX_MWARP);
-    userInputBufferHalf = new half_t[(size_t)m.numInputChannels * maxBatchSize * maxPaddedNNXYLen];
-    userInputGlobalBuffer = new float[(size_t)m.numInputGlobalChannels * maxBatchSize];
+    userInputBufferHalf.reset(new half_t[(size_t)m.numInputChannels * maxBatchSize * maxPaddedNNXYLen]);
+    userInputGlobalBuffer.reset(new float[globalShape.total]);
     if(m.numInputMetaChannels > 0)
-      userInputMetaBuffer = new float[(size_t)m.numInputMetaChannels * maxBatchSize];
-    else
-      userInputMetaBuffer = NULL;
+      userInputMetaBuffer.reset(new float[metaShape.total]);
 
-    policyPassResults = new float[(size_t)maxBatchSize * m.numPolicyChannels];
-    policyResults = new float[(size_t)maxBatchSize * m.numPolicyChannels * nnXLen * nnYLen];
-    policyResultsHalf = new half_t[(size_t)maxBatchSize * m.numPolicyChannels * maxPaddedNNXYLen];
-    valueResults = new float[(size_t)maxBatchSize * m.numValueChannels];
+    policyPassResults.reset(new float[passShape.total]);
+    policyResults.reset(new float[policyShape.total]);
+    policyResultsHalf.reset(new half_t[(size_t)maxBatchSize * m.numPolicyChannels * maxPaddedNNXYLen]);
+    valueResults.reset(new float[valueShape.total]);
 
-    scoreValueResults = new float[(size_t)maxBatchSize * m.numScoreValueChannels];
-    ownershipResults = new float[(size_t)maxBatchSize * nnXLen * nnYLen * m.numOwnershipChannels];
-    ownershipResultsHalf = new half_t[(size_t)maxBatchSize * maxPaddedNNXYLen * m.numOwnershipChannels];
+    scoreValueResults.reset(new float[scoreShape.total]);
+    ownershipResults.reset(new float[ownerShape.total]);
+    ownershipResultsHalf.reset(new half_t[(size_t)maxBatchSize * maxPaddedNNXYLen * m.numOwnershipChannels]);
   }
 
-  ~InputBuffers() {
-    delete[] userInputBuffer;
-    delete[] userInputBufferHalf;
-    delete[] userInputGlobalBuffer;
-    if(userInputMetaBuffer != NULL)
-      delete[] userInputMetaBuffer;
-    delete[] policyPassResults;
-    delete[] policyResults;
-    delete[] policyResultsHalf;
-    delete[] valueResults;
-    delete[] scoreValueResults;
-    delete[] ownershipResults;
-    delete[] ownershipResultsHalf;
-  }
-
-  InputBuffers() = delete;
-  InputBuffers(const InputBuffers&) = delete;
-  InputBuffers& operator=(const InputBuffers&) = delete;
+  KATAGO_DISABLE_COPY(InputBuffers);
 
 };
-
-
-InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
-  return new InputBuffers(loadedModel,maxBatchSize,nnXLen,nnYLen);
-}
-void NeuralNet::freeInputBuffers(InputBuffers* inputBuffers) {
-  delete inputBuffers;
-}
-
 
 void NeuralNet::getOutput(
   ComputeHandle* gpuHandle,
@@ -4041,48 +3095,40 @@ void NeuralNet::getOutput(
 
   const int numSpatialFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
   const int numGlobalFeatures = NNModelVersion::getNumGlobalFeatures(modelVersion);
-  const int numMetaFeatures = inputBuffers->singleInputMetaElts;
+  const int numMetaFeatures = inputBuffers->metaShape.row;
   assert(numSpatialFeatures == gpuHandle->model->numInputChannels);
-  assert(numSpatialFeatures * nnXYLen == inputBuffers->singleInputElts);
-  assert(numGlobalFeatures == inputBuffers->singleInputGlobalElts);
+  assert(numSpatialFeatures * nnXYLen == inputBuffers->spatialShape.row);
+  assert(numGlobalFeatures == inputBuffers->globalShape.row);
   const int numPolicyChannels = gpuHandle->model->numPolicyChannels;
 
-  for(int nIdx = 0; nIdx<batchSize; nIdx++) {
-    float* rowSpatialInput = inputBuffers->userInputBuffer + (inputBuffers->singleInputElts * nIdx);
-    float* rowGlobalInput = inputBuffers->userInputGlobalBuffer + (inputBuffers->singleInputGlobalElts * nIdx);
-    float* rowMetaInput = inputBuffers->userInputMetaBuffer + (inputBuffers->singleInputMetaElts * nIdx);
-
-    const float* rowGlobal = inputBufs[nIdx]->rowGlobalBuf.data();
-    const float* rowSpatial = inputBufs[nIdx]->rowSpatialBuf.data();
-    const float* rowMeta = inputBufs[nIdx]->rowMetaBuf.data();
-    const bool hasRowMeta = inputBufs[nIdx]->hasRowMeta;
-    std::copy(rowGlobal,rowGlobal+numGlobalFeatures,rowGlobalInput);
-    if(numMetaFeatures > 0) {
-      testAssert(rowMeta != NULL);
-      testAssert(hasRowMeta);
-      std::copy(rowMeta,rowMeta+numMetaFeatures,rowMetaInput);
-    }
-    else {
-      testAssert(!hasRowMeta);
-    }
-    SymmetryHelpers::copyInputsWithSymmetry(rowSpatial, rowSpatialInput, 1, nnYLen, nnXLen, numSpatialFeatures, gpuHandle->inputsUseNHWC, inputBufs[nIdx]->symmetry);
-  }
+  const NNOutputBatch::Features features{
+    inputBuffers->userInputBuffer.get(),inputBuffers->userInputGlobalBuffer.get(),
+    inputBuffers->userInputMetaBuffer.get(),nullptr
+  };
+  NNOutputBatch::pack(*inputBuffers,features,inputBufs,batchSize,nnXLen,nnYLen,numSpatialFeatures,gpuHandle->inputsUseNHWC);
 
   Buffers* buffers = gpuHandle->buffers.get();
 
-  assert(inputBuffers->userInputGlobalBufferElts == buffers->inputGlobalElts);
-  assert(inputBuffers->userInputMetaBufferElts == buffers->inputMetaElts);
-  assert(inputBuffers->valueResultBufferElts == buffers->valueElts);
-  assert(inputBuffers->singlePolicyPassResultElts == numPolicyChannels);
-  assert(inputBuffers->singlePolicyResultElts == numPolicyChannels * nnXYLen);
-  assert(inputBuffers->singlePolicyResultElts + inputBuffers->singlePolicyPassResultElts == gpuHandle->policySize * numPolicyChannels);
-  assert(inputBuffers->scoreValueResultBufferElts == buffers->scoreValueElts);
-  assert(inputBuffers->singleOwnershipResultElts == nnXYLen);
+  assert(inputBuffers->globalShape.total == buffers->inputGlobalElts);
+  assert(inputBuffers->metaShape.total == buffers->inputMetaElts);
+  assert(inputBuffers->valueShape.total == buffers->valueElts);
+  assert(inputBuffers->passShape.row == numPolicyChannels);
+  assert(inputBuffers->policyShape.row == numPolicyChannels * nnXYLen);
+  assert(inputBuffers->policyShape.row + inputBuffers->passShape.row == gpuHandle->policySize * numPolicyChannels);
+  assert(inputBuffers->scoreShape.total == buffers->scoreValueElts);
+  assert(inputBuffers->ownerShape.row == nnXYLen);
 
   ComputeHandleInternal* handle = gpuHandle->handle.get();
   bool useFP16Storage = gpuHandle->handle->usingFP16Storage;
 
-  cl_int err;
+  // The queue is in order. All uploads share the lifetime of inputBuffers,
+  // and blocking reads complete before this batch can be reused.
+  auto upload = [&](cl_mem dst, const auto* data, size_t count) {
+    CHECK_ERR(clEnqueueWriteBuffer(handle->commandQueue,dst,CL_FALSE,0,count*sizeof(*data),data,0,nullptr,nullptr));
+  };
+  auto download = [&](cl_mem src, auto* data, size_t count) {
+    CHECK_ERR(clEnqueueReadBuffer(handle->commandQueue,src,CL_TRUE,0,count*sizeof(*data),data,0,nullptr,nullptr));
+  };
 
   // Upload input to GPU, padding from nnXYLen to paddedNNXYLen per channel
   if(useFP16Storage) {
@@ -4091,79 +3137,28 @@ void NeuralNet::getOutput(
     // Convert float to half with padding
     if(paddedNNXYLen == nnXYLen) {
       for(size_t i = 0; i < totalChannels * nnXYLen; i++)
-        inputBuffers->userInputBufferHalf[i] = half_float::half_cast<half_t>(inputBuffers->userInputBuffer[i]);
+        inputBuffers->userInputBufferHalf.get()[i] = half_float::half_cast<half_t>(inputBuffers->userInputBuffer.get()[i]);
     }
     else {
       for(size_t c = 0; c < totalChannels; c++) {
         for(int xy = 0; xy < nnXYLen; xy++)
-          inputBuffers->userInputBufferHalf[c * paddedNNXYLen + xy] = half_float::half_cast<half_t>(inputBuffers->userInputBuffer[c * nnXYLen + xy]);
+          inputBuffers->userInputBufferHalf.get()[c * paddedNNXYLen + xy] = half_float::half_cast<half_t>(inputBuffers->userInputBuffer.get()[c * nnXYLen + xy]);
         for(int xy = nnXYLen; xy < paddedNNXYLen; xy++)
-          inputBuffers->userInputBufferHalf[c * paddedNNXYLen + xy] = half_float::half_cast<half_t>(0.0f);
+          inputBuffers->userInputBufferHalf.get()[c * paddedNNXYLen + xy] = half_float::half_cast<half_t>(0.0f);
       }
     }
 
-    err = clEnqueueWriteBuffer(
-      handle->commandQueue,
-      buffers->input,
-      CL_FALSE,
-      0,
-      paddedInputElts * sizeof(half_t),
-      inputBuffers->userInputBufferHalf,
-      0,
-      NULL,
-      NULL
-    );
-    CHECK_ERR(err);
+    upload(buffers->input,inputBuffers->userInputBufferHalf.get(),paddedInputElts);
   }
   else {
-    if(paddedNNXYLen == nnXYLen) {
-      err = clEnqueueWriteBuffer(
-        handle->commandQueue,
-        buffers->input,
-        CL_FALSE,
-        0,
-        inputBuffers->singleInputElts * sizeof(float) * batchSize,
-        inputBuffers->userInputBuffer,
-        0,
-        NULL,
-        NULL
-      );
-      CHECK_ERR(err);
-    }
-    else {
-      // Padding only happens when usingFP16TensorCoresFor1x1, which implies useFP16Storage,
-      // so we should never reach here with paddedNNXYLen != nnXYLen.
+    // Only the half-precision tensor-core path uses padding.
+    if(paddedNNXYLen != nnXYLen)
       ASSERT_UNREACHABLE;
-    }
+    upload(buffers->input,features.spatial,inputBuffers->spatialShape.row * batchSize);
   }
-
-  err = clEnqueueWriteBuffer(
-    handle->commandQueue,
-    buffers->inputGlobal,
-    CL_FALSE,
-    0,
-    inputBuffers->singleInputGlobalElts * sizeof(float) * batchSize,
-    inputBuffers->userInputGlobalBuffer,
-    0,
-    NULL,
-    NULL
-  );
-  CHECK_ERR(err);
-
-  if(numMetaFeatures > 0) {
-    err = clEnqueueWriteBuffer(
-      handle->commandQueue,
-      buffers->inputMeta,
-      CL_FALSE,
-      0,
-      inputBuffers->singleInputMetaElts * sizeof(float) * batchSize,
-      inputBuffers->userInputMetaBuffer,
-      0,
-      NULL,
-      NULL
-    );
-    CHECK_ERR(err);
-  }
+  upload(buffers->inputGlobal,features.global,inputBuffers->globalShape.row * batchSize);
+  if(numMetaFeatures > 0)
+    upload(buffers->inputMeta,features.meta,inputBuffers->metaShape.row * batchSize);
 
   gpuHandle->model->apply(
     handle,
@@ -4190,214 +3185,46 @@ void NeuralNet::getOutput(
     buffers->convWorkspace2
   );
 
-  cl_bool blocking = CL_TRUE;
-  err = clEnqueueReadBuffer(
-    handle->commandQueue, buffers->policyPass, blocking, 0,
-    inputBuffers->singlePolicyPassResultElts*sizeof(float)*batchSize, inputBuffers->policyPassResults, 0, NULL, NULL
-  );
-  CHECK_ERR(err);
-
-  // Read back policy (spatial) - GPU buffer is padded, need to unpad
-  size_t paddedPolicyElts = (size_t)numPolicyChannels * paddedNNXYLen * batchSize;
-  if(useFP16Storage) {
-    err = clEnqueueReadBuffer(
-      handle->commandQueue, buffers->policy, blocking, 0,
-      paddedPolicyElts * sizeof(half_t), inputBuffers->policyResultsHalf, 0, NULL, NULL
-    );
-    CHECK_ERR(err);
-    // Convert half to float, unpadding from paddedNNXYLen to nnXYLen
-    size_t totalChannels = (size_t)numPolicyChannels * batchSize;
+  auto readSpatial = [&](cl_mem src, float* result, half_t* halfResult, int channels) {
+    const size_t rows = (size_t)channels * batchSize;
+    if(!useFP16Storage) {
+      download(src,result,rows * nnXYLen);
+      return;
+    }
+    download(src,halfResult,rows * paddedNNXYLen);
     if(paddedNNXYLen == nnXYLen) {
-      for(size_t i = 0; i < totalChannels * nnXYLen; i++)
-        inputBuffers->policyResults[i] = inputBuffers->policyResultsHalf[i];
+      for(size_t j = 0; j < rows * nnXYLen; j++)
+        result[j] = halfResult[j];
     }
     else {
-      for(size_t c = 0; c < totalChannels; c++)
+      for(size_t c = 0; c < rows; c++)
         for(int xy = 0; xy < nnXYLen; xy++)
-          inputBuffers->policyResults[c * nnXYLen + xy] = inputBuffers->policyResultsHalf[c * paddedNNXYLen + xy];
+          result[c * nnXYLen + xy] = halfResult[c * paddedNNXYLen + xy];
     }
-  }
-  else {
-    if(paddedNNXYLen == nnXYLen) {
-      err = clEnqueueReadBuffer(
-        handle->commandQueue, buffers->policy, blocking, 0,
-        inputBuffers->singlePolicyResultElts*sizeof(float)*batchSize, inputBuffers->policyResults, 0, NULL, NULL
-      );
-      CHECK_ERR(err);
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  };
+  download(buffers->policyPass,inputBuffers->policyPassResults.get(),inputBuffers->passShape.row * batchSize);
+  readSpatial(buffers->policy,inputBuffers->policyResults.get(),inputBuffers->policyResultsHalf.get(),numPolicyChannels);
+  download(buffers->value,inputBuffers->valueResults.get(),inputBuffers->valueShape.row * batchSize);
+  download(buffers->scoreValue,inputBuffers->scoreValueResults.get(),inputBuffers->scoreShape.row * batchSize);
+  readSpatial(buffers->ownership,inputBuffers->ownershipResults.get(),inputBuffers->ownershipResultsHalf.get(),
+              gpuHandle->model->numOwnershipChannels);
 
-  err = clEnqueueReadBuffer(
-    handle->commandQueue, buffers->value, blocking, 0,
-    inputBuffers->singleValueResultElts*sizeof(float)*batchSize, inputBuffers->valueResults, 0, NULL, NULL
-  );
-  CHECK_ERR(err);
-  err = clEnqueueReadBuffer(
-    handle->commandQueue, buffers->scoreValue, blocking, 0,
-    inputBuffers->singleScoreValueResultElts*sizeof(float)*batchSize, inputBuffers->scoreValueResults, 0, NULL, NULL
-  );
-  CHECK_ERR(err);
-
-  // Read back ownership (spatial) - GPU buffer is padded, need to unpad
-  size_t paddedOwnershipElts = (size_t)gpuHandle->model->numOwnershipChannels * paddedNNXYLen * batchSize;
-  if(useFP16Storage) {
-    err = clEnqueueReadBuffer(
-      handle->commandQueue, buffers->ownership, blocking, 0,
-      paddedOwnershipElts * sizeof(half_t), inputBuffers->ownershipResultsHalf, 0, NULL, NULL
-    );
-    CHECK_ERR(err);
-    size_t totalChannels = (size_t)gpuHandle->model->numOwnershipChannels * batchSize;
-    if(paddedNNXYLen == nnXYLen) {
-      for(size_t i = 0; i < totalChannels * nnXYLen; i++)
-        inputBuffers->ownershipResults[i] = inputBuffers->ownershipResultsHalf[i];
-    }
-    else {
-      for(size_t c = 0; c < totalChannels; c++)
-        for(int xy = 0; xy < nnXYLen; xy++)
-          inputBuffers->ownershipResults[c * nnXYLen + xy] = inputBuffers->ownershipResultsHalf[c * paddedNNXYLen + xy];
-    }
-  }
-  else {
-    if(paddedNNXYLen == nnXYLen) {
-      err = clEnqueueReadBuffer(
-        handle->commandQueue, buffers->ownership, blocking, 0,
-        inputBuffers->singleOwnershipResultElts*sizeof(float)*batchSize, inputBuffers->ownershipResults, 0, NULL, NULL
-      );
-      CHECK_ERR(err);
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
-
-  #ifdef PROFILE_KERNELS
-  {
-    cl_int profileErr;
-    profileErr = clWaitForEvents(handle->profileEvents.size(), handle->profileEvents.data());
-    CHECK_ERR(profileErr);
-    for(int i = 0; i<handle->profileCallbacks.size(); i++) {
-      handle->profileCallbacks[i]();
-    }
-    for(int i = 0; i<handle->profileEvents.size(); i++) {
-      clReleaseEvent(handle->profileEvents[i]);
-    }
-    handle->profileEvents.clear();
-    handle->profileCallbacks.clear();
-
-    static int profileResultPrintCounter = 0;
-    profileResultPrintCounter += 1;
-    if(profileResultPrintCounter % 100 == 0) {
-      for(int i = 0; i<handle->profileResultPrinters.size(); i++) {
-        handle->profileResultPrinters[i]();
-      }
-    }
-  }
-  #else
-  assert(handle->profileEvents.size() == 0);
-  assert(handle->profileCallbacks.size() == 0);
-  assert(handle->profileResultPrinters.size() == 0);
-  #endif
+  handle->profile.finish();
 
   assert(outputs.size() == batchSize);
 
-  float policyProbsTmp[NNPos::MAX_NN_POLICY_SIZE];
-
-  for(int row = 0; row < batchSize; row++) {
-    NNOutput* output = outputs[row];
-    assert(output->nnXLen == nnXLen);
-    assert(output->nnYLen == nnYLen);
-    float policyOptimism = (float)inputBufs[row]->policyOptimism;
-
-    const float* policyPassSrcBuf = inputBuffers->policyPassResults + row * numPolicyChannels;
-    const float* policySrcBuf = inputBuffers->policyResults + row * numPolicyChannels * nnXLen * nnYLen;
-    float* policyProbs = output->policyProbs;
-
-    // These are in logits, the client does the postprocessing to turn them into
-    // policy probabilities and white game outcome probabilities
-    // Also we don't fill in the nnHash here either
-    // Handle modelVersion >= 12 policy optimism
-    if(numPolicyChannels == 2 || (numPolicyChannels == 4 && modelVersion >= 16)) {
-      // OpenCL is all NCHW
-      for(int i = 0; i<nnXLen*nnYLen; i++) {
-        float p = policySrcBuf[i];
-        float pOpt = policySrcBuf[i+nnXLen*nnYLen];
-        policyProbsTmp[i] = p + (pOpt-p) * policyOptimism;
-      }
-      SymmetryHelpers::copyOutputsWithSymmetry(policyProbsTmp, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[nnXLen*nnYLen] = policyPassSrcBuf[0] + (policyPassSrcBuf[1] - policyPassSrcBuf[0]) * policyOptimism;
-    }
-    else {
-      assert(numPolicyChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(policySrcBuf, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[nnXLen*nnYLen] = policyPassSrcBuf[0];
-    }
-
-    int numValueChannels = gpuHandle->model->numValueChannels;
-    assert(numValueChannels == 3);
-    output->whiteWinProb = inputBuffers->valueResults[row * numValueChannels];
-    output->whiteLossProb = inputBuffers->valueResults[row * numValueChannels + 1];
-    output->whiteNoResultProb = inputBuffers->valueResults[row * numValueChannels + 2];
-
-    //As above, these are NOT actually from white's perspective, but rather the player to move.
-    //As usual the client does the postprocessing.
-    if(output->whiteOwnerMap != NULL) {
-      const float* ownershipSrcBuf = inputBuffers->ownershipResults + row * nnXLen * nnYLen;
-      assert(gpuHandle->model->numOwnershipChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(ownershipSrcBuf, output->whiteOwnerMap, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-    }
-
-    if(modelVersion >= 9) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 6);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = inputBuffers->scoreValueResults[row * numScoreValueChannels + 2];
-      output->varTimeLeft = inputBuffers->scoreValueResults[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = inputBuffers->scoreValueResults[row * numScoreValueChannels + 4];
-      output->shorttermScoreError = inputBuffers->scoreValueResults[row * numScoreValueChannels + 5];
-    }
-    else if(modelVersion >= 8) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 4);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = inputBuffers->scoreValueResults[row * numScoreValueChannels + 2];
-      output->varTimeLeft = inputBuffers->scoreValueResults[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else if(modelVersion >= 4) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 2);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else if(modelVersion >= 3) {
-      int numScoreValueChannels = gpuHandle->model->numScoreValueChannels;
-      assert(numScoreValueChannels == 1);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      //Version 3 neural nets don't have any second moment output, implicitly already folding it in, so we just use the mean squared
-      output->whiteScoreMeanSq = output->whiteScoreMean * output->whiteScoreMean;
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    }
-    else {
-      ASSERT_UNREACHABLE;
-    }
-  }
-
+  // Decode host results.
+  assert(gpuHandle->model->numOwnershipChannels == 1);
+  NNOutputBatch::Heads heads{
+    inputBuffers->policyResults.get(),inputBuffers->policyPassResults.get(),inputBuffers->valueResults.get(),
+    inputBuffers->scoreValueResults.get(),inputBuffers->ownershipResults.get()
+  };
+  NNOutputBatch::decode(
+    heads,modelVersion,numPolicyChannels,gpuHandle->model->numValueChannels,gpuHandle->model->numScoreValueChannels,
+    NNOutputBatch::Layout::NCHW,
+    nnXLen,nnYLen,batchSize,inputBufs,outputs
+  );
 }
-
-
 
 bool NeuralNet::testEvaluateConv(
   const ConvLayerDesc* desc,
@@ -4409,43 +3236,33 @@ bool NeuralNet::testEvaluateConv(
   const std::vector<float>& inputBuffer,
   std::vector<float>& outputBuffer
 ) {
-  Logger* logger = NULL;
   cl_int err;
-  int gpuIdx = 0;
 
-  if(useNHWC != false)
+  if(useNHWC)
     return false;
 
-  ComputeContext* context = createComputeContextForTesting({gpuIdx}, logger, nnXLen, nnYLen, useFP16);
-  ComputeHandleInternal* handle = new ComputeHandleInternal(context, gpuIdx, useNHWC);
+  std::unique_ptr<ComputeContext> context(createComputeContextForTesting({0},nullptr,nnXLen,nnYLen,useFP16));
+  ComputeHandleInternal device(context.get(),0,useNHWC);
+  auto* handle = &device;
 
-  ConvLayer* layer = new ConvLayer(handle, desc, nnXLen, nnYLen, useFP16);
+  ConvLayer layer(handle, desc, nnXLen, nnYLen, useFP16);
 
   size_t numInputFloats = (size_t)batchSize * nnXLen * nnYLen * desc->inChannels;
   size_t numOutputFloats = (size_t)batchSize * nnXLen * nnYLen * desc->outChannels;
-  if(numInputFloats != inputBuffer.size())
-    throw StringError("testEvaluateConv: unexpected input buffer size");
+  StringError::raiseIf(numInputFloats != inputBuffer.size(), "testEvaluateConv: unexpected input buffer size");
   outputBuffer.resize(numOutputFloats);
 
   vector<float> inputTmp = inputBuffer;
-  cl_mem input = createReadOnlyBuffer(handle,inputTmp,useFP16);
-  ConvWorkspaceEltsNeeded convWorkspaceElts = layer->requiredConvWorkspaceElts(handle,batchSize);
-  cl_mem convWorkspace = createReadWriteBuffer(handle, convWorkspaceElts.size1, useFP16);
-  cl_mem convWorkspace2 = createReadWriteBuffer(handle, convWorkspaceElts.size2, useFP16);
+  OwnedBuffer input = createReadOnlyBuffer(handle,inputTmp,useFP16);
+  ConvWorkspaceEltsNeeded convWorkspaceElts = layer.requiredConvWorkspaceElts(handle,batchSize);
+  OwnedBuffer convWorkspace = createReadWriteBuffer(handle, convWorkspaceElts.size1, useFP16);
+  OwnedBuffer convWorkspace2 = createReadWriteBuffer(handle, convWorkspaceElts.size2, useFP16);
 
-  cl_mem output = clCreateBuffer(handle->clContext, CL_MEM_READ_WRITE, byteSizeofVectorContents(outputBuffer), NULL, &err);
+  OwnedBuffer output = clCreateBuffer(handle->clContext, CL_MEM_READ_WRITE, byteSizeofVectorContents(outputBuffer), NULL, &err);
   CHECK_ERR(err);
-  layer->apply(handle, batchSize, input, output, convWorkspace, convWorkspace2);
+  layer.apply(handle, batchSize, input, output, convWorkspace, convWorkspace2);
 
   blockingReadBuffer(handle->commandQueue, output, numOutputFloats, outputBuffer, useFP16);
-
-  clReleaseMemObject(output);
-  clReleaseMemObject(convWorkspace);
-  clReleaseMemObject(convWorkspace2);
-  clReleaseMemObject(input);
-  delete layer;
-  delete handle;
-  freeComputeContext(context);
 
   return true;
 }
@@ -4462,181 +3279,82 @@ bool NeuralNet::testEvaluateBatchNorm(
   const std::vector<float>& maskBuffer,
   std::vector<float>& outputBuffer
 ) {
-  Logger* logger = NULL;
   cl_int err;
-  int gpuIdx = 0;
 
-  if(useNHWC != false)
+  if(useNHWC)
     return false;
 
-  ComputeContext* context = createComputeContextForTesting({gpuIdx}, logger, nnXLen, nnYLen, useFP16);
-  ComputeHandleInternal* handle = new ComputeHandleInternal(context, gpuIdx, useNHWC);
+  std::unique_ptr<ComputeContext> context(createComputeContextForTesting({0},nullptr,nnXLen,nnYLen,useFP16));
+  ComputeHandleInternal device(context.get(),0,useNHWC);
+  auto* handle = &device;
 
   ActivationLayerDesc actDesc;
   actDesc.activation = ACTIVATION_IDENTITY;
 
-  BatchNormLayer* layer = new BatchNormLayer(handle, desc, &actDesc, useFP16);
+  BatchNormLayer layer(handle, desc, &actDesc, useFP16);
 
   size_t numInputFloats = (size_t)batchSize * nnXLen * nnYLen * desc->numChannels;
   size_t numOutputFloats = (size_t)batchSize * nnXLen * nnYLen * desc->numChannels;
-  if(numInputFloats != inputBuffer.size())
-    throw StringError("testEvaluateBatchNorm: unexpected input buffer size");
+  StringError::raiseIf(numInputFloats != inputBuffer.size(), "testEvaluateBatchNorm: unexpected input buffer size");
   outputBuffer.resize(numOutputFloats);
 
   vector<float> inputTmp = inputBuffer;
   vector<float> maskTmp = maskBuffer;
-  cl_mem input = createReadOnlyBuffer(handle,inputTmp,useFP16);
-  cl_mem mask = createReadOnlyBuffer(handle,maskTmp,useFP16);
+  OwnedBuffer input = createReadOnlyBuffer(handle,inputTmp,useFP16);
+  OwnedBuffer mask = createReadOnlyBuffer(handle,maskTmp,useFP16);
 
-  cl_mem output = clCreateBuffer(handle->clContext, CL_MEM_WRITE_ONLY, byteSizeofVectorContents(outputBuffer), NULL, &err);
+  OwnedBuffer output = clCreateBuffer(handle->clContext, CL_MEM_WRITE_ONLY, byteSizeofVectorContents(outputBuffer), NULL, &err);
   CHECK_ERR(err);
-  layer->apply(handle, batchSize, input, output, mask);
+  layer.apply(handle, batchSize, input, output, mask);
 
   blockingReadBuffer(handle->commandQueue, output, numOutputFloats, outputBuffer, useFP16);
 
-  clReleaseMemObject(input);
-  clReleaseMemObject(mask);
-  clReleaseMemObject(output);
-  delete layer;
-  delete handle;
-  freeComputeContext(context);
-
   return true;
 }
 
-bool NeuralNet::testEvaluateResidualBlock(
-  const ResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer
+template<typename Layer, typename Desc>
+static bool evaluateTestBlock(
+  const Desc* desc, int batchSize, int nnXLen, int nnYLen, bool useFP16, bool useNHWC,
+  const std::vector<float>& inputBuffer, const std::vector<float>& maskBuffer, std::vector<float>& outputBuffer
 ) {
-  Logger* logger = NULL;
-  int gpuIdx = 0;
-
-  if(useNHWC != false)
+  if(useNHWC)
     return false;
 
-  ComputeContext* context = createComputeContextForTesting({gpuIdx}, logger, nnXLen, nnYLen, useFP16);
-  ComputeHandleInternal* handle = new ComputeHandleInternal(context, gpuIdx, useNHWC);
+  std::unique_ptr<ComputeContext> context(createComputeContextForTesting({0},nullptr,nnXLen,nnYLen,useFP16));
+  ComputeHandleInternal device(context.get(),0,useNHWC);
+  auto* handle = &device;
+  Layer layer(handle,desc,nnXLen,nnYLen,useFP16);
 
-  ResidualBlock* layer = new ResidualBlock(handle, desc, nnXLen, nnYLen, useFP16);
+  const size_t maskSize = (size_t)batchSize * nnXLen * nnYLen;
+  const size_t trunkSize = maskSize * desc->preBN.numChannels;
+  StringError::raiseIf(trunkSize != inputBuffer.size(), "testEvaluateResidualBlock: unexpected input buffer size");
+  StringError::raiseIf(maskSize != maskBuffer.size(), "testEvaluateResidualBlock: unexpected mask buffer size");
+  outputBuffer.resize(trunkSize);
 
-  size_t numTrunkFloats = (size_t)batchSize * nnXLen * nnYLen * desc->preBN.numChannels;
-  size_t numMaskFloats = (size_t)batchSize * nnXLen * nnYLen;
-  if(numTrunkFloats != inputBuffer.size())
-    throw StringError("testEvaluateResidualBlock: unexpected input buffer size");
-  if(numMaskFloats != maskBuffer.size())
-    throw StringError("testEvaluateResidualBlock: unexpected mask buffer size");
-  outputBuffer.resize(numTrunkFloats);
-
-  ScratchBuffers* scratch = new ScratchBuffers(handle, batchSize);
-
+  ScratchBuffers scratch(handle,batchSize);
   vector<float> inputTmp = inputBuffer;
   vector<float> maskTmp = maskBuffer;
-  cl_mem trunk = createReadWriteBuffer(handle,inputTmp,useFP16);
-  cl_mem mask = createReadOnlyBuffer(handle,maskTmp,useFP16);
-  cl_mem trunkScratch = createReadWriteBuffer(handle,numTrunkFloats,useFP16);
+  OwnedBuffer trunk = createReadWriteBuffer(handle,inputTmp,useFP16);
+  OwnedBuffer mask = createReadOnlyBuffer(handle,maskTmp,useFP16);
+  OwnedBuffer trunkScratch = createReadWriteBuffer(handle,trunkSize,useFP16);
+  const auto sizes = layer.requiredConvWorkspaceElts(handle,batchSize);
+  OwnedBuffer first = createReadWriteBuffer(handle,sizes.size1,useFP16);
+  OwnedBuffer second = createReadWriteBuffer(handle,sizes.size2,useFP16);
+  if constexpr(std::is_same_v<Layer,GlobalPoolingResidualBlock>) {
+    OwnedBuffer maskSum = createReadWriteBuffer(handle,(size_t)batchSize,false);
+    computeMaskSums(handle,mask,maskSum,batchSize,handle->paddedNNXYLen);
+    layer.apply(handle,&scratch,batchSize,trunk,trunkScratch,mask,maskSum,first,second);
+    // OpenCL keeps the enqueued buffer references until the commands complete.
+  }
+  else
+    layer.apply(handle,&scratch,batchSize,trunk,trunkScratch,mask,first,second);
 
-  ConvWorkspaceEltsNeeded convWorkspaceElts = layer->requiredConvWorkspaceElts(handle,batchSize);
-  cl_mem convWorkspace = createReadWriteBuffer(handle, convWorkspaceElts.size1, useFP16);
-  cl_mem convWorkspace2 = createReadWriteBuffer(handle, convWorkspaceElts.size2, useFP16);
-
-  layer->apply(handle, scratch, batchSize, trunk, trunkScratch, mask, convWorkspace, convWorkspace2);
-
-  blockingReadBuffer(handle->commandQueue, trunk, numTrunkFloats, outputBuffer, useFP16);
-
-  clReleaseMemObject(trunk);
-  clReleaseMemObject(mask);
-  clReleaseMemObject(trunkScratch);
-  clReleaseMemObject(convWorkspace);
-  clReleaseMemObject(convWorkspace2);
-  delete scratch;
-  delete layer;
-  delete handle;
-  freeComputeContext(context);
-
+  blockingReadBuffer(handle->commandQueue,trunk,trunkSize,outputBuffer,useFP16);
   return true;
 }
 
-bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
-  const GlobalPoolingResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const std::vector<float>& inputBuffer,
-  const std::vector<float>& maskBuffer,
-  std::vector<float>& outputBuffer
-) {
-  Logger* logger = NULL;
-  int gpuIdx = 0;
+#include "../neuralnet/blocktests.inc"
 
-  if(useNHWC != false)
-    return false;
-
-  ComputeContext* context = createComputeContextForTesting({gpuIdx}, logger, nnXLen, nnYLen, useFP16);
-  ComputeHandleInternal* handle = new ComputeHandleInternal(context, gpuIdx, useNHWC);
-
-  GlobalPoolingResidualBlock* layer = new GlobalPoolingResidualBlock(handle, desc, nnXLen, nnYLen, useFP16);
-
-  size_t numTrunkFloats = (size_t)batchSize * nnXLen * nnYLen * desc->preBN.numChannels;
-  size_t numMaskFloats = (size_t)batchSize * nnXLen * nnYLen;
-  size_t numMaskSumFloats = (size_t)batchSize;
-
-  if(numTrunkFloats != inputBuffer.size())
-    throw StringError("testEvaluateResidualBlock: unexpected input buffer size");
-  if(numMaskFloats != maskBuffer.size())
-    throw StringError("testEvaluateResidualBlock: unexpected mask buffer size");
-  outputBuffer.resize(numTrunkFloats);
-
-  ScratchBuffers* scratch = new ScratchBuffers(handle, batchSize);
-
-  vector<float> inputTmp = inputBuffer;
-  vector<float> maskTmp = maskBuffer;
-  cl_mem trunk = createReadWriteBuffer(handle,inputTmp,useFP16);
-  cl_mem mask = createReadOnlyBuffer(handle,maskTmp,useFP16);
-  cl_mem maskSum = createReadWriteBuffer(handle,numMaskSumFloats,false);
-  cl_mem trunkScratch = createReadWriteBuffer(handle,numTrunkFloats,useFP16);
-
-  ConvWorkspaceEltsNeeded convWorkspaceElts = layer->requiredConvWorkspaceElts(handle,batchSize);
-  cl_mem convWorkspace = createReadWriteBuffer(handle, convWorkspaceElts.size1, useFP16);
-  cl_mem convWorkspace2 = createReadWriteBuffer(handle, convWorkspaceElts.size2, useFP16);
-
-  computeMaskSums(handle,mask,maskSum,batchSize,handle->paddedNNXYLen);
-
-  layer->apply(
-    handle,
-    scratch,
-    batchSize,
-    trunk,
-    trunkScratch,
-    mask,
-    maskSum,
-    convWorkspace,
-    convWorkspace2
-  );
-
-  blockingReadBuffer(handle->commandQueue, trunk, numTrunkFloats, outputBuffer, useFP16);
-
-  clReleaseMemObject(trunk);
-  clReleaseMemObject(mask);
-  clReleaseMemObject(maskSum);
-  clReleaseMemObject(trunkScratch);
-  clReleaseMemObject(convWorkspace);
-  clReleaseMemObject(convWorkspace2);
-  delete scratch;
-  delete layer;
-  delete handle;
-  freeComputeContext(context);
-
-  return true;
-}
-
+#include "../neuralnet/backenddefaults.inc"
 
 #endif  // USE_OPENCL_BACKEND

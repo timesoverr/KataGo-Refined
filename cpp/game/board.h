@@ -53,6 +53,16 @@ namespace Location
   inline int getX(Loc loc, int x_size) { return (loc % (x_size+1)) - 1; }
   inline int getY(Loc loc, int x_size) { return (loc / (x_size+1)) - 1; }
 
+  // Visit on-board points in row-major order, excluding the padded wall
+  // column. The loop bound and the stride always use the same board width.
+  template<class Visitor>
+  inline void forEachPoint(int width, int height, Visitor&& visit) {
+    for(int y = 0; y<height; y++) {
+      for(int x = 0; x<width; x++)
+        visit(x,y,getLoc(x,y,width));
+    }
+  }
+
   void getAdjacentOffsets(short adj_offsets[8], int x_size);
   bool isAdjacent(Loc loc0, Loc loc1, int x_size);
   Loc getMirrorLoc(Loc loc, int x_size, int y_size);
@@ -131,22 +141,6 @@ struct Board
     short num_liberties; //Number of liberties in chain
   };
 
-  //Tracks locations for fast random selection
-  /* struct PointList { */
-  /*   PointList(); */
-  /*   PointList(const PointList&); */
-  /*   void operator=(const PointList&); */
-  /*   void add(Loc); */
-  /*   void remove(Loc); */
-  /*   int size() const; */
-  /*   Loc& operator[](int); */
-  /*   bool contains(Loc loc) const; */
-
-  /*   Loc list_[MAX_PLAY_SIZE];   //Locations in the list */
-  /*   int indices_[MAX_ARR_SIZE]; //Maps location to index in the list */
-  /*   int size_; */
-  /* }; */
-
   //Move data passed back when moves are made to allow for undos
   struct MoveRecord {
     Player pla;
@@ -158,7 +152,7 @@ struct Board
   //Constructors---------------------------------
   Board();  //Create Board of size (DEFAULT_LEN,DEFAULT_LEN)
   Board(int x, int y); //Create Board of size (x,y)
-  Board(const Board& other);
+  Board(const Board&) = default;
 
   Board& operator=(const Board&) = default;
 
@@ -167,9 +161,9 @@ struct Board
   double sqrtBoardArea() const;
 
   //Gets the number of stones of the chain at loc. Precondition: location must be black or white.
-  int getChainSize(Loc loc) const;
+  int getChainSize(Loc loc) const { return chain_data[chain_head[loc]].num_locs; }
   //Gets the number of liberties of the chain at loc. Precondition: location must be black or white.
-  int getNumLiberties(Loc loc) const;
+  int getNumLiberties(Loc loc) const { return chain_data[chain_head[loc]].num_liberties; }
   //Returns the number of liberties a new stone placed here would have, or max if it would be >= max.
   int getNumLibertiesAfterPlay(Loc loc, Player pla, int max) const;
   //Returns a fast lower and upper bound on the number of liberties a new stone placed here would have
@@ -178,26 +172,41 @@ struct Board
   int getNumImmediateLiberties(Loc loc) const;
 
   //Check if moving here would be a self-capture
-  bool isSuicide(Loc loc, Player pla) const;
+  bool isSuicide(Loc loc, Player pla) const { return loc != PASS_LOC && isIllegalSuicide(loc,pla,false); }
   //Check if moving here would be an illegal self-capture
-  bool isIllegalSuicide(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const;
+  bool isIllegalSuicide(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const {
+    return !isAdjacentToPla(loc,C_EMPTY) && isSuicideWithoutLiberty(loc,pla,isMultiStoneSuicideLegal);
+  }
   //Check if moving here is illegal due to simple ko
-  bool isKoBanned(Loc loc) const;
+  bool isKoBanned(Loc loc) const { return loc == ko_loc; }
   //Check if moving here is legal, ignoring simple ko
-  bool isLegalIgnoringKo(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const;
+  bool isLegalIgnoringKo(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const {
+    return (pla == P_BLACK || pla == P_WHITE) &&
+      (loc == PASS_LOC || (loc >= 0 && loc < MAX_ARR_SIZE && colors[loc] == C_EMPTY &&
+                           !isIllegalSuicide(loc,pla,isMultiStoneSuicideLegal)));
+  }
   //Check if moving here is legal. Equivalent to isLegalIgnoringKo && !isKoBanned
-  bool isLegal(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const;
+  bool isLegal(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const {
+    return (loc == PASS_LOC || !isKoBanned(loc)) && isLegalIgnoringKo(loc,pla,isMultiStoneSuicideLegal);
+  }
   //Check if this location is on the board
-  bool isOnBoard(Loc loc) const;
+  bool isOnBoard(Loc loc) const { return loc >= 0 && loc < MAX_ARR_SIZE && colors[loc] != C_WALL; }
   //Check if this location contains a simple eye for the specified player.
   bool isSimpleEye(Loc loc, Player pla) const;
   //Check if a move at this location would be a capture of an opponent group.
   bool wouldBeCapture(Loc loc, Player pla) const;
   //Check if a move at this location would be a capture in a simple ko mouth.
-  bool wouldBeKoCapture(Loc loc, Player pla) const;
-  Loc getKoCaptureLoc(Loc loc, Player pla) const;
+  bool wouldBeKoCapture(Loc loc, Player pla) const { return getKoCaptureLoc(loc,pla) != NULL_LOC; }
+  Loc getKoCaptureLoc(Loc loc, Player pla) const {
+    if(colors[loc] != C_EMPTY || isAdjacentToPla(loc,C_EMPTY))
+      return NULL_LOC;
+    return koCaptureWithoutLiberty(loc,pla);
+  }
   //Check if this location is adjacent to stones of the specified color
-  bool isAdjacentToPla(Loc loc, Player pla) const;
+  bool isAdjacentToPla(Loc loc, Player pla) const {
+    const int dy = x_size + 1;
+    return colors[loc-1] == pla || colors[loc+1] == pla || colors[loc-dy] == pla || colors[loc+dy] == pla;
+  }
   bool isAdjacentOrDiagonalToPla(Loc loc, Player pla) const;
   //Check if this location is adjacent a given chain.
   bool isAdjacentToChain(Loc loc, Loc chain) const;
@@ -327,13 +336,12 @@ struct Board
   Color colors[MAX_ARR_SIZE];  //Color of each location on the board.
 
   //Every chain of stones has one of its stones arbitrarily designated as the head.
-  ChainData chain_data[MAX_ARR_SIZE]; //For each head stone, the chaindata for the chain under that head. Undefined otherwise.
-  Loc chain_head[MAX_ARR_SIZE];       //Where is the head of this chain? Undefined if EMPTY or WALL
-  Loc next_in_chain[MAX_ARR_SIZE];    //Location of next stone in chain. Circular linked list. Undefined if EMPTY or WALL
+  ChainData chain_data[MAX_ARR_SIZE]{}; //For each head stone, the chaindata for the chain under that head. Undefined otherwise.
+  Loc chain_head[MAX_ARR_SIZE]{};       //Where is the head of this chain? Undefined if EMPTY or WALL
+  Loc next_in_chain[MAX_ARR_SIZE]{};    //Location of next stone in chain. Circular linked list. Undefined if EMPTY or WALL
 
   Loc ko_loc;   //A simple ko capture was made here, making it illegal to replay here next move
 
-  /* PointList empty_list; //List of all empty locations on board */
 
   Hash128 pos_hash; //A zobrist hash of the current board position (does not include ko point or player to move)
 
@@ -343,6 +351,8 @@ struct Board
   short adj_offsets[8]; //Indices 0-3: Offsets to add for adjacent points. Indices 4-7: Offsets for diagonal points. 2 and 3 are +x and +y.
 
   private:
+  bool isSuicideWithoutLiberty(Loc loc, Player pla, bool isMultiStoneSuicideLegal) const;
+  Loc koCaptureWithoutLiberty(Loc loc, Player pla) const;
   void init(int xS, int yS);
   int countHeuristicConnectionLibertiesX2(Loc loc, Player pla) const;
   bool isLibertyOf(Loc loc, Loc head) const;

@@ -20,7 +20,41 @@ using namespace TestCommon;
 using namespace TestSearchCommon;
 
 
+static void checkPVOutput() {
+  const Board board(9,9);
+  const BoardHistory hist(board,P_BLACK,Rules::getSimpleTerritory(),0,BoardHistoryModes());
+  AnalysisData data;
+  auto render = [&](bool preventEncore, bool visits, bool edges) {
+    ostringstream out;
+    data.writeGTPPV(out,board,hist,P_BLACK,preventEncore,visits,edges);
+    return out.str();
+  };
+
+  testAssert(render(true,true,true) == " pv  pvVisits  pvEdgeVisits ");
+  data.pv = {Location::getLoc(0,0,9)};
+  data.pvVisits = {100};
+  data.pvEdgeVisits = {99};
+  testAssert(render(true,true,false) == " pv A9 pvVisits 100");
+  data.pv = {Board::PASS_LOC,Board::PASS_LOC,Location::getLoc(2,2,9)};
+  data.pvVisits = {100,50,20};
+  data.pvEdgeVisits = {99,49,19};
+  testAssert(render(true,false,false) == " pv pass pass");
+  testAssert(render(true,false,true) == " pv pass pass pvEdgeVisits 99 49");
+  testAssert(render(true,true,true) == " pv pass pass pvVisits 100 50 pvEdgeVisits 99 49");
+  testAssert(render(false,true,true) == " pv pass pass C7 pvVisits 100 50 20 pvEdgeVisits 99 49 19");
+  testAssert(hist.encorePhase == 0 && hist.moveHistory.empty());
+
+  AnalysisData copy(data);
+  copy.pv[0] = Location::getLoc(3,3,9);
+  testAssert(data.pv[0] == Board::PASS_LOC);
+  copy = data;
+  AnalysisData moved(std::move(copy));
+  data = std::move(moved);
+  testAssert(render(true,true,true) == " pv pass pass pvVisits 100 50 pvEdgeVisits 99 49");
+}
+
 void Tests::runNNLessSearchTests() {
+  checkPVOutput();
   cout << "Running neuralnetless search tests" << endl;
   NeuralNet::globalInitialize();
 

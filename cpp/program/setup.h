@@ -88,6 +88,27 @@ namespace Setup {
     bool warmupForTiming = false
   );
 
+  // Local command-line models use the path as the model name. A main and
+  // a human model opened together must see the same dimensions and options.
+  struct LocalModelSetup {
+    ConfigParser& cfg;
+    Logger& logger;
+    Rand& seed;
+    int concurrency;
+    setup_for_t mode;
+    int width = NNPos::MAX_BOARD_LEN;
+    int height = NNPos::MAX_BOARD_LEN;
+    bool exact = false;
+    MaxBatchSizeRequest batch = MaxBatchSizeRequest::fromConcurrency();
+    bool disableFP16 = false;
+    bool warmupForTiming = false;
+
+    NNEvaluator* load(const std::string& file) const {
+      return initializeNNEvaluator(file,file,"",cfg,logger,seed,concurrency,width,height,batch,
+                                   exact,disableFP16,mode,warmupForTiming);
+    }
+  };
+
   //Throws if the neural net's buffer cannot fit the largest board size the run uses (from bSizes, start positions,
   //and hint positions), which can happen if maxBoardSizeForNNBuffer is set too small.
   void checkNNBufferFitsBoardSize(const NNEvaluator* nnEval, int maxBoardXSizeUsed, int maxBoardYSizeUsed);

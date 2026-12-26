@@ -5,18 +5,7 @@
 #include "../search/search.h"
 #include "../core/test.h"
 
-NodeStatsAtomic::NodeStatsAtomic()
-  :visits(0),
-   winLossValueAvg(0.0),
-   noResultValueAvg(0.0),
-   scoreMeanAvg(0.0),
-   scoreMeanSqAvg(0.0),
-   leadAvg(0.0),
-   utilityAvg(0.0),
-   utilitySqAvg(0.0),
-   weightSum(0.0),
-   weightSqSum(0.0)
-{}
+NodeStatsAtomic::NodeStatsAtomic() = default;
 NodeStatsAtomic::NodeStatsAtomic(const NodeStatsAtomic& other)
   :visits(other.visits.load(std::memory_order_acquire)),
    winLossValueAvg(other.winLossValueAvg.load(std::memory_order_acquire)),
@@ -29,21 +18,9 @@ NodeStatsAtomic::NodeStatsAtomic(const NodeStatsAtomic& other)
    weightSum(other.weightSum.load(std::memory_order_acquire)),
    weightSqSum(other.weightSqSum.load(std::memory_order_acquire))
 {}
-NodeStatsAtomic::~NodeStatsAtomic()
-{}
+NodeStatsAtomic::~NodeStatsAtomic() = default;
 
-NodeStats::NodeStats()
-  :visits(0),
-   winLossValueAvg(0.0),
-   noResultValueAvg(0.0),
-   scoreMeanAvg(0.0),
-   scoreMeanSqAvg(0.0),
-   leadAvg(0.0),
-   utilityAvg(0.0),
-   utilitySqAvg(0.0),
-   weightSum(0.0),
-   weightSqSum(0.0)
-{}
+NodeStats::NodeStats() = default;
 NodeStats::NodeStats(const NodeStatsAtomic& other)
   :visits(other.visits.load(std::memory_order_acquire)),
    winLossValueAvg(other.winLossValueAvg.load(std::memory_order_acquire)),
@@ -56,31 +33,16 @@ NodeStats::NodeStats(const NodeStatsAtomic& other)
    weightSum(other.weightSum.load(std::memory_order_acquire)),
    weightSqSum(other.weightSqSum.load(std::memory_order_acquire))
 {}
-NodeStats::~NodeStats()
-{}
-
+NodeStats::~NodeStats() = default;
 
 //----------------------------------------------------------------------------------------
 
-
-MoreNodeStats::MoreNodeStats()
-  :stats(),
-   selfUtility(0.0),
-   weightAdjusted(0.0),
-   prevMoveLoc(Board::NULL_LOC)
-{}
-MoreNodeStats::~MoreNodeStats()
-{}
-
+MoreNodeStats::MoreNodeStats() = default;
+MoreNodeStats::~MoreNodeStats() = default;
 
 //----------------------------------------------------------------------------------------
 
-
-SearchChildPointer::SearchChildPointer():
-  data(NULL),
-  edgeVisits(0),
-  moveLoc(Board::NULL_LOC)
-{}
+SearchChildPointer::SearchChildPointer() = default;
 
 void SearchChildPointer::storeAll(const SearchChildPointer& other) {
   SearchNode* d = other.data.load(std::memory_order_acquire);
@@ -95,13 +57,8 @@ bool SearchChildPointer::storeIfNull(SearchNode* node) {
   SearchNode* expected = NULL;
   return data.compare_exchange_strong(expected, node, std::memory_order_acq_rel);
 }
-bool SearchChildPointer::compexweakEdgeVisits(int64_t& expected, int64_t desired) {
-  return edgeVisits.compare_exchange_weak(expected, desired, std::memory_order_acq_rel);
-}
-
 
 //-----------------------------------------------------------------------------------------
-
 
 void VisitCapSnapshot::finalize() {
   std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.pos < b.pos; });
@@ -109,37 +66,17 @@ void VisitCapSnapshot::finalize() {
 
 double VisitCapSnapshot::getWeightFrac(int pos) const {
   auto it = std::lower_bound(entries.begin(), entries.end(), pos, [](const Entry& e, int p) { return e.pos < p; });
-  if(it == entries.end() || it->pos != pos)
-    return 0.0;
-  return it->weightFrac;
+  return (it == entries.end() || it->pos != pos) ? 0.0 : it->weightFrac;
 }
 
-
 //-----------------------------------------------------------------------------------------
-
 
 //Makes a search node resulting from prevPla playing prevLoc
 SearchNode::SearchNode(Player pla, bool fnt, uint32_t mIdx, Hash128 gh)
   :nextPla(pla),
    forceNonTerminal(fnt),
-   patternBonusHash(),
    mutexIdx(mIdx),
-   state(SearchNode::STATE_UNEVALUATED),
-   nnOutput(),
-   humanOutput(),
-   nodeAge(0),
-   children0(NULL),
-   children1(NULL),
-   children2(NULL),
-   stats(),
-   virtualLosses(0),
-   visitCapSnapshot(NULL),
-   lastSubtreeValueBiasDeltaSum(0.0),
-   lastSubtreeValueBiasWeight(0.0),
-   subtreeValueBiasTableEntry(),
-   graphHash(gh),
-   evalCacheEntry(nullptr),
-   dirtyCounter(0)
+   graphHash(gh)
 {
 }
 
@@ -149,18 +86,9 @@ SearchNode::SearchNode(const SearchNode& other, bool fnt, bool copySubtreeValueB
    patternBonusHash(other.patternBonusHash),
    mutexIdx(other.mutexIdx),
    state(other.state.load(std::memory_order_acquire)),
-   nnOutput(),
-   humanOutput(),
    nodeAge(other.nodeAge.load(std::memory_order_acquire)),
-   children0(NULL),
-   children1(NULL),
-   children2(NULL),
    stats(other.stats),
    virtualLosses(other.virtualLosses.load(std::memory_order_acquire)),
-   visitCapSnapshot(NULL),
-   lastSubtreeValueBiasDeltaSum(0.0),
-   lastSubtreeValueBiasWeight(0.0),
-   subtreeValueBiasTableEntry(),
    graphHash(other.graphHash),
    evalCacheEntry(other.evalCacheEntry),
    dirtyCounter(other.dirtyCounter.load(std::memory_order_acquire))
@@ -176,8 +104,7 @@ SearchNode::SearchNode(const SearchNode& other, bool fnt, bool copySubtreeValueB
       humanOutput.store(new std::shared_ptr<NNOutput>(*otherVal), std::memory_order_release);
   }
   {
-    const VisitCapSnapshot* otherVal = other.visitCapSnapshot.load(std::memory_order_acquire);
-    if(otherVal != NULL)
+    if(const VisitCapSnapshot* otherVal = other.visitCapSnapshot.load(std::memory_order_acquire); otherVal != NULL)
       visitCapSnapshot.store(new VisitCapSnapshot(*otherVal), std::memory_order_release);
   }
   if(other.children0 != NULL) {
@@ -203,19 +130,6 @@ SearchNode::SearchNode(const SearchNode& other, bool fnt, bool copySubtreeValueB
     //lastSubtreeValueBiasWeight = other.lastSubtreeValueBiasWeight;
     //subtreeValueBiasTableEntry = other.subtreeValueBiasTableEntry;
   }
-}
-
-SearchNodeChildrenReference SearchNode::getChildren() {
-  return SearchNodeChildrenReference(state.load(std::memory_order_acquire),this);
-}
-ConstSearchNodeChildrenReference SearchNode::getChildren() const {
-  return ConstSearchNodeChildrenReference(state.load(std::memory_order_acquire),this);
-}
-SearchNodeChildrenReference SearchNode::getChildren(SearchNodeState stateValue) {
-  return SearchNodeChildrenReference(stateValue,this);
-}
-ConstSearchNodeChildrenReference SearchNode::getChildren(SearchNodeState stateValue) const {
-  return ConstSearchNodeChildrenReference(stateValue,this);
 }
 
 static int getChildrenCapacity(SearchNodeState stateValue) {
@@ -279,8 +193,7 @@ int ConstSearchNodeChildrenReference::iterateAndCountChildren() const {
 //Returns false: failure since another thread is handling it.
 //Thread-safe.
 bool SearchNode::maybeExpandChildrenCapacityForNewChild(SearchNodeState& stateValue, int numChildrenFullPlusOne) {
-  int capacity = getChildrenCapacity(stateValue);
-  if(capacity < numChildrenFullPlusOne) {
+  if(int capacity = getChildrenCapacity(stateValue); capacity < numChildrenFullPlusOne) {
     assert(capacity == numChildrenFullPlusOne-1);
     return tryExpandingChildrenCapacityAssumeFull(stateValue);
   }
@@ -360,32 +273,23 @@ void SearchNode::collapseChildrenCapacity(int numGoodChildren) {
 
 NNOutput* SearchNode::getNNOutput() {
   std::shared_ptr<NNOutput>* nn = nnOutput.load(std::memory_order_acquire);
-  if(nn == NULL)
-    return NULL;
-  return nn->get();
+  return nn == nullptr ? nullptr : nn->get();
 }
 
 const NNOutput* SearchNode::getNNOutput() const {
   const std::shared_ptr<NNOutput>* nn = nnOutput.load(std::memory_order_acquire);
-  if(nn == NULL)
-    return NULL;
-  return nn->get();
+  return nn == nullptr ? nullptr : nn->get();
 }
 
 NNOutput* SearchNode::getHumanOutput() {
   std::shared_ptr<NNOutput>* nn = humanOutput.load(std::memory_order_acquire);
-  if(nn == NULL)
-    return NULL;
-  return nn->get();
+  return nn == nullptr ? nullptr : nn->get();
 }
 
 const NNOutput* SearchNode::getHumanOutput() const {
   const std::shared_ptr<NNOutput>* nn = humanOutput.load(std::memory_order_acquire);
-  if(nn == NULL)
-    return NULL;
-  return nn->get();
+  return nn == nullptr ? nullptr : nn->get();
 }
-
 
 bool SearchNode::storeNNOutput(std::shared_ptr<NNOutput>* newNNOutput, SearchThread& thread) {
   std::shared_ptr<NNOutput>* toCleanUp = nnOutput.exchange(newNNOutput, std::memory_order_acq_rel);
@@ -401,7 +305,6 @@ bool SearchNode::storeNNOutputIfNull(std::shared_ptr<NNOutput>* newNNOutput) {
   return nnOutput.compare_exchange_strong(expected, newNNOutput, std::memory_order_acq_rel);
 }
 
-
 bool SearchNode::storeHumanOutput(std::shared_ptr<NNOutput>* newHumanOutput, SearchThread& thread) {
   std::shared_ptr<NNOutput>* toCleanUp = humanOutput.exchange(newHumanOutput, std::memory_order_acq_rel);
   if(toCleanUp != NULL) {
@@ -416,20 +319,13 @@ bool SearchNode::storeHumanOutputIfNull(std::shared_ptr<NNOutput>* newHumanOutpu
   return humanOutput.compare_exchange_strong(expected, newHumanOutput, std::memory_order_acq_rel);
 }
 
-
 SearchNode::~SearchNode() {
   // Do NOT recursively delete children
   // The children may have other references (e.g. graph search).
-  if(children2 != NULL)
-    delete[] children2;
-  if(children1 != NULL)
-    delete[] children1;
-  if(children0 != NULL)
-    delete[] children0;
-  if(nnOutput != NULL)
-    delete nnOutput;
-  if(humanOutput != NULL)
-    delete humanOutput;
-  if(visitCapSnapshot != NULL)
-    delete visitCapSnapshot;
+  delete[] children2;
+  delete[] children1;
+  delete[] children0;
+  delete nnOutput;
+  delete humanOutput;
+  delete visitCapSnapshot;
 }

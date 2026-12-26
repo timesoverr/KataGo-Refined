@@ -317,7 +317,32 @@ void Tests::runTrainingDataVersionTests() {
   cout << "Training data version tests passed" << endl;
 }
 
+static void testNumpyBatchLimits() {
+  NumpyBuffer<float> buf({4,3});
+  testAssert(buf.prepareHeaderWithNumRows(0) == 256);
+  testAssert(buf.getActualDataLen(2) == 6);
+  testAssert(buf.prepareHeaderWithNumRows(4) == 256 + 12*sizeof(float));
+  const string original(reinterpret_cast<const char*>(buf.dataIncludingHeader),256);
+  for(int rows: {-1,5}) {
+    bool rejected = false;
+    try { buf.prepareHeaderWithNumRows(rows); }
+    catch(const StringError&) { rejected = true; }
+    testAssert(rejected);
+    testAssert(string(reinterpret_cast<const char*>(buf.dataIncludingHeader),256) == original);
+  }
+
+  bool overflow = false;
+  try { NumpyBuffer<double> tooLarge({int64_t{1}<<40,int64_t{1}<<30}); }
+  catch(const StringError&) { overflow = true; }
+  testAssert(overflow);
+
+  NumpyBuffer<uint8_t> vectorBuf({3});
+  testAssert(vectorBuf.prepareHeaderWithNumRows(2) == 258);
+  testAssert(string(reinterpret_cast<const char*>(vectorBuf.dataIncludingHeader),256).find("(2,)") != string::npos);
+}
+
 void Tests::runTrainingWriteTests() {
+  testNumpyBatchLimits();
   bool inputsNHWC = true;
   bool useNHWC = false;
   TestCommon::overrideForBackends(inputsNHWC, useNHWC);

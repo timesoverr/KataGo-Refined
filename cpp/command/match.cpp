@@ -12,20 +12,9 @@
 #include "../core/test.h"
 #include "../main.h"
 
-#include <csignal>
+#include "../command/stopsignals.h"
 
 using namespace std;
-
-
-static std::atomic<bool> sigReceived(false);
-static std::atomic<bool> shouldStop(false);
-static void signalHandler(int signal)
-{
-  if(signal == SIGINT || signal == SIGTERM) {
-    sigReceived.store(true);
-    shouldStop.store(true);
-  }
-}
 
 int MainCmds::match(const vector<string>& args) {
   Board::initHash();
@@ -35,29 +24,19 @@ int MainCmds::match(const vector<string>& args) {
   ConfigParser cfg;
   string logFile;
   string sgfOutputDir;
-  try {
+  {
     KataGoCommandLine cmd("Play different nets against each other with different search settings in a match or tournament.");
     cmd.addConfigFileArg("","match_example.cfg");
 
-    TCLAP::ValueArg<string> logFileArg("","log-file","Log file to output to",false,string(),"FILE");
-    TCLAP::ValueArg<string> sgfOutputDirArg("","sgf-output-dir","Dir to output sgf files",false,string(),"DIR");
-
-    cmd.add(logFileArg);
-    cmd.add(sgfOutputDirArg);
+    cmd.bindValue(logFile, "log-file","Log file to output to",false,string(),"FILE");
+    cmd.bindValue(sgfOutputDir, "sgf-output-dir","Dir to output sgf files",false,string(),"DIR");
 
     cmd.setShortUsageArgLimit();
     cmd.addOverrideConfigArg();
 
     cmd.parseArgs(args);
 
-    logFile = logFileArg.getValue();
-    sgfOutputDir = sgfOutputDirArg.getValue();
-
     cmd.getConfig(cfg);
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   Logger logger(&cfg);
@@ -159,8 +138,7 @@ int MainCmds::match(const vector<string>& args) {
     for(int i = 0; i<numBots; i++) {
       if(!botIsUsed[i])
         continue;
-      auto iter = botIdxByName.find(botNames[i]);
-      if(iter != botIdxByName.end())
+      if(auto iter = botIdxByName.find(botNames[i]); iter != botIdxByName.end())
         throw StringError(
           "Bots " + Global::intToString(iter->second) + " and " + Global::intToString(i) + " both have the name '" + botNames[i] +
           "', but bots that play must have distinct names"
@@ -241,9 +219,7 @@ int MainCmds::match(const vector<string>& args) {
 
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
-
+  installStopSignals();
 
   std::mutex statsMutex;
   int64_t gameCount = 0;
@@ -332,7 +308,6 @@ int MainCmds::match(const vector<string>& args) {
   auto runMatchLoopProtected = [&logger,&runMatchLoop](uint64_t threadHash) {
     Logger::logThreadUncaught("match loop", &logger, [&](){ runMatchLoop(threadHash); });
   };
-
 
   Rand hashRand;
   vector<std::thread> threads;

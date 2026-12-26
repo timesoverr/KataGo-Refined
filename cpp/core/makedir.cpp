@@ -25,8 +25,7 @@ namespace gfs = ghc::filesystem;
 void MakeDir::make(const string& path) {
   gfs::path gfsPath(gfs::u8path(path));
   std::error_code ec;
-  bool suc = gfs::create_directory(gfsPath, ec);
-  if(!suc && ec) {
+  if(!(gfs::create_directory(gfsPath, ec)) && ec) {
     if(ec == std::errc::file_exists)
       return;
     throw StringError("Error creating directory: " + ec.message());
@@ -41,8 +40,7 @@ void MakeDir::make(const string& path) {
 #ifdef OS_IS_UNIX_OR_APPLE
 
 void MakeDir::make(const string& path) {
-  int result = mkdir(path.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH);
-  if(result != 0) {
+  if(int result = mkdir(path.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH); result != 0) {
     if(errno == EEXIST)
       return;
     throw StringError("Error creating directory: " + path);

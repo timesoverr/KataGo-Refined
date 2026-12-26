@@ -1,4 +1,5 @@
 #include "../core/threadtest.h"
+#include "../core/parallel.h"
 
 #include "../core/global.h"
 #include "../core/multithread.h"
@@ -13,6 +14,21 @@
 
 void ThreadTest::runTests() {
   cout << "Running thread tests" << endl;
+  {
+    std::atomic<int> finished(0);
+    bool caught = false;
+    try {
+      Parallel::runThreads(4,[&](int i) {
+        if(i == 1)
+          throw StringError("worker error");
+        finished.fetch_add(1);
+      });
+    }
+    catch(const StringError& e) {
+      caught = string(e.what()) == "worker error";
+    }
+    testAssert(caught && finished.load() == 3);
+  }
   {
     WaitableFlag flag;
     ThreadSafeCounter counter0;

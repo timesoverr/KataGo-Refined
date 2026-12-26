@@ -8,6 +8,9 @@
 
 namespace Parallel {
 
+  // Invoke work once per thread and propagate exceptions after joining.
+  void runThreads(int count, const std::function<void(int)>& work);
+
   void iterRange(int numThreads, size_t size, const std::function<void(int, size_t)>& f);
   void iterRange(int numThreads, size_t size, Logger& logger, const std::function<void(int, size_t)>& f);
 

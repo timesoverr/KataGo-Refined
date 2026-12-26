@@ -55,10 +55,10 @@ class ConfigParser {
   std::vector<std::string> unusedKeys() const;
   //The config file name, followed by a note if overrides were applied, for use in messages.
   std::string getFileName() const;
-  std::string getContents() const;
+  std::string getContents() const { return contents; }
   std::string getAllKeyVals() const;
 
-  bool contains(const std::string& key) const;
+  bool contains(const std::string& key) const { return keyValues.find(key) != keyValues.end(); }
   bool containsAny(const std::vector<std::string>& possibleKeys) const;
   bool containsAnyKeyContaining(const std::string& substring) const;
   std::string firstFoundOrFail(const std::vector<std::string>& possibleKeys) const;
@@ -75,7 +75,31 @@ class ConfigParser {
   float getFloat(const std::string& key, float min = std::numeric_limits<float>::lowest(), float max = std::numeric_limits<float>::max());
   double getDouble(const std::string& key, double min = std::numeric_limits<double>::lowest(), double max = std::numeric_limits<double>::max());
 
-  std::vector<std::string> getStrings(const std::string& key);
+  // Fallbacks apply only to missing keys. Values supplied in the config
+  // still go through the same type and range checks as required settings.
+  bool getBoolOr(const std::string& key, bool fallback) {
+    return contains(key) ? getBool(key) : fallback;
+  }
+  enabled_t getEnabledOr(const std::string& key, enabled_t fallback) {
+    return contains(key) ? getEnabled(key) : fallback;
+  }
+  std::string getStringOr(const std::string& key, const std::string& fallback) {
+    return contains(key) ? getString(key) : fallback;
+  }
+  int getIntOr(const std::string& key, int min, int max, int fallback) {
+    return contains(key) ? getInt(key,min,max) : fallback;
+  }
+  int64_t getInt64Or(const std::string& key, int64_t min, int64_t max, int64_t fallback) {
+    return contains(key) ? getInt64(key,min,max) : fallback;
+  }
+  float getFloatOr(const std::string& key, float min, float max, float fallback) {
+    return contains(key) ? getFloat(key,min,max) : fallback;
+  }
+  double getDoubleOr(const std::string& key, double min, double max, double fallback) {
+    return contains(key) ? getDouble(key,min,max) : fallback;
+  }
+
+  std::vector<std::string> getStrings(const std::string& key) { return Global::split(getString(key),','); }
   std::vector<std::string> getStringsNonEmptyTrim(const std::string& key);
   std::vector<bool> getBools(const std::string& key);
 
@@ -91,36 +115,37 @@ class ConfigParser {
   std::vector<std::pair<int,int>> getNonNegativeIntDashedPairs(const std::string& key, int min, int max);
 
 private:
-  bool initialized;
+  bool initialized = false;
   //The config file this was initialized from, or empty if none.
-  std::string fileName;
+  std::string fileName{};
   //Whether overrides such as -override-config or per-query settings were applied on top of the file.
-  bool overridesApplied;
-  std::string contents;
-  std::map<std::string, std::string> keyValues;
+  bool overridesApplied = false;
+  std::string contents{};
+  std::map<std::string, std::string> keyValues{};
 
   // If true, overriding keys within the same file is possible
   bool keysOverrideEnabled;
   // If true (default), overriding keys from included files is possible
   bool keysOverrideFromIncludes;
-  bool allowIncludes;
+  bool allowIncludes = true;
 
   // Current reading state variables
   // Current filename being processed (can differ from fileName in case of using @include directive)
   int curLineNum = 0;
-  std::string curFilename;
+  std::string curFilename{};
   // Normalized paths of the files currently being read, outermost first, for detecting circular includes.
-  std::vector<std::string> openFilePaths;
+  std::vector<std::string> openFilePaths{};
 
   // Directories of the files currently being read, outermost first. Relative includes resolve against the last one.
-  std::vector<std::string> baseDirs;
+  std::vector<std::string> baseDirs{};
 
   // Currently unused. Messages tracking what overrides occurred.
-  std::vector<std::string> logMessages;
+  std::vector<std::string> logMessages{};
 
-  mutable std::mutex usedKeysMutex;
-  std::set<std::string> usedKeys;
+  mutable std::mutex usedKeysMutex{};
+  std::set<std::string> usedKeys{};
 
+  struct Numbers;
   void initializeInternal(std::istream& in);
   void processIncludedFile(const std::string& fname);
   void eraseMutexKeyConflicts(

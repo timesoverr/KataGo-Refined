@@ -209,209 +209,11 @@ __kernel void conv2dNCHW(
 )%%";
 
 
-string OpenCLKernels::winogradTransformNCHW = OpenCLKernels::common + R"%%(
-
-//Expected defines---------------------------------
-
-//Dimension of input tile
-//INTILE_XSIZE 4 for F(2x2,3x3)
-//INTILE_YSIZE 4 for F(2x2,3x3)
-
-//Dimension of conv
-//CONV_XSIZE 3 for F(2x2,3x3)
-//CONV_YSIZE 3 for F(2x2,3x3)
-
-//Output tile size
-//OUTTILE_XSIZE 2 for F(2x2,3x3)
-//OUTTILE_YSIZE 2 for F(2x2,3x3)
-
-//Location of the upper left corner of the zeroth tile
-//INTILE_XOFFSET (-1) for F(2x2,3x3)
-//INTILE_YOFFSET (-1) for F(2x2,3x3)
-
-__kernel void transform(
-  __global realstore* restrict input,  //N, ic, H, W
-  __global realstore* restrict transformed, //(INTILE_YSIZE, INTILE_XSIZE), (ic), (batch, tileY, tileX) where the last two dimenions are padded
-  int nSize,
-  int xSize,
-  int ySize,
-  int numTilesX,
-  int numTilesY,
-  int icSize,
-  int icSizePadded,
-  int ntxtySizePadded,
-  int xyStride // Stride between spatial planes (may be > xSize*ySize due to padding)
-) {
-  int id0 = get_global_id(0);
-  const int ntxty = id0;
-  const int tileX = id0 % numTilesX;
-  id0 = id0 / numTilesX;
-  const int tileY = id0 % numTilesY;
-  id0 = id0 / numTilesY;
-  const int n = id0;
-  const int ic = get_global_id(1);
-  const int nic = n * icSize + ic;
-
-#define INPUT(_nic,_xy) LOAD(input,((_nic) * xyStride) + (_xy))
-#define WTILE(_y,_x) wTile[(_y)*INTILE_XSIZE + (_x)]
-
-  __private real wTile[INTILE_XSIZE * INTILE_YSIZE];
-
-  //Copy input into private tile
-  for(int subY = 0; subY < INTILE_YSIZE; subY++) {
-    int y = tileY * OUTTILE_YSIZE + subY + INTILE_YOFFSET;
-    for(int subX = 0; subX < INTILE_XSIZE; subX++) {
-      int x = tileX * OUTTILE_XSIZE + subX + INTILE_XOFFSET;
-      real value = ZERO;
-      if(y >= 0 && y < ySize && x >= 0 && x < xSize && n < nSize && ic < icSize) {
-        int xy = y * xSize + x;
-        value = INPUT(nic,xy);
-      }
-      WTILE(subY,subX) = value;
-    }
-  }
-
-#if CONV_XSIZE == 3 && OUTTILE_XSIZE == 2
-  for(int subY = 0; subY < INTILE_YSIZE; subY++) {
-    real z0 = WTILE(subY,0);
-    real z1 = WTILE(subY,1);
-    real z2 = WTILE(subY,2);
-    real z3 = WTILE(subY,3);
-    WTILE(subY,0) = z0 - z2;
-    WTILE(subY,1) = z1 + z2;
-    WTILE(subY,2) = z2 - z1;
-    WTILE(subY,3) = z1 - z3;
-  }
-#elif CONV_XSIZE == 3 && OUTTILE_XSIZE == 4
-  for(int subY = 0; subY < INTILE_YSIZE; subY++) {
-    real z0 = WTILE(subY,0);
-    real z1 = WTILE(subY,1);
-    real z2 = WTILE(subY,2);
-    real z3 = WTILE(subY,3);
-    real z4 = WTILE(subY,4);
-    real z5 = WTILE(subY,5);
-    // Low error winograd
-    // WTILE(subY,0) = z0 - TWOP5*z2 + z4;
-    // WTILE(subY,1) = - SQRT2*z1 - TWO*z2 + SQRTHALF*z3 + z4;
-    // WTILE(subY,2) =   SQRT2*z1 - TWO*z2 - SQRTHALF*z3 + z4;
-    // WTILE(subY,3) = - SQRTHALF*z1 - HALF*z2 + SQRT2*z3 + z4;
-    // WTILE(subY,4) =   SQRTHALF*z1 - HALF*z2 - SQRT2*z3 + z4;
-    // WTILE(subY,5) = z1 - TWOP5*z3 + z5;
-    WTILE(subY,0) = FOUR*z0 - FIVE*z2 + z4;
-    WTILE(subY,1) = - FOUR*z1 - FOUR*z2 + z3 + z4;
-    WTILE(subY,2) =   FOUR*z1 - FOUR*z2 - z3 + z4;
-    WTILE(subY,3) = - TWO*z1 - z2 + TWO*z3 + z4;
-    WTILE(subY,4) =   TWO*z1 - z2 - TWO*z3 + z4;
-    WTILE(subY,5) = FOUR*z1 - FIVE*z3 + z5;
-  }
-#elif CONV_XSIZE == 5 && OUTTILE_XSIZE == 2
-  for(int subY = 0; subY < INTILE_YSIZE; subY++) {
-    real z0 = WTILE(subY,0);
-    real z1 = WTILE(subY,1);
-    real z2 = WTILE(subY,2);
-    real z3 = WTILE(subY,3);
-    real z4 = WTILE(subY,4);
-    real z5 = WTILE(subY,5);
-    WTILE(subY,0) = FOUR*z0 - FIVE*z2 + z4;
-    WTILE(subY,1) = - FOUR*z1 - FOUR*z2 + z3 + z4;
-    WTILE(subY,2) =   FOUR*z1 - FOUR*z2 - z3 + z4;
-    WTILE(subY,3) = - TWO*z1 - z2 + TWO*z3 + z4;
-    WTILE(subY,4) =   TWO*z1 - z2 - TWO*z3 + z4;
-    WTILE(subY,5) = FOUR*z1 - FIVE*z3 + z5;
-  }
-#else
-  #error "No X winograd implemented for this conv and tile size"
-#endif
-
-#if CONV_YSIZE == 3 && OUTTILE_YSIZE == 2
-  for(int subX = 0; subX < INTILE_XSIZE; subX++) {
-    real z0 = WTILE(0,subX);
-    real z1 = WTILE(1,subX);
-    real z2 = WTILE(2,subX);
-    real z3 = WTILE(3,subX);
-    WTILE(0,subX) = z0 - z2;
-    WTILE(1,subX) = z1 + z2;
-    WTILE(2,subX) = z2 - z1;
-    WTILE(3,subX) = z1 - z3;
-  }
-#elif CONV_YSIZE == 3 && OUTTILE_YSIZE == 4
-  for(int subX = 0; subX < INTILE_XSIZE; subX++) {
-    real z0 = WTILE(0,subX);
-    real z1 = WTILE(1,subX);
-    real z2 = WTILE(2,subX);
-    real z3 = WTILE(3,subX);
-    real z4 = WTILE(4,subX);
-    real z5 = WTILE(5,subX);
-    // Low error winograd
-    // WTILE(0,subX) = z0 - TWOP5*z2 + z4;
-    // WTILE(1,subX) = - SQRT2*z1 - TWO*z2 + SQRTHALF*z3 + z4;
-    // WTILE(2,subX) =   SQRT2*z1 - TWO*z2 - SQRTHALF*z3 + z4;
-    // WTILE(3,subX) = - SQRTHALF*z1 - HALF*z2 + SQRT2*z3 + z4;
-    // WTILE(4,subX) =   SQRTHALF*z1 - HALF*z2 - SQRT2*z3 + z4;
-    // WTILE(5,subX) = z1 - TWOP5*z3 + z5;
-    WTILE(0,subX) = FOUR*z0 - FIVE*z2 + z4;
-    WTILE(1,subX) = - FOUR*z1 - FOUR*z2 + z3 + z4;
-    WTILE(2,subX) =   FOUR*z1 - FOUR*z2 - z3 + z4;
-    WTILE(3,subX) = - TWO*z1 - z2 + TWO*z3 + z4;
-    WTILE(4,subX) =   TWO*z1 - z2 - TWO*z3 + z4;
-    WTILE(5,subX) = FOUR*z1 - FIVE*z3 + z5;
-  }
-#elif CONV_YSIZE == 5 && OUTTILE_YSIZE == 2
-  for(int subX = 0; subX < INTILE_XSIZE; subX++) {
-    real z0 = WTILE(0,subX);
-    real z1 = WTILE(1,subX);
-    real z2 = WTILE(2,subX);
-    real z3 = WTILE(3,subX);
-    real z4 = WTILE(4,subX);
-    real z5 = WTILE(5,subX);
-    WTILE(0,subX) = FOUR*z0 - FIVE*z2 + z4;
-    WTILE(1,subX) = - FOUR*z1 - FOUR*z2 + z3 + z4;
-    WTILE(2,subX) =   FOUR*z1 - FOUR*z2 - z3 + z4;
-    WTILE(3,subX) = - TWO*z1 - z2 + TWO*z3 + z4;
-    WTILE(4,subX) =   TWO*z1 - z2 - TWO*z3 + z4;
-    WTILE(5,subX) = FOUR*z1 - FIVE*z3 + z5;
-  }
-#else
-  #error "No Y winograd implemented for this conv and tile size"
-#endif
-
-#define WRITETRANS(_suby,_subx,_ic,_ntile,_value) STORE(transformed,(((_suby) * INTILE_XSIZE + (_subx))*icSizePadded + (_ic))*ntxtySizePadded + (_ntile),_value)
-
-  if(ntxty < ntxtySizePadded && ic < icSizePadded) {
-    //Copy private tile out to transformed output
-    for(int subY = 0; subY < INTILE_YSIZE; subY++) {
-      for(int subX = 0; subX < INTILE_XSIZE; subX++) {
-        real result = WTILE(subY,subX);
-        WRITETRANS(subY,subX,ic,ntxty,result);
-      }
-    }
-  }
-
-}
-
-)%%";
-
-string OpenCLKernels::winogradBNActTransformNCHW = OpenCLKernels::common + R"%%(
-
-//Expected defines---------------------------------
-
-//Dimension of input tile
-//INTILE_XSIZE 4 for F(2x2,3x3)
-//INTILE_YSIZE 4 for F(2x2,3x3)
-
-//Dimension of conv
-//CONV_XSIZE 3 for F(2x2,3x3)
-//CONV_YSIZE 3 for F(2x2,3x3)
-
-//Output tile size
-//OUTTILE_XSIZE 2 for F(2x2,3x3)
-//OUTTILE_YSIZE 2 for F(2x2,3x3)
-
-//Location of the upper left corner of the zeroth tile
-//INTILE_XOFFSET (-1) for F(2x2,3x3)
-//INTILE_YOFFSET (-1) for F(2x2,3x3)
-
-//Activation function
+// The two kernels differ only in their arguments and the load that precedes
+// the tile transform. Keep the Winograd coefficients in one place.
+static string makeWinogradTransform(bool fused) {
+  const char* entry = fused ?
+    R"%%(//Activation function
 //ACTIVATION (see activations.h)
 
 __kernel void bnActTransform(
@@ -420,40 +222,13 @@ __kernel void bnActTransform(
   __global realstore* restrict scale, //ic
   __global realstore* restrict bias, //ic
   __global realstore* restrict mask, //N, H, W
-  int nSize,
-  int xSize,
-  int ySize,
-  int numTilesX,
-  int numTilesY,
-  int icSize,
-  int icSizePadded,
-  int ntxtySizePadded,
-  int xyStride // Stride between spatial planes (may be > xSize*ySize due to padding)
-) {
-  int id0 = get_global_id(0);
-  const int ntxty = id0;
-  const int tileX = id0 % numTilesX;
-  id0 = id0 / numTilesX;
-  const int tileY = id0 % numTilesY;
-  id0 = id0 / numTilesY;
-  const int n = id0;
-  const int ic = get_global_id(1);
-  const int nic = n * icSize + ic;
-
-#define INPUT(_nic,_xy) LOAD(input,((_nic) * xyStride) + (_xy))
-#define WTILE(_y,_x) wTile[(_y)*INTILE_XSIZE + (_x)]
-
-  __private real wTile[INTILE_XSIZE * INTILE_YSIZE];
-
-  //Copy input into private tile
-  for(int subY = 0; subY < INTILE_YSIZE; subY++) {
-    int y = tileY * OUTTILE_YSIZE + subY + INTILE_YOFFSET;
-    for(int subX = 0; subX < INTILE_XSIZE; subX++) {
-      int x = tileX * OUTTILE_XSIZE + subX + INTILE_XOFFSET;
-      real value = ZERO;
-      if(y >= 0 && y < ySize && x >= 0 && x < xSize && n < nSize && ic < icSize) {
-        int xy = y * xSize + x;
-#if ACTIVATION == 0
+)%%" :
+    R"%%(__kernel void transform(
+  __global realstore* restrict input,  //N, ic, H, W
+  __global realstore* restrict transformed, //(INTILE_YSIZE, INTILE_XSIZE), (ic), (batch, tileY, tileX) where the last two dimenions are padded
+)%%";
+  const char* loadValue = fused ?
+    R"%%(#if ACTIVATION == 0
         value = (INPUT(nic,xy) * LOAD(scale,ic) + LOAD(bias,ic)) * LOAD(mask, n * xyStride + xy);
 #elif ACTIVATION == 1
         value = fmax(INPUT(nic,xy) * LOAD(scale,ic) + LOAD(bias,ic), ZERO) * LOAD(mask, n * xyStride + xy);
@@ -467,7 +242,62 @@ __kernel void bnActTransform(
         float a = INPUT(nic,xy) * LOAD(scale,ic) + LOAD(bias,ic);
         value = floatToReal(a / (1.0f + exp(-a))) * LOAD(mask, n * xyStride + xy);
 #endif
-      }
+)%%" :
+    "        value = INPUT(nic,xy);\n";
+  return OpenCLKernels::common + R"%%(
+
+//Expected defines---------------------------------
+
+//Dimension of input tile
+//INTILE_XSIZE 4 for F(2x2,3x3)
+//INTILE_YSIZE 4 for F(2x2,3x3)
+
+//Dimension of conv
+//CONV_XSIZE 3 for F(2x2,3x3)
+//CONV_YSIZE 3 for F(2x2,3x3)
+
+//Output tile size
+//OUTTILE_XSIZE 2 for F(2x2,3x3)
+//OUTTILE_YSIZE 2 for F(2x2,3x3)
+
+//Location of the upper left corner of the zeroth tile
+//INTILE_XOFFSET (-1) for F(2x2,3x3)
+//INTILE_YOFFSET (-1) for F(2x2,3x3)
+
+)%%" + entry + R"%%(  int nSize,
+  int xSize,
+  int ySize,
+  int numTilesX,
+  int numTilesY,
+  int icSize,
+  int icSizePadded,
+  int ntxtySizePadded,
+  int xyStride // Stride between spatial planes (may be > xSize*ySize due to padding)
+) {
+  int id0 = get_global_id(0);
+  const int ntxty = id0;
+  const int tileX = id0 % numTilesX;
+  id0 = id0 / numTilesX;
+  const int tileY = id0 % numTilesY;
+  id0 = id0 / numTilesY;
+  const int n = id0;
+  const int ic = get_global_id(1);
+  const int nic = n * icSize + ic;
+
+#define INPUT(_nic,_xy) LOAD(input,((_nic) * xyStride) + (_xy))
+#define WTILE(_y,_x) wTile[(_y)*INTILE_XSIZE + (_x)]
+
+  __private real wTile[INTILE_XSIZE * INTILE_YSIZE];
+
+  //Copy input into private tile
+  for(int subY = 0; subY < INTILE_YSIZE; subY++) {
+    int y = tileY * OUTTILE_YSIZE + subY + INTILE_YOFFSET;
+    for(int subX = 0; subX < INTILE_XSIZE; subX++) {
+      int x = tileX * OUTTILE_XSIZE + subX + INTILE_XOFFSET;
+      real value = ZERO;
+      if(y >= 0 && y < ySize && x >= 0 && x < xSize && n < nSize && ic < icSize) {
+        int xy = y * xSize + x;
+)%%" + loadValue + R"%%(      }
       WTILE(subY,subX) = value;
     }
   }
@@ -591,6 +421,11 @@ __kernel void bnActTransform(
 }
 
 )%%";
+}
+
+string OpenCLKernels::winogradTransformNCHW = makeWinogradTransform(false);
+
+string OpenCLKernels::winogradBNActTransformNCHW = makeWinogradTransform(true);
 
 string OpenCLKernels::winogradUntransformNCHW = OpenCLKernels::common + R"%%(
 
@@ -805,7 +640,33 @@ __kernel void addPointWise(
 }
 )%%";
 
-string OpenCLKernels::sumChannelsNCHW = OpenCLKernels::common + R"%%(
+// The value head uses the same reduction, then derives three statistics.
+static string makeChannelReduction(bool valueHead) {
+  const char* entry = valueHead ?
+    R"%%(__kernel void valueHeadPoolChannelsNCHW(
+  __global realstore* input,  //N, c, HW
+  __global float* output, //N, c
+  __global float* maskSums, //N
+)%%" :
+    R"%%(__kernel void sumChannelsNCHW(
+  __global realstore* input,  //N, c, HW
+  __global float* output, //N, c
+)%%";
+  const char* storeResult = valueHead ?
+    R"%%(
+    float div = maskSums[n];
+    float sqrtdiv = sqrt(div);
+    float finalMean = finalSum/div;
+
+    int outBase = n * cSize * 3 + c;
+    output[outBase] = finalMean;
+    output[outBase + cSize] = finalMean * (sqrtdiv - 14.0f) * 0.1f;
+    output[outBase + cSize*2] = finalMean * ((sqrtdiv - 14.0f) * (sqrtdiv - 14.0f) * 0.01f - 0.1f);
+)%%" :
+    R"%%(    int outBase = n * cSize + c;
+    output[outBase] = finalSum;
+)%%";
+  return OpenCLKernels::common + R"%%(
 //Defines:
 //XYSTRIDE - power of two parallelism stride for reduction, should be get_local_size(0)
 //CHANNELSTRIDE - stride for channels, should be get_local_size(1)
@@ -813,10 +674,7 @@ string OpenCLKernels::sumChannelsNCHW = OpenCLKernels::common + R"%%(
 
 //PRECONDIION: Kernel is being run where get_num_groups(0) == 1, so that global id and local id are identical for dim 0
 
-__kernel void sumChannelsNCHW(
-  __global realstore* input,  //N, c, HW
-  __global float* output, //N, c
-  int nSize,
+)%%" + entry + R"%%(  int nSize,
   int cSize,
   int xySize
 ) {
@@ -854,11 +712,12 @@ __kernel void sumChannelsNCHW(
 
   if(n < nSize && c < cSize && xyBase == 0) {
     float finalSum = partialSums[localIdx];
-    int outBase = n * cSize + c;
-    output[outBase] = finalSum;
-  }
+)%%" + storeResult + R"%%(  }
 }
 )%%";
+}
+
+string OpenCLKernels::sumChannelsNCHW = makeChannelReduction(false);
 
 string OpenCLKernels::gPoolChannelsNCHWMask = OpenCLKernels::common + R"%%(
 //Defines:
@@ -936,68 +795,7 @@ __kernel void gPoolChannelsNCHWMask(
 }
 )%%";
 
-string OpenCLKernels::valueHeadPoolChannelsNCHW = OpenCLKernels::common + R"%%(
-//Defines:
-//XYSTRIDE - power of two parallelism stride for reduction, should be get_local_size(0)
-//CHANNELSTRIDE - stride for channels, should be get_local_size(1)
-//LOCALSIZE_TOTAL - should be get_local_size(0) * get_local_size(1) * get_local_size(2)
-
-//PRECONDIION: Kernel is being run where get_num_groups(0) == 1, so that global id and local id are identical for dim 0
-
-__kernel void valueHeadPoolChannelsNCHW(
-  __global realstore* input,  //N, c, HW
-  __global float* output, //N, c
-  __global float* maskSums, //N
-  int nSize,
-  int cSize,
-  int xySize
-) {
-  const int xyBase = get_local_id(0);
-  const int c = get_global_id(1);
-  const int n = get_global_id(2);
-  const int localId1 = get_local_id(1);
-  const int localId2 = get_local_id(2);
-
-  __local float partialSums[LOCALSIZE_TOTAL];
-
-  float sum = 0.0f;
-  if(n < nSize && c < cSize) {
-    //Sum up the elements that this group member is responsible for
-    for(int xy = xyBase; xy < xySize; xy += XYSTRIDE) {
-      int idx = (n * cSize + c) * xySize + xy;
-      float v = LOAD(input,idx);
-      sum += v;
-    }
-  }
-
-  //Write to local memory for performing the reduction
-  int localIdx = (localId2 * CHANNELSTRIDE + localId1) * XYSTRIDE + xyBase;
-  partialSums[localIdx] = sum;
-
-  //Parallel folding downward
-  for(int span = XYSTRIDE / 2; span > 0; span /= 2) {
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if(xyBase < span) {
-      partialSums[localIdx] += partialSums[localIdx + span];
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if(n < nSize && c < cSize && xyBase == 0) {
-    float finalSum = partialSums[localIdx];
-
-    float div = maskSums[n];
-    float sqrtdiv = sqrt(div);
-    float finalMean = finalSum/div;
-
-    int outBase = n * cSize * 3 + c;
-    output[outBase] = finalMean;
-    output[outBase + cSize] = finalMean * (sqrtdiv - 14.0f) * 0.1f;
-    output[outBase + cSize*2] = finalMean * ((sqrtdiv - 14.0f) * (sqrtdiv - 14.0f) * 0.01f - 0.1f);
-  }
-}
-)%%";
+string OpenCLKernels::valueHeadPoolChannelsNCHW = makeChannelReduction(true);
 
 
 string OpenCLKernels::addChannelBiasesNCHW = OpenCLKernels::common + R"%%(

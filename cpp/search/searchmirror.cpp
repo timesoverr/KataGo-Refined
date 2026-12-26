@@ -44,8 +44,7 @@ void Search::updateMirroring() {
       if(hist.rules.scoringRule == Rules::SCORING_AREA) {
         if(numHandicapStones > 0)
           blackExtraPoints += numHandicapStones-1;
-        bool blackGetsLastMove = (board.x_size % 2 == 1 && board.y_size % 2 == 1) == (numHandicapStones == 0 || numHandicapStones % 2 == 1);
-        if(blackGetsLastMove)
+        if((board.x_size % 2 == 1 && board.y_size % 2 == 1) == (numHandicapStones == 0 || numHandicapStones % 2 == 1))
           blackExtraPoints += 1;
       }
       if(numHandicapStones > 0 && hist.rules.whiteHandicapBonusRule == Rules::WHB_N)
@@ -115,8 +114,7 @@ void Search::maybeApplyAntiMirrorPolicy(
     if(moveLoc == mirrorLoc) {
       weight = 1.0;
       Loc centerLoc = Location::getCenterLoc(xSize,ySize);
-      bool isDifficult = centerLoc != Board::NULL_LOC && thread->board.colors[centerLoc] == mirroringPla && mirrorAdvantage >= -0.5;
-      if(isDifficult)
+      if(centerLoc != Board::NULL_LOC && thread->board.colors[centerLoc] == mirroringPla && mirrorAdvantage >= -0.5)
         weight *= 3.0;
     }
   }
@@ -128,8 +126,7 @@ void Search::maybeApplyAntiMirrorPolicy(
       if(Location::isNearCentral(moveLoc,xSize,ySize))
         weight = 0.05;
 
-      Loc centerLoc = Location::getCenterLoc(xSize,ySize);
-      if(centerLoc != Board::NULL_LOC) {
+      if(Loc centerLoc = Location::getCenterLoc(xSize,ySize); centerLoc != Board::NULL_LOC) {
         if(rootBoard.colors[centerLoc] == getOpp(movePla)) {
           if(thread->board.isAdjacentToChain(moveLoc,centerLoc))
             weight = 0.05;
@@ -249,10 +246,7 @@ void Search::maybeApplyAntiMirrorForcedExplore(
       //proportionToDump *= (1.0 / (1.0 + sqrt(thread->history.moveHistory.size() - rootHistory.moveHistory.size())));
     }
     if(moveLoc == centerLoc) {
-      if(isRoot)
-        proportionToDump = 0.06;
-      else
-        proportionToDump = 0.12;
+      proportionToDump = isRoot ? 0.06 : 0.12;
     }
 
     double utilityLoss = (parent.nextPla == P_WHITE) ? parentUtility - childUtility : childUtility - parentUtility;

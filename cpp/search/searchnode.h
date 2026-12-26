@@ -15,16 +15,16 @@ struct SearchNode;
 struct SearchThread;
 
 struct NodeStatsAtomic {
-  std::atomic<int64_t> visits;
-  std::atomic<double> winLossValueAvg;
-  std::atomic<double> noResultValueAvg;
-  std::atomic<double> scoreMeanAvg;
-  std::atomic<double> scoreMeanSqAvg;
-  std::atomic<double> leadAvg;
-  std::atomic<double> utilityAvg;
-  std::atomic<double> utilitySqAvg;
-  std::atomic<double> weightSum;
-  std::atomic<double> weightSqSum;
+  std::atomic<int64_t> visits{0};
+  std::atomic<double> winLossValueAvg{0.0};
+  std::atomic<double> noResultValueAvg{0.0};
+  std::atomic<double> scoreMeanAvg{0.0};
+  std::atomic<double> scoreMeanSqAvg{0.0};
+  std::atomic<double> leadAvg{0.0};
+  std::atomic<double> utilityAvg{0.0};
+  std::atomic<double> utilitySqAvg{0.0};
+  std::atomic<double> weightSum{0.0};
+  std::atomic<double> weightSqSum{0.0};
 
   NodeStatsAtomic();
   explicit NodeStatsAtomic(const NodeStatsAtomic& other);
@@ -41,16 +41,16 @@ struct NodeStatsAtomic {
 };
 
 struct NodeStats {
-  int64_t visits;
-  double winLossValueAvg;
-  double noResultValueAvg;
-  double scoreMeanAvg;
-  double scoreMeanSqAvg;
-  double leadAvg;
-  double utilityAvg;
-  double utilitySqAvg;
-  double weightSum;
-  double weightSqSum;
+  int64_t visits = 0;
+  double winLossValueAvg = 0.0;
+  double noResultValueAvg = 0.0;
+  double scoreMeanAvg = 0.0;
+  double scoreMeanSqAvg = 0.0;
+  double leadAvg = 0.0;
+  double utilityAvg = 0.0;
+  double utilitySqAvg = 0.0;
+  double weightSum = 0.0;
+  double weightSqSum = 0.0;
 
   NodeStats();
   explicit NodeStats(const NodeStatsAtomic& other);
@@ -91,10 +91,10 @@ inline double NodeStatsAtomic::getChildWeightSq(int64_t edgeVisits, int64_t chil
 
 
 struct MoreNodeStats {
-  NodeStats stats;
-  double selfUtility;
-  double weightAdjusted;
-  Loc prevMoveLoc;
+  NodeStats stats{};
+  double selfUtility = 0.0;
+  double weightAdjusted = 0.0;
+  Loc prevMoveLoc = Board::NULL_LOC;
 
   MoreNodeStats();
   ~MoreNodeStats();
@@ -108,9 +108,9 @@ struct MoreNodeStats {
 
 struct SearchChildPointer {
 private:
-  std::atomic<SearchNode*> data;
-  std::atomic<int64_t> edgeVisits;
-  std::atomic<Loc> moveLoc; // Generally this will be always guarded under release semantics of data or of the array itself.
+  std::atomic<SearchNode*> data{nullptr};
+  std::atomic<int64_t> edgeVisits{0};
+  std::atomic<Loc> moveLoc{Board::NULL_LOC}; // Generally this will be always guarded under release semantics of data or of the array itself.
 public:
   SearchChildPointer();
 
@@ -133,7 +133,9 @@ public:
   inline void setEdgeVisits(int64_t x) { edgeVisits.store(x, std::memory_order_release); }
   inline void setEdgeVisitsRelaxed(int64_t x) { edgeVisits.store(x, std::memory_order_relaxed); }
   inline void addEdgeVisits(int64_t delta) { edgeVisits.fetch_add(delta, std::memory_order_acq_rel); }
-  bool compexweakEdgeVisits(int64_t& expected, int64_t desired);
+  bool compexweakEdgeVisits(int64_t& expected, int64_t desired) {
+    return edgeVisits.compare_exchange_weak(expected, desired, std::memory_order_acq_rel);
+  }
 
   inline Loc getMoveLoc() const { return moveLoc.load(std::memory_order_acquire); }
   inline Loc getMoveLocRelaxed() const { return moveLoc.load(std::memory_order_relaxed); }
@@ -200,12 +202,12 @@ struct SearchNode {
   //Constant during search--------------------------------------------------------------
   const Player nextPla;
   const bool forceNonTerminal;
-  Hash128 patternBonusHash;
+  Hash128 patternBonusHash{};
   const uint32_t mutexIdx; // For lookup into mutex pool
 
   //Mutable---------------------------------------------------------------------------
   //During search, only ever transitions forward.
-  std::atomic<SearchNodeState> state;
+  std::atomic<SearchNodeState> state{SearchNode::STATE_UNEVALUATED};
   static constexpr SearchNodeState STATE_UNEVALUATED = 0;
   static constexpr SearchNodeState STATE_EVALUATING = 1;
   static constexpr SearchNodeState STATE_EXPANDED0 = 2;
@@ -218,45 +220,45 @@ struct SearchNode {
   //Guaranteed to be non-NULL once state >= STATE_EXPANDED0.
   //After this is non-NULL, might rarely change mid-search, but it is guaranteed that old values remain
   //valid to access for the duration of the search and will not be deallocated.
-  std::atomic<std::shared_ptr<NNOutput>*> nnOutput;
-  std::atomic<std::shared_ptr<NNOutput>*> humanOutput;
+  std::atomic<std::shared_ptr<NNOutput>*> nnOutput{};
+  std::atomic<std::shared_ptr<NNOutput>*> humanOutput{};
 
   //Used to coordinate various multithreaded updates.
   //During search, for updating nnOutput when it needs recomputation at the root if it wasn't updated yet.
   //During various other events - for coordinating recursive updates of the tree or subtree value bias cleanup
-  std::atomic<uint32_t> nodeAge;
+  std::atomic<uint32_t> nodeAge{0};
 
   //During search, each will only ever transition from NULL -> non-NULL.
   //We get progressive resizing of children array simply overflowing on to successive later arrays.
   //Mutex pool guards insertion of children at a node. Reading of children is always fine.
-  SearchChildPointer* children0; //Guaranteed to be non-NULL once state >= STATE_EXPANDED0
-  SearchChildPointer* children1; //Guaranteed to be non-NULL once state >= STATE_EXPANDED1
-  SearchChildPointer* children2; //Guaranteed to be non-NULL once state >= STATE_EXPANDED2
+  SearchChildPointer* children0 = nullptr; //Guaranteed to be non-NULL once state >= STATE_EXPANDED0
+  SearchChildPointer* children1 = nullptr; //Guaranteed to be non-NULL once state >= STATE_EXPANDED1
+  SearchChildPointer* children2 = nullptr; //Guaranteed to be non-NULL once state >= STATE_EXPANDED2
 
   //Lightweight mutable---------------------------------------------------------------
   //Protected under statsLock for writing
-  NodeStatsAtomic stats;
-  std::atomic<int32_t> virtualLosses;
+  NodeStatsAtomic stats{};
+  std::atomic<int32_t> virtualLosses{0};
 
   //During search, only ever transitions from NULL -> non-NULL, under statsLock, once the node reaches
   //the visit cap for nextPla. Stays NULL if nextPla is not capped. Owned by this node.
-  std::atomic<VisitCapSnapshot*> visitCapSnapshot;
+  std::atomic<VisitCapSnapshot*> visitCapSnapshot{nullptr};
 
   //Protected under the entryLock in subtreeValueBiasTableEntry
   //Used only if subtreeValueBiasTableEntry is not nullptr.
   //During search, subtreeValueBiasTableEntry itself is set upon creation of the node and remains constant
   //thereafter, making it safe to access without synchronization.
-  double lastSubtreeValueBiasDeltaSum;
-  double lastSubtreeValueBiasWeight;
-  std::shared_ptr<SubtreeValueBiasEntry> subtreeValueBiasTableEntry;
+  double lastSubtreeValueBiasDeltaSum = 0.0;
+  double lastSubtreeValueBiasWeight = 0.0;
+  std::shared_ptr<SubtreeValueBiasEntry> subtreeValueBiasTableEntry{};
 
   //Only valid if useGraphSearch is true.
   //Graph hash of this node.
   //Note that this is NOT a unique key for evaluations due to nodes varying by forceNonTerminal.
   Hash128 graphHash;
-  std::shared_ptr<EvalCacheEntry> evalCacheEntry;
+  std::shared_ptr<EvalCacheEntry> evalCacheEntry = nullptr;
 
-  std::atomic<int32_t> dirtyCounter;
+  std::atomic<int32_t> dirtyCounter{0};
 
   //--------------------------------------------------------------------------------
   SearchNode(Player prevPla, bool forceNonTerminal, uint32_t mutexIdx, Hash128 graphHash);
@@ -269,10 +271,10 @@ struct SearchNode {
 
   //The array returned by these is guaranteed not to be deallocated during the lifetime of a search or even
   //any time up until a new operation is peformed (such as starting a new search, or making a move, or setting params).
-  SearchNodeChildrenReference getChildren();
-  ConstSearchNodeChildrenReference getChildren() const;
-  SearchNodeChildrenReference getChildren(SearchNodeState state);
-  ConstSearchNodeChildrenReference getChildren(SearchNodeState state) const;
+  SearchNodeChildrenReference getChildren() { return {state.load(std::memory_order_acquire),this}; }
+  ConstSearchNodeChildrenReference getChildren() const { return {state.load(std::memory_order_acquire),this}; }
+  SearchNodeChildrenReference getChildren(SearchNodeState stateValue) { return {stateValue,this}; }
+  ConstSearchNodeChildrenReference getChildren(SearchNodeState stateValue) const { return {stateValue,this}; }
 
   //The NNOutput returned by these is guaranteed not to be deallocated during the lifetime of a search or even
   //any time up until a new operation is peformed (such as starting a new search, or making a move, or setting params).

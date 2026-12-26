@@ -1,6 +1,8 @@
 #ifndef COMMANDLINE_H_
 #define COMMANDLINE_H_
 
+#include <functional>
+#include <memory>
 #include "../core/config_parser.h"
 
 #define TCLAP_NAMESTARTSTRING "-" //Use single dashes for all flags
@@ -11,13 +13,13 @@ class Logger;
 
 class KataGoCommandLine : public TCLAP::CmdLine
 {
-  TCLAP::ValueArg<std::string>* modelFileArg;
-  TCLAP::ValueArg<std::string>* humanModelFileArg;
-  TCLAP::MultiArg<std::string>* configFileArg;
-  TCLAP::MultiArg<std::string>* overrideConfigArg;
+  std::unique_ptr<TCLAP::ValueArg<std::string>> modelFileArg;
+  std::unique_ptr<TCLAP::ValueArg<std::string>> humanModelFileArg;
+  std::unique_ptr<TCLAP::MultiArg<std::string>> configFileArg;
+  std::unique_ptr<TCLAP::MultiArg<std::string>> overrideConfigArg;
   std::string defaultConfigFileName;
   int numBuiltInArgs;
-  KataHelpOutput* helpOutput;
+  std::unique_ptr<KataHelpOutput> helpOutput;
 
   public:
   KataGoCommandLine(const std::string& message);
@@ -26,6 +28,17 @@ class KataGoCommandLine : public TCLAP::CmdLine
   static std::string defaultGtpConfigFileName();
 
   void parseArgs(const std::vector<std::string>& args);
+
+  // Declare an option and its destination together, in help order. The
+  // destination must outlive parseArgs, which assigns it after TCLAP succeeds.
+  template<class T, class Default>
+  void bindValue(T& dest, const std::string& key, const std::string& help, bool required,
+                 const Default& initial, const std::string& type) {
+    bindOption(dest,std::make_shared<TCLAP::ValueArg<T>>("",key,help,required,initial,type));
+  }
+  void bindSwitch(bool& dest, const std::string& key, const std::string& help, bool initial = false);
+  void bindStrings(std::vector<std::string>& dest, const std::string& key, const std::string& help,
+                   bool required, const std::string& type);
 
   //Args added AFTER calling this will only show up in the long help output, and not the short usage line.
   void setShortUsageArgLimit();
@@ -58,6 +71,14 @@ class KataGoCommandLine : public TCLAP::CmdLine
   void getConfigAllowEmpty(ConfigParser& cfg) const;
 
  private:
+  // TCLAP stores non-owning pointers. Each callback keeps its option alive.
+  std::vector<std::function<void()>> bindings;
+  template<class T, class Arg>
+  void bindOption(T& dest, const std::shared_ptr<Arg>& arg) {
+    add(*arg);
+    bindings.emplace_back([&dest,arg]() { dest = arg->getValue(); });
+  }
+
   std::vector<std::string> getConfigFiles() const;
   void maybeApplyOverrideConfigArg(ConfigParser& cfg) const;
   static void applyOverrideConfigArg(ConfigParser& cfg, const std::string& overrideConfig);

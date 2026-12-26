@@ -49,8 +49,7 @@ static void writeLoop(
   ofstream* out = NULL;
   while(true) {
     string* message;
-    bool suc = toWriteQueue->waitPop(message);
-    if(!suc)
+    if(!toWriteQueue->waitPop(message))
       break;
 
     if(out == NULL || numWrittenThisFile >= maxPosesPerOutFile) {

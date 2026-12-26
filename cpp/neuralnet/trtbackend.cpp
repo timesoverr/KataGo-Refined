@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <set>
 
@@ -25,6 +26,7 @@
 #include "../neuralnet/desc.h"
 #include "../neuralnet/modelversion.h"
 #include "../neuralnet/nneval.h"
+#include "../neuralnet/nnoutputbatch.h"
 #include "../neuralnet/nninputs.h"
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/onnxmodelbuilder.h"
@@ -109,9 +111,7 @@ struct LoadedModel {
     }
   }
 
-  LoadedModel() = delete;
-  LoadedModel(const LoadedModel&) = delete;
-  LoadedModel& operator=(const LoadedModel&) = delete;
+  KATAGO_DISABLE_COPY(LoadedModel);
 };
 
 struct ComputeContext {
@@ -125,7 +125,7 @@ struct ComputeContext {
 };
 
 ComputeContext* NeuralNet::createComputeContext(
-  const vector<int>& gpuIdxs,
+  const vector<int>& /*gpuIdxs*/,
   Logger* logger,
   int nnXLen,
   int nnYLen,
@@ -133,7 +133,6 @@ ComputeContext* NeuralNet::createComputeContext(
   enabled_t useFP16Mode,
   const LoadedModel* loadedModel,
   ConfigParser& cfg) {
-  (void)gpuIdxs;
 
   ComputeContext* context = new ComputeContext();
   context->nnXLen = nnXLen;
@@ -168,12 +167,8 @@ ComputeContext* NeuralNet::createComputeContext(
   // this directory. Files are disambiguated by board size, FP16/FP32, and exact/max NN-length so the
   // multiple engines built in one process (e.g. an FP16 and an FP32 evaluator) don't overwrite each
   // other. Off by default; only for investigating numerical/precision issues in the TRT graph.
-  context->dumpDebugPlanToDir = cfg.contains("trtDumpDebugPlanToDir") ? cfg.getString("trtDumpDebugPlanToDir") : "";
+  context->dumpDebugPlanToDir = cfg.getStringOr("trtDumpDebugPlanToDir","");
   return context;
-}
-
-void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
-  delete computeContext;
 }
 
 LoadedModel* NeuralNet::loadModelFile(const string& file, const string& expectedSha256) {
@@ -227,8 +222,7 @@ struct ModelParser {
   string tuneDesc;  // Serves as a hash of the network architecture specific to tuning
 
   ModelParser() = default;
-  ModelParser(const ModelParser&) = delete;
-  ModelParser& operator=(const ModelParser&) = delete;
+  KATAGO_DISABLE_COPY(ModelParser);
 
   // Bump this when between katago versions we want to forcibly drop old timing caches and plan caches.
   // Bumped 7->8 for the TensorRT ONNX overhaul (ONNX emitter as default path, NHWC trunk, FP32 pinning).
@@ -336,8 +330,7 @@ struct ModelParser {
     int numInputGlobalChannels = modelDesc->numInputGlobalChannels;
     int numInputMetaChannels = modelDesc->numInputMetaChannels;
 
-    int numFeatures = NNModelVersion::getNumSpatialFeatures(model->modelVersion);
-    if(numInputChannels != numFeatures)
+    if(int numFeatures = NNModelVersion::getNumSpatialFeatures(model->modelVersion); numInputChannels != numFeatures)
       throw StringError(Global::strprintf(
         "Neural net numInputChannels (%d) was not the expected number based on version (%d)",
         numInputChannels,
@@ -1091,8 +1084,7 @@ struct TRTLogger : ILogger {
     level = Severity::kERROR;
   }
 
-  TRTLogger(const TRTLogger&) = delete;
-  TRTLogger& operator=(const TRTLogger&) = delete;
+  KATAGO_DISABLE_COPY(TRTLogger);
 
   void log(Severity severity, const char* msg) noexcept override {
     if(logger && severity <= level)
@@ -1196,7 +1188,13 @@ struct ComputeHandle {
 
   TRTLogger trtLogger;
   TRTErrorRecorder trtErrorRecorder;
-  map<string, void*> buffers;
+  // Keep tensor buffers alive until after the execution context is destroyed.
+  // Each successful allocation is also released if construction fails later.
+  struct DeviceFree {
+    void operator()(void* p) const noexcept { (void)cudaFree(p); }
+  };
+  using DeviceBuffer = unique_ptr<void,DeviceFree>;
+  map<string,DeviceBuffer> buffers;
   unique_ptr<IRuntime> runtime;
   unique_ptr<ICudaEngine> engine;
   unique_ptr<IExecutionContext> exec;
@@ -1225,13 +1223,9 @@ struct ComputeHandle {
     const bool useOnnxEmit = ctx->useOnnx;
 
     auto builder = unique_ptr<IBuilder>(createInferBuilder(trtLogger));
-    if(!builder) {
-      throw StringError("TensorRT backend: failed to create builder");
-    }
+    StringError::raiseIf(!builder, "TensorRT backend: failed to create builder");
     auto config = unique_ptr<IBuilderConfig>(builder->createBuilderConfig());
-    if(!config) {
-      throw StringError("TensorRT backend: failed to create builder config");
-    }
+    StringError::raiseIf(!config, "TensorRT backend: failed to create builder config");
 
     usingFP16 = false;
     if(builder->platformHasFastFp16()) {
@@ -1260,13 +1254,9 @@ struct ComputeHandle {
 
     auto network = unique_ptr<INetworkDefinition>(
       builder->createNetworkV2(1U << static_cast<int>(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH)));
-    if(!network) {
-      throw StringError("TensorRT backend: failed to create network definition");
-    }
+    StringError::raiseIf(!network, "TensorRT backend: failed to create network definition");
     auto profile = builder->createOptimizationProfile();
-    if(!profile) {
-      throw StringError("TensorRT backend: failed to create optimization profile");
-    }
+    StringError::raiseIf(!profile, "TensorRT backend: failed to create optimization profile");
     // Build the network by emitting ONNX from the ModelDesc and parsing it with nvonnxparser (the
     // default; supports convnets and transformers), or via the hand-built ModelParser when
     // trtDisableOnnx is set (convnets only). Both produce the same raw-head outputs, so downstream
@@ -1318,8 +1308,7 @@ struct ComputeHandle {
       }
 
       onnxParser.reset(nvonnxparser::createParser(*network, trtLogger));
-      if(!onnxParser)
-        throw StringError("TensorRT backend: failed to create ONNX parser");
+      StringError::raiseIf(!onnxParser, "TensorRT backend: failed to create ONNX parser");
       if(!onnxParser->parse(onnxBytes.data(), onnxBytes.size())) {
         string msg = "TensorRT backend: failed to parse emitted ONNX model:";
         for(int i = 0; i < onnxParser->getNbErrors(); i++)
@@ -1348,8 +1337,7 @@ struct ComputeHandle {
       int pinned = 0;
       for(int i = 0; i < network->getNbLayers(); i++) {
         ILayer* layer = network->getLayer(i);
-        const char* lname = layer->getName();
-        if(lname != nullptr && fp32Names.count(string(lname))) {
+        if(const char* lname = layer->getName(); lname != nullptr && fp32Names.count(string(lname))) {
           layer->setPrecision(DataType::kFLOAT);
           for(int o = 0; o < layer->getNbOutputs(); o++)
             layer->setOutputType(o, DataType::kFLOAT);
@@ -1536,16 +1524,12 @@ struct ComputeHandle {
       if(plan.size() <= 0) {
         logger->write("Creating new plan cache");
         auto planBuffer = unique_ptr<IHostMemory>(builder->buildSerializedNetwork(*model->network, *config));
-        if(!planBuffer) {
-          throw StringError("TensorRT backend: failed to create plan");
-        }
+        StringError::raiseIf(!planBuffer, "TensorRT backend: failed to create plan");
         plan.insert(
           plan.end(),
           static_cast<char*>(planBuffer->data()),
           static_cast<char*>(planBuffer->data()) + planBuffer->size());
-        if(loadedModel->modelDesc.sha256.size() != 64) {
-          throw StringError("Unexpected model hash size");
-        }
+        StringError::raiseIf(loadedModel->modelDesc.sha256.size() != 64, "Unexpected model hash size");
         plan.insert(plan.end(), loadedModel->modelDesc.sha256.begin(), loadedModel->modelDesc.sha256.end());
         plan.insert(plan.end(), paramStr.begin(), paramStr.end());
         writeFileAtomically(planCacheFile, plan.data(), plan.size());
@@ -1595,9 +1579,7 @@ struct ComputeHandle {
       }
 
       unique_ptr<IHostMemory> planBuffer(builder->buildSerializedNetwork(*model->network, *config));
-      if(!planBuffer) {
-        throw StringError("TensorRT backend: failed to create plan");
-      }
+      StringError::raiseIf(!planBuffer, "TensorRT backend: failed to create plan");
       // Write the cache back after every build, which rewrites it on every startup. On the default ONNX
       // path nets of the same model version share a cache file, and a corrupt file loads as an empty
       // cache, so writing only new files would leave those builds timing every tactic again on each
@@ -1631,20 +1613,14 @@ struct ComputeHandle {
     }
 
     runtime.reset(createInferRuntime(trtLogger));
-    if(!runtime) {
-      throw StringError("TensorRT backend: failed to create runtime");
-    }
+    StringError::raiseIf(!runtime, "TensorRT backend: failed to create runtime");
     trtErrorRecorder.setLogger(logger);
     runtime->setErrorRecorder(&trtErrorRecorder);
 
     engine.reset(runtime->deserializeCudaEngine(plan.data(), plan.size()));
-    if(!engine) {
-      throw StringError("TensorRT backend: failed to create cuda engine");
-    }
+    StringError::raiseIf(!engine, "TensorRT backend: failed to create cuda engine");
     exec.reset(engine->createExecutionContext());
-    if(!exec) {
-      throw StringError("TensorRT backend: failed to create execution context");
-    }
+    StringError::raiseIf(!exec, "TensorRT backend: failed to create execution context");
 
     // For the debug plan dump, write the built engine's per-layer info (precision, format, tactic) as
     // JSON. This shows the realized graph: which ops fused (Myelin kgen/gemm kernels), the per-tensor
@@ -1666,11 +1642,9 @@ struct ComputeHandle {
     for(int i = 0; i < engine->getNbIOTensors(); i++) {
       void* buffer = nullptr;
       auto name = engine->getIOTensorName(i);
-      auto dims = engine->getTensorShape(name);
-      size_t bytes = accumulate(dims.d + 1, dims.d + dims.nbDims, maxBatchSize * sizeof(float), multiplies<size_t>());
-      CUDA_ERR("ComputeHandle", cudaMalloc(&buffer, bytes));
-      buffers.emplace(make_pair(name, buffer));
-      if(!exec->setTensorAddress(name, buffer))
+      CUDA_ERR("ComputeHandle", cudaMalloc(&buffer,getBufferBytes(name)));
+      auto entry = buffers.emplace(name,DeviceBuffer(buffer));
+      if(!entry.second || !exec->setTensorAddress(name,entry.first->second.get()))
         throw StringError(string("TensorRT backend: failed to set the address of tensor ") + name);
     }
 
@@ -1680,51 +1654,44 @@ struct ComputeHandle {
     trtErrorRecorder.clear();
   }
 
-  ~ComputeHandle() {
-    for(auto ptr: buffers) {
-      CUDA_ERR("~ComputeHandle", cudaFree(ptr.second));
-    }
-  }
-
-  ComputeHandle() = delete;
-  ComputeHandle(const ComputeHandle&) = delete;
-  ComputeHandle& operator=(const ComputeHandle&) = delete;
+  KATAGO_DISABLE_COPY(ComputeHandle);
 
   void* getBuffer(const char* name) {
-    auto search = buffers.find(name);
-    if(search != buffers.end()) {
-      return search->second;
-    } else {
-      throw StringError(Global::strprintf("ComputeHandle: unknown tensor name %s", name));
+    auto it = buffers.find(name);
+    if(it == buffers.end())
+      throw StringError(Global::strprintf("ComputeHandle: unknown tensor name %s",name));
+    return it->second.get();
+  }
+
+  // TensorRT reports a dynamic first dimension. Use the caller's batch size
+  // and multiply in size_t throughout, including debug-output sizing.
+  static size_t tensorSize(const Dims& dims, int batch, size_t elementSize) {
+    if(elementSize == 0 || batch <= 0 || dims.nbDims < 1 || dims.nbDims > Dims::MAX_DIMS)
+      throw StringError("TensorRT backend: invalid batched tensor dimensions");
+    size_t count = elementSize;
+    for(int i = 0; i < dims.nbDims; i++) {
+      const int64_t extent = i == 0 ? batch : dims.d[i];
+      if(extent <= 0 || (uint64_t)extent > (std::numeric_limits<size_t>::max)() / count)
+        throw StringError("TensorRT backend: invalid or overflowing tensor size");
+      count *= (size_t)extent;
     }
+    return count;
   }
 
   size_t getBufferBytes(const char* name) {
-    auto dims = engine->getTensorShape(name);
-    if(dims.nbDims != -1) {
-      return accumulate(dims.d + 1, dims.d + dims.nbDims, maxBatchSize * sizeof(float), multiplies<size_t>());
-    } else {
-      throw StringError(Global::strprintf("ComputeHandle: unknown tensor name %s", name));
-    }
+    return tensorSize(engine->getTensorShape(name),maxBatchSize,sizeof(float));
   }
 
   size_t getBufferRowElts(const char* name) {
-    auto dims = engine->getTensorShape(name);
-    if(dims.nbDims != -1) {
-      return accumulate(dims.d + 1, dims.d + dims.nbDims, 1, multiplies<size_t>());
-    } else {
-      throw StringError(Global::strprintf("ComputeHandle: unknown tensor name %s", name));
-    }
+    return tensorSize(engine->getTensorShape(name),1,1);
   }
 
   Dims getBufferDynamicShape(const char* name, int batchSize) {
     auto dims = engine->getTensorShape(name);
-    if(dims.nbDims != -1) {
-      dims.d[0] = batchSize;
-      return dims;
-    } else {
-      throw StringError(Global::strprintf("ComputeHandle: unknown tensor name %s", name));
-    }
+    if(dims.nbDims < 1 || dims.nbDims > Dims::MAX_DIMS)
+      throw StringError(Global::strprintf("ComputeHandle: unknown tensor name %s",name));
+    dims.d[0] = batchSize;
+    return dims;
   }
 
   // DEBUG (kept commented out): when KATAGO_TRT_DUMP_ACTS is set, dump every DBG__ output tensor (added
@@ -1772,7 +1739,7 @@ struct ComputeHandle {
       auto desc = debugOutput.second;
       auto dims = getBufferDynamicShape(name.c_str(), batchSize);
 
-      vector<float> values(accumulate(dims.d, dims.d + dims.nbDims, 1, multiplies<size_t>()));
+      vector<float> values(tensorSize(dims,batchSize,1));
       CUDA_ERR(
         "printDebugOutput",
         cudaMemcpy(values.data(), getBuffer(name.c_str()), values.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1868,23 +1835,8 @@ ComputeHandle* NeuralNet::createComputeHandle(
   return handle;
 }
 
-void NeuralNet::freeComputeHandle(ComputeHandle* gpuHandle) {
-  delete gpuHandle;
-}
-
 bool NeuralNet::isUsingFP16(const ComputeHandle* gpuHandle) {
   return gpuHandle->usingFP16;
-}
-
-bool NeuralNet::setIsWarmup(const ComputeHandle* gpuHandle, bool isWarmup) {
-  (void)gpuHandle;
-  (void)isWarmup;
-  return false;
-}
-
-NeuralNet::WarmupConfig NeuralNet::getWarmupConfig(const ComputeHandle* gpuHandle) {
-  (void)gpuHandle;
-  return WarmupConfig();
 }
 
 void NeuralNet::printDevices() {
@@ -1897,57 +1849,7 @@ void NeuralNet::printDevices() {
   }
 }
 
-std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
-  (void)cfg;
-  return std::string();
-}
-
-NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
-  (void)cfg;
-  return NeuralNet::BatchPolicy::Dynamic;
-}
-
-int NeuralNet::getNumEffectiveDevices(ConfigParser& cfg, const std::vector<int>& gpuIdxByServerThread) {
-  (void)cfg;
-  // -1 (no device configured) selects device 0 in createComputeHandle.
-  std::set<int> distinctDevices;
-  for(int gpuIdx : gpuIdxByServerThread)
-    distinctDevices.insert(gpuIdx == -1 ? 0 : gpuIdx);
-  return std::max(1, (int)distinctDevices.size());
-}
-
-struct InputBuffers {
-  int maxBatchSize;
-
-  size_t singleMaskElts;
-  size_t singleMaskBytes;
-  size_t singleInputElts;
-  size_t singleInputBytes;
-  size_t singleInputGlobalElts;
-  size_t singleInputGlobalBytes;
-  size_t singleInputMetaElts;
-  size_t singleInputMetaBytes;
-  size_t singlePolicyPassResultElts;
-  size_t singlePolicyPassResultBytes;
-  size_t singlePolicyResultElts;
-  size_t singlePolicyResultBytes;
-  size_t singleValueResultElts;
-  size_t singleValueResultBytes;
-  size_t singleScoreValueResultElts;
-  size_t singleScoreValueResultBytes;
-  size_t singleOwnershipResultElts;
-  size_t singleOwnershipResultBytes;
-
-  size_t inputMaskBufferBytes;
-  size_t inputSpatialBufferBytes;
-  size_t inputGlobalBufferBytes;
-  size_t inputMetaBufferBytes;
-  size_t policyPassResultBufferBytes;
-  size_t policyResultBufferBytes;
-  size_t valueResultBufferBytes;
-  size_t scoreValueResultBufferBytes;
-  size_t ownershipResultBufferBytes;
-
+struct InputBuffers : NNOutputBatch::Shape {
   unique_ptr<float[]> maskInputs;           // Host pointer
   unique_ptr<float[]> spatialInputs;        // Host pointer
   unique_ptr<float[]> globalInputs;  // Host pointer
@@ -1968,65 +1870,21 @@ struct InputBuffers {
       throw StringError(
         Global::strprintf("nnYLen (%d) is greater than NNPos::MAX_BOARD_LEN (%d)", nnYLen, NNPos::MAX_BOARD_LEN));
 
-    maxBatchSize = maxBatchSz;
-    singleMaskElts = nnXLen * nnYLen;
-    singleMaskBytes = singleMaskElts * sizeof(float);
-    singleInputElts = m.numInputChannels * nnXLen * nnYLen;
-    singleInputBytes = singleInputElts * sizeof(float);
-    singleInputGlobalElts = m.numInputGlobalChannels;
-    singleInputGlobalBytes = singleInputGlobalElts * sizeof(float);
-    singleInputMetaElts = m.numInputMetaChannels;
-    singleInputMetaBytes = singleInputMetaElts * sizeof(float);
-    singlePolicyPassResultElts = (size_t)m.numPolicyChannels;
-    singlePolicyPassResultBytes = singlePolicyPassResultElts * sizeof(float);
-    singlePolicyResultElts = (size_t)m.numPolicyChannels * nnXLen * nnYLen;
-    singlePolicyResultBytes = singlePolicyResultElts * sizeof(float);
-    singleValueResultElts = m.numValueChannels;
-    singleValueResultBytes = singleValueResultElts * sizeof(float);
-    singleScoreValueResultElts = m.numScoreValueChannels;
-    singleScoreValueResultBytes = singleScoreValueResultElts * sizeof(float);
-    singleOwnershipResultElts = m.numOwnershipChannels * nnXLen * nnYLen;
-    singleOwnershipResultBytes = singleOwnershipResultElts * sizeof(float);
+    initShape(m,maxBatchSz,nnXLen,nnYLen);
 
-    testAssert(NNModelVersion::getNumSpatialFeatures(m.modelVersion) == m.numInputChannels);
-    testAssert(NNModelVersion::getNumGlobalFeatures(m.modelVersion) == m.numInputGlobalChannels);
-    if(m.numInputMetaChannels > 0) {
-      testAssert(SGFMetadata::METADATA_INPUT_NUM_CHANNELS == m.numInputMetaChannels);
-    }
-
-    inputMaskBufferBytes = maxBatchSize * singleMaskBytes;
-    inputSpatialBufferBytes = maxBatchSize * singleInputBytes;
-    inputGlobalBufferBytes = maxBatchSize * singleInputGlobalBytes;
-    inputMetaBufferBytes = maxBatchSize * singleInputMetaBytes;
-    policyPassResultBufferBytes = maxBatchSize * singlePolicyPassResultBytes;
-    policyResultBufferBytes = maxBatchSize * singlePolicyResultBytes;
-    valueResultBufferBytes = maxBatchSize * singleValueResultBytes;
-    scoreValueResultBufferBytes = maxBatchSize * singleScoreValueResultBytes;
-    ownershipResultBufferBytes = maxBatchSize * singleOwnershipResultBytes;
-
-    maskInputs = make_unique<float[]>(maxBatchSize * singleMaskElts);
-    spatialInputs = make_unique<float[]>(maxBatchSize * singleInputElts);
-    globalInputs = make_unique<float[]>(maxBatchSize * singleInputGlobalElts);
-    metaInputs = make_unique<float[]>(maxBatchSize * singleInputMetaElts);
-    policyPassResults = make_unique<float[]>(maxBatchSize * singlePolicyPassResultElts);
-    policyResults = make_unique<float[]>(maxBatchSize * singlePolicyResultElts);
-    valueResults = make_unique<float[]>(maxBatchSize * singleValueResultElts);
-    scoreValueResults = make_unique<float[]>(maxBatchSize * singleScoreValueResultElts);
-    ownershipResults = make_unique<float[]>(maxBatchSize * singleOwnershipResultElts);
+    maskInputs = make_unique<float[]>(maskShape.total);
+    spatialInputs = make_unique<float[]>(spatialShape.total);
+    globalInputs = make_unique<float[]>(globalShape.total);
+    metaInputs = make_unique<float[]>(metaShape.total);
+    policyPassResults = make_unique<float[]>(passShape.total);
+    policyResults = make_unique<float[]>(policyShape.total);
+    valueResults = make_unique<float[]>(valueShape.total);
+    scoreValueResults = make_unique<float[]>(scoreShape.total);
+    ownershipResults = make_unique<float[]>(ownerShape.total);
   }
 
-  InputBuffers() = delete;
-  InputBuffers(const InputBuffers&) = delete;
-  InputBuffers& operator=(const InputBuffers&) = delete;
+  KATAGO_DISABLE_COPY(InputBuffers);
 };
-
-InputBuffers* NeuralNet::createInputBuffers(const LoadedModel* loadedModel, int maxBatchSize, int nnXLen, int nnYLen) {
-  return new InputBuffers(loadedModel, maxBatchSize, nnXLen, nnYLen);
-}
-
-void NeuralNet::freeInputBuffers(InputBuffers* inputBuffers) {
-  delete inputBuffers;
-}
 
 void NeuralNet::getOutput(
   ComputeHandle* gpuHandle,
@@ -2044,58 +1902,40 @@ void NeuralNet::getOutput(
 
   const int numSpatialFeatures = NNModelVersion::getNumSpatialFeatures(modelVersion);
   const int numGlobalFeatures = NNModelVersion::getNumGlobalFeatures(modelVersion);
-  const int numMetaFeatures = inputBuffers->singleInputMetaElts;
-  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->singleInputElts);
-  assert(numGlobalFeatures == inputBuffers->singleInputGlobalElts);
+  const int numMetaFeatures = inputBuffers->metaShape.row;
+  assert(numSpatialFeatures * nnXLen * nnYLen == inputBuffers->spatialShape.row);
+  assert(numGlobalFeatures == inputBuffers->globalShape.row);
 
-  for(int nIdx = 0; nIdx < batchSize; nIdx++) {
-    float* rowMaskInput = &inputBuffers->maskInputs[inputBuffers->singleMaskElts * nIdx];
-    float* rowSpatialInput = &inputBuffers->spatialInputs[inputBuffers->singleInputElts * nIdx];
-    float* rowGlobalInput = &inputBuffers->globalInputs[inputBuffers->singleInputGlobalElts * nIdx];
-    float* rowMetaInput = &inputBuffers->metaInputs[inputBuffers->singleInputMetaElts * nIdx];
+  const NNOutputBatch::Features features{
+    inputBuffers->spatialInputs.get(),inputBuffers->globalInputs.get(),
+    inputBuffers->metaInputs.get(),inputBuffers->maskInputs.get()
+  };
+  NNOutputBatch::pack(*inputBuffers,features,inputBufs,batchSize,nnXLen,nnYLen,numSpatialFeatures,false);
 
-    const float* rowGlobal = inputBufs[nIdx]->rowGlobalBuf.data();
-    const float* rowSpatial = inputBufs[nIdx]->rowSpatialBuf.data();
-    const float* rowMeta = inputBufs[nIdx]->rowMetaBuf.data();
-    const bool hasRowMeta = inputBufs[nIdx]->hasRowMeta;
-    std::copy(rowGlobal,rowGlobal+numGlobalFeatures,rowGlobalInput);
-    if(numMetaFeatures > 0) {
-      testAssert(rowMeta != NULL);
-      testAssert(hasRowMeta);
-      std::copy(rowMeta,rowMeta+numMetaFeatures,rowMetaInput);
-    }
-    else {
-      testAssert(!hasRowMeta);
-    }
-    SymmetryHelpers::copyInputsWithSymmetry(
-      rowSpatial, rowSpatialInput, 1, nnYLen, nnXLen, numSpatialFeatures, false, inputBufs[nIdx]->symmetry);
-    copy(rowSpatialInput, rowSpatialInput + inputBuffers->singleMaskElts, rowMaskInput);
-  }
-
-  assert(inputBuffers->singleMaskElts == gpuHandle->getBufferRowElts("InputMask"));
-  assert(inputBuffers->singleInputElts == gpuHandle->getBufferRowElts("InputSpatial"));
-  assert(inputBuffers->singleInputGlobalElts == gpuHandle->getBufferRowElts("InputGlobal"));
+  assert(inputBuffers->maskShape.row == gpuHandle->getBufferRowElts("InputMask"));
+  assert(inputBuffers->spatialShape.row == gpuHandle->getBufferRowElts("InputSpatial"));
+  assert(inputBuffers->globalShape.row == gpuHandle->getBufferRowElts("InputGlobal"));
   if(numMetaFeatures > 0)
-    assert(inputBuffers->singleInputMetaElts == gpuHandle->getBufferRowElts("InputMeta"));
-  assert(inputBuffers->singlePolicyPassResultElts == gpuHandle->getBufferRowElts("OutputPolicyPass"));
-  assert(inputBuffers->singlePolicyResultElts == gpuHandle->getBufferRowElts("OutputPolicy"));
-  assert(inputBuffers->singleValueResultElts == gpuHandle->getBufferRowElts("OutputValue"));
-  assert(inputBuffers->singleScoreValueResultElts == gpuHandle->getBufferRowElts("OutputScoreValue"));
-  assert(inputBuffers->singleOwnershipResultElts == gpuHandle->getBufferRowElts("OutputOwnership"));
+    assert(inputBuffers->metaShape.row == gpuHandle->getBufferRowElts("InputMeta"));
+  assert(inputBuffers->passShape.row == gpuHandle->getBufferRowElts("OutputPolicyPass"));
+  assert(inputBuffers->policyShape.row == gpuHandle->getBufferRowElts("OutputPolicy"));
+  assert(inputBuffers->valueShape.row == gpuHandle->getBufferRowElts("OutputValue"));
+  assert(inputBuffers->scoreShape.row == gpuHandle->getBufferRowElts("OutputScoreValue"));
+  assert(inputBuffers->ownerShape.row == gpuHandle->getBufferRowElts("OutputOwnership"));
 
-  assert(inputBuffers->inputMaskBufferBytes == gpuHandle->getBufferBytes("InputMask"));
-  assert(inputBuffers->inputSpatialBufferBytes == gpuHandle->getBufferBytes("InputSpatial"));
-  assert(inputBuffers->inputGlobalBufferBytes == gpuHandle->getBufferBytes("InputGlobal"));
+  assert(inputBuffers->maskShape.bytes() == gpuHandle->getBufferBytes("InputMask"));
+  assert(inputBuffers->spatialShape.bytes() == gpuHandle->getBufferBytes("InputSpatial"));
+  assert(inputBuffers->globalShape.bytes() == gpuHandle->getBufferBytes("InputGlobal"));
   if(numMetaFeatures > 0)
-    assert(inputBuffers->inputMetaBufferBytes == gpuHandle->getBufferBytes("InputMeta"));
-  assert(inputBuffers->policyPassResultBufferBytes == gpuHandle->getBufferBytes("OutputPolicyPass"));
-  assert(inputBuffers->policyResultBufferBytes == gpuHandle->getBufferBytes("OutputPolicy"));
-  assert(inputBuffers->valueResultBufferBytes == gpuHandle->getBufferBytes("OutputValue"));
-  assert(inputBuffers->scoreValueResultBufferBytes == gpuHandle->getBufferBytes("OutputScoreValue"));
-  assert(inputBuffers->ownershipResultBufferBytes == gpuHandle->getBufferBytes("OutputOwnership"));
+    assert(inputBuffers->metaShape.bytes() == gpuHandle->getBufferBytes("InputMeta"));
+  assert(inputBuffers->passShape.bytes() == gpuHandle->getBufferBytes("OutputPolicyPass"));
+  assert(inputBuffers->policyShape.bytes() == gpuHandle->getBufferBytes("OutputPolicy"));
+  assert(inputBuffers->valueShape.bytes() == gpuHandle->getBufferBytes("OutputValue"));
+  assert(inputBuffers->scoreShape.bytes() == gpuHandle->getBufferBytes("OutputScoreValue"));
+  assert(inputBuffers->ownerShape.bytes() == gpuHandle->getBufferBytes("OutputOwnership"));
 
-  const int numPolicyChannels = inputBuffers->singlePolicyPassResultElts;
-  assert(inputBuffers->singlePolicyResultElts == numPolicyChannels * nnXLen * nnYLen);
+  const int numPolicyChannels = inputBuffers->passShape.row;
+  assert(inputBuffers->policyShape.row == numPolicyChannels * nnXLen * nnYLen);
 
   // Transfers from host memory to device memory are asynchronous with respect to the host
   CUDA_ERR(
@@ -2103,21 +1943,21 @@ void NeuralNet::getOutput(
     cudaMemcpyAsync(
       gpuHandle->getBuffer("InputMask"),
       inputBuffers->maskInputs.get(),
-      inputBuffers->singleMaskBytes * batchSize,
+      inputBuffers->maskShape.rowBytes() * batchSize,
       cudaMemcpyHostToDevice));
   CUDA_ERR(
     "getOutput",
     cudaMemcpyAsync(
       gpuHandle->getBuffer("InputSpatial"),
       inputBuffers->spatialInputs.get(),
-      inputBuffers->singleInputBytes * batchSize,
+      inputBuffers->spatialShape.rowBytes() * batchSize,
       cudaMemcpyHostToDevice));
   CUDA_ERR(
     "getOutput",
     cudaMemcpyAsync(
       gpuHandle->getBuffer("InputGlobal"),
       inputBuffers->globalInputs.get(),
-      inputBuffers->singleInputGlobalBytes * batchSize,
+      inputBuffers->globalShape.rowBytes() * batchSize,
       cudaMemcpyHostToDevice));
   if(numMetaFeatures > 0) {
     CUDA_ERR(
@@ -2125,7 +1965,7 @@ void NeuralNet::getOutput(
       cudaMemcpyAsync(
         gpuHandle->getBuffer("InputMeta"),
         inputBuffers->metaInputs.get(),
-        inputBuffers->singleInputMetaBytes * batchSize,
+        inputBuffers->metaShape.rowBytes() * batchSize,
         cudaMemcpyHostToDevice));
   }
 
@@ -2156,35 +1996,35 @@ void NeuralNet::getOutput(
     cudaMemcpy(
       inputBuffers->policyPassResults.get(),
       gpuHandle->getBuffer("OutputPolicyPass"),
-      inputBuffers->singlePolicyPassResultBytes * batchSize,
+      inputBuffers->passShape.rowBytes() * batchSize,
       cudaMemcpyDeviceToHost));
   CUDA_ERR(
     "getOutput",
     cudaMemcpy(
       inputBuffers->policyResults.get(),
       gpuHandle->getBuffer("OutputPolicy"),
-      inputBuffers->singlePolicyResultBytes * batchSize,
+      inputBuffers->policyShape.rowBytes() * batchSize,
       cudaMemcpyDeviceToHost));
   CUDA_ERR(
     "getOutput",
     cudaMemcpy(
       inputBuffers->valueResults.get(),
       gpuHandle->getBuffer("OutputValue"),
-      inputBuffers->singleValueResultBytes * batchSize,
+      inputBuffers->valueShape.rowBytes() * batchSize,
       cudaMemcpyDeviceToHost));
   CUDA_ERR(
     "getOutput",
     cudaMemcpy(
       inputBuffers->scoreValueResults.get(),
       gpuHandle->getBuffer("OutputScoreValue"),
-      inputBuffers->singleScoreValueResultBytes * batchSize,
+      inputBuffers->scoreShape.rowBytes() * batchSize,
       cudaMemcpyDeviceToHost));
   CUDA_ERR(
     "getOutput",
     cudaMemcpy(
       inputBuffers->ownershipResults.get(),
       gpuHandle->getBuffer("OutputOwnership"),
-      inputBuffers->singleOwnershipResultBytes * batchSize,
+      inputBuffers->ownerShape.rowBytes() * batchSize,
       cudaMemcpyDeviceToHost));
 
   gpuHandle->printDebugOutput(batchSize);
@@ -2192,180 +2032,21 @@ void NeuralNet::getOutput(
 
   assert(outputs.size() == batchSize);
 
-  float policyProbsTmp[NNPos::MAX_NN_POLICY_SIZE];
-
-  for(int row = 0; row < batchSize; row++) {
-    NNOutput* output = outputs[row];
-
-    assert(output->nnXLen == nnXLen);
-    assert(output->nnYLen == nnYLen);
-    float policyOptimism = (float)inputBufs[row]->policyOptimism;
-
-    const float* policyPassSrcBuf = &inputBuffers->policyPassResults[row * inputBuffers->singlePolicyPassResultElts];
-    const float* policySrcBuf = &inputBuffers->policyResults[row * inputBuffers->singlePolicyResultElts];
-    float* policyProbs = output->policyProbs;
-
-    // These are in logits, the client does the postprocessing to turn them into
-    // policy probabilities and white game outcome probabilities
-    // Also we don't fill in the nnHash here either
-    // Handle version >= 12 policy optimism
-    if(numPolicyChannels == 2 || (numPolicyChannels == 4 && modelVersion >= 16)) {
-      // TRT is all NCHW
-      for(int i = 0; i < nnXLen * nnYLen; i++) {
-        float p = policySrcBuf[i];
-        float pOpt = policySrcBuf[i + nnXLen * nnYLen];
-        policyProbsTmp[i] = p + (pOpt - p) * policyOptimism;
-      }
-      SymmetryHelpers::copyOutputsWithSymmetry(
-        policyProbsTmp, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[nnXLen * nnYLen] = policyPassSrcBuf[0] + (policyPassSrcBuf[1] - policyPassSrcBuf[0]) * policyOptimism;
-    } else {
-      assert(numPolicyChannels == 1);
-      SymmetryHelpers::copyOutputsWithSymmetry(policySrcBuf, policyProbs, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-      policyProbs[nnXLen * nnYLen] = policyPassSrcBuf[0];
-    }
-
-    int numValueChannels = inputBuffers->singleValueResultElts;
-    assert(numValueChannels == 3);
-    output->whiteWinProb = inputBuffers->valueResults[row * numValueChannels];
-    output->whiteLossProb = inputBuffers->valueResults[row * numValueChannels + 1];
-    output->whiteNoResultProb = inputBuffers->valueResults[row * numValueChannels + 2];
-
-    // As above, these are NOT actually from white's perspective, but rather the player to move.
-    // As usual the client does the postprocessing.
-    if(output->whiteOwnerMap != NULL) {
-      const float* ownershipSrcBuf = &inputBuffers->ownershipResults[row * nnXLen * nnYLen];
-      assert(inputBuffers->singleOwnershipResultElts == nnXLen * nnYLen);
-      SymmetryHelpers::copyOutputsWithSymmetry(
-        ownershipSrcBuf, output->whiteOwnerMap, 1, nnYLen, nnXLen, inputBufs[row]->symmetry);
-    }
-
-    int numScoreValueChannels = inputBuffers->singleScoreValueResultElts;
-    if(modelVersion >= 9) {
-      assert(numScoreValueChannels == 6);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = inputBuffers->scoreValueResults[row * numScoreValueChannels + 2];
-      output->varTimeLeft = inputBuffers->scoreValueResults[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = inputBuffers->scoreValueResults[row * numScoreValueChannels + 4];
-      output->shorttermScoreError = inputBuffers->scoreValueResults[row * numScoreValueChannels + 5];
-    } else if(modelVersion >= 8) {
-      assert(numScoreValueChannels == 4);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = inputBuffers->scoreValueResults[row * numScoreValueChannels + 2];
-      output->varTimeLeft = inputBuffers->scoreValueResults[row * numScoreValueChannels + 3];
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    } else if(modelVersion >= 4) {
-      assert(numScoreValueChannels == 2);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      output->whiteScoreMeanSq = inputBuffers->scoreValueResults[row * numScoreValueChannels + 1];
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    } else if(modelVersion >= 3) {
-      assert(numScoreValueChannels == 1);
-      output->whiteScoreMean = inputBuffers->scoreValueResults[row * numScoreValueChannels];
-      // Version 3 neural nets don't have any second moment output, implicitly already folding it in, so we just use the
-      // mean squared
-      output->whiteScoreMeanSq = output->whiteScoreMean * output->whiteScoreMean;
-      output->whiteLead = output->whiteScoreMean;
-      output->varTimeLeft = 0;
-      output->shorttermWinlossError = 0;
-      output->shorttermScoreError = 0;
-    } else {
-      ASSERT_UNREACHABLE;
-    }
-  }
+  // Decode host results.
+  assert(inputBuffers->ownerShape.row == (size_t)nnXLen * nnYLen);
+  NNOutputBatch::Heads heads{
+    inputBuffers->policyResults.get(),inputBuffers->policyPassResults.get(),inputBuffers->valueResults.get(),
+    inputBuffers->scoreValueResults.get(),inputBuffers->ownershipResults.get()
+  };
+  NNOutputBatch::decode(
+    heads,modelVersion,numPolicyChannels,(int)inputBuffers->valueShape.row,(int)inputBuffers->scoreShape.row,
+    NNOutputBatch::Layout::NCHW,
+    nnXLen,nnYLen,batchSize,inputBufs,outputs
+  );
 }
 
-bool NeuralNet::testEvaluateConv(
-  const ConvLayerDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  vector<float>& outputBuffer) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)outputBuffer;
-  return false;
-}
+#include "../neuralnet/unsupportedlayertests.inc"
 
-// Mask should be in 'NHW' format (no "C" channel).
-bool NeuralNet::testEvaluateBatchNorm(
-  const BatchNormLayerDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  const vector<float>& maskBuffer,
-  vector<float>& outputBuffer) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)maskBuffer;
-  (void)outputBuffer;
-  return false;
-}
-
-bool NeuralNet::testEvaluateResidualBlock(
-  const ResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  const vector<float>& maskBuffer,
-  vector<float>& outputBuffer) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)maskBuffer;
-  (void)outputBuffer;
-  return false;
-}
-
-bool NeuralNet::testEvaluateGlobalPoolingResidualBlock(
-  const GlobalPoolingResidualBlockDesc* desc,
-  int batchSize,
-  int nnXLen,
-  int nnYLen,
-  bool useFP16,
-  bool useNHWC,
-  const vector<float>& inputBuffer,
-  const vector<float>& maskBuffer,
-  vector<float>& outputBuffer) {
-  (void)desc;
-  (void)batchSize;
-  (void)nnXLen;
-  (void)nnYLen;
-  (void)useFP16;
-  (void)useNHWC;
-  (void)inputBuffer;
-  (void)maskBuffer;
-  (void)outputBuffer;
-  return false;
-}
+#include "../neuralnet/backenddefaults.inc"
 
 #endif  // USE_TENSORRT_BACKEND

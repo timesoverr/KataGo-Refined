@@ -15,15 +15,11 @@ using namespace std;
 
 //----------------------------------------------------------------------------------------------------------
 
-InitialPosition::InitialPosition()
-  :board(),hist(),pla(C_EMPTY),isPlainFork(false),isSekiFork(false),isHintFork(false),trainingWeight(1.0)
-{}
+InitialPosition::InitialPosition() = default;
 InitialPosition::InitialPosition(const Board& b, const BoardHistory& h, Player p, bool plainFork, bool sekiFork, bool hintFork, double tw)
   :board(b),hist(h),pla(p),isPlainFork(plainFork),isSekiFork(sekiFork),isHintFork(hintFork),trainingWeight(tw)
 {}
-InitialPosition::~InitialPosition()
-{}
-
+InitialPosition::~InitialPosition() = default;
 
 ForkData::~ForkData() {
   for(int i = 0; i<forks.size(); i++)
@@ -142,7 +138,7 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
       relProbSum += p;
     if(relProbSum <= 1e-100)
       throw IOError("bSizeRelProbs must sum to a positive value");
-    double allowRectangleProb = cfg.contains("allowRectangleProb") ? cfg.getDouble("allowRectangleProb",0.0,1.0) : 0.0;
+    double allowRectangleProb = cfg.getDoubleOr("allowRectangleProb",0.0,1.0,0.0);
 
     if(allowedBEdges.size() <= 0)
       throw IOError("bSizes must have at least one value in " + cfg.getFileName());
@@ -194,22 +190,22 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
   if(numKomiModes > 1)
     throw IOError("Must specify only one of komiMean=<komi value>, komiAuto=True or komiBidding=True in config");
 
-  komiMean = cfg.contains("komiMean") ? cfg.getFloat("komiMean",Rules::MIN_USER_KOMI,Rules::MAX_USER_KOMI) : 7.5f;
-  komiStdev = cfg.contains("komiStdev") ? cfg.getFloat("komiStdev",0.0f,60.0f) : 0.0f;
-  handicapProb = cfg.contains("handicapProb") ? cfg.getDouble("handicapProb",0.0,1.0) : 0.0;
-  handicapCompensateKomiProb = cfg.contains("handicapCompensateKomiProb") ? cfg.getDouble("handicapCompensateKomiProb",0.0,1.0) : 0.0;
-  komiBigStdevProb = cfg.contains("komiBigStdevProb") ? cfg.getDouble("komiBigStdevProb",0.0,1.0) : 0.0;
-  komiBigStdev = cfg.contains("komiBigStdev") ? cfg.getFloat("komiBigStdev",0.0f,60.0f) : 10.0f;
-  komiBiggerStdevProb = cfg.contains("komiBiggerStdevProb") ? cfg.getDouble("komiBiggerStdevProb",0.0,1.0) : 0.0;
-  komiBiggerStdev = cfg.contains("komiBiggerStdev") ? cfg.getFloat("komiBiggerStdev",0.0f,120.0f) : 30.0f;
-  handicapKomiInterpZeroProb = cfg.contains("handicapKomiInterpZeroProb") ? cfg.getDouble("handicapKomiInterpZeroProb",0.0,1.0) : 0.0;
-  sgfKomiInterpZeroProb = cfg.contains("sgfKomiInterpZeroProb") ? cfg.getDouble("sgfKomiInterpZeroProb",0.0,1.0) : 0.0;
+  komiMean = cfg.getFloatOr("komiMean",Rules::MIN_USER_KOMI,Rules::MAX_USER_KOMI,7.5f);
+  komiStdev = cfg.getFloatOr("komiStdev",0.0f,60.0f,0.0f);
+  handicapProb = cfg.getDoubleOr("handicapProb",0.0,1.0,0.0);
+  handicapCompensateKomiProb = cfg.getDoubleOr("handicapCompensateKomiProb",0.0,1.0,0.0);
+  komiBigStdevProb = cfg.getDoubleOr("komiBigStdevProb",0.0,1.0,0.0);
+  komiBigStdev = cfg.getFloatOr("komiBigStdev",0.0f,60.0f,10.0f);
+  komiBiggerStdevProb = cfg.getDoubleOr("komiBiggerStdevProb",0.0,1.0,0.0);
+  komiBiggerStdev = cfg.getFloatOr("komiBiggerStdev",0.0f,120.0f,30.0f);
+  handicapKomiInterpZeroProb = cfg.getDoubleOr("handicapKomiInterpZeroProb",0.0,1.0,0.0);
+  sgfKomiInterpZeroProb = cfg.getDoubleOr("sgfKomiInterpZeroProb",0.0,1.0,0.0);
   //komiBidding makes komi fair in the same games as komiAuto.
   komiAuto = cfgKomiAuto || cfgKomiBidding;
 
-  forkCompensateKomiProb = cfg.contains("forkCompensateKomiProb") ? cfg.getDouble("forkCompensateKomiProb",0.0,1.0) : handicapCompensateKomiProb;
-  sgfCompensateKomiProb = cfg.contains("sgfCompensateKomiProb") ? cfg.getDouble("sgfCompensateKomiProb",0.0,1.0) : forkCompensateKomiProb;
-  komiAllowIntegerProb = cfg.contains("komiAllowIntegerProb") ? cfg.getDouble("komiAllowIntegerProb",0.0,1.0) : 1.0;
+  forkCompensateKomiProb = cfg.getDoubleOr("forkCompensateKomiProb",0.0,1.0,handicapCompensateKomiProb);
+  sgfCompensateKomiProb = cfg.getDoubleOr("sgfCompensateKomiProb",0.0,1.0,forkCompensateKomiProb);
+  komiAllowIntegerProb = cfg.getDoubleOr("komiAllowIntegerProb",0.0,1.0,1.0);
 
   auto generateCumProbs = [](const vector<Sgf::PositionSample>& poses, double lambda, const string& posesDesc, double& effectiveSampleSize) {
     int64_t minInitialTurnNumber = 0;
@@ -283,9 +279,7 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
         else {
           bool hashComments = false;
           bool hashParent = false;
-          bool flipIfPassOrWFirst = true;
-          bool allowGameOver = false;
-          sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, allowGameOver, NULL, posHandler);
+          sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, /*flipIfPassOrWFirst=*/true, /*allowGameOver=*/false, NULL, posHandler);
         }
       }
       catch(const StringError& e) {
@@ -399,13 +393,12 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
     maxBoardYSize = std::max(maxBoardYSize, pos.board.y_size);
   }
 
-  noResultStdev = cfg.contains("noResultStdev") ? cfg.getDouble("noResultStdev",0.0,1.0) : 0.0;
-  numExtraBlackFixed = cfg.contains("numExtraBlackFixed") ? cfg.getInt("numExtraBlackFixed",1,18) : 0;
-  drawRandRadius = cfg.contains("drawRandRadius") ? cfg.getDouble("drawRandRadius",0.0,1.0) : 0.0;
+  noResultStdev = cfg.getDoubleOr("noResultStdev",0.0,1.0,0.0);
+  numExtraBlackFixed = cfg.getIntOr("numExtraBlackFixed",1,18,0);
+  drawRandRadius = cfg.getDoubleOr("drawRandRadius",0.0,1.0,0.0);
 }
 
-GameInitializer::~GameInitializer()
-{}
+GameInitializer::~GameInitializer() = default;
 
 void GameInitializer::createGame(
   Board& board, Player& pla, BoardHistory& hist,
@@ -466,9 +459,7 @@ Rules GameInitializer::randomizeScoringAndTaxRules(Rules rules, Rand& randToUse)
 }
 
 bool GameInitializer::isAllowedBSize(int xSize, int ySize) const {
-  if(!contains(allowedBSizes,std::make_pair(xSize,ySize)))
-    return false;
-  return true;
+  return contains(allowedBSizes,std::make_pair(xSize,ySize));
 }
 
 bool GameInitializer::isAllowedRules(const Rules& r, string& errorMessage) const {
@@ -533,22 +524,6 @@ bool GameInitializer::tryGetStartPosRules(
   rulesOut = rules;
   encorePhaseOut = encorePhase;
   return true;
-}
-
-std::vector<std::pair<int,int>> GameInitializer::getAllowedBSizes() const {
-  return allowedBSizes;
-}
-int GameInitializer::getMinBoardXSize() const {
-  return minBoardXSize;
-}
-int GameInitializer::getMinBoardYSize() const {
-  return minBoardYSize;
-}
-int GameInitializer::getMaxBoardXSize() const {
-  return maxBoardXSize;
-}
-int GameInitializer::getMaxBoardYSize() const {
-  return maxBoardYSize;
 }
 
 Rules GameInitializer::createRules() {
@@ -767,31 +742,19 @@ MatchPairer::MatchPairer(
    nnEvals(nEvals),
    baseParamss(bParamss),
    matchupsPerRound(matchups),
-   nextMatchups(),
-   rand(),
-   numGamesStartedSoFar(0),
-   numGamesTotal(numGames),
-   logGamesEvery(),
-   getMatchupMutex()
+   numGamesTotal(numGames)
 {
   testAssert(botNames.size() == numBots);
   testAssert(nnEvals.size() == numBots);
   testAssert(baseParamss.size() == numBots);
 
-  if(matchupsPerRound.size() <= 0)
-    throw StringError("MatchPairer: no matchups specified");
-  if(matchupsPerRound.size() > 0xFFFFFF)
-    throw StringError("MatchPairer: too many matchups");
+  StringError::raiseIf(matchupsPerRound.size() <= 0, "MatchPairer: no matchups specified");
+  StringError::raiseIf(matchupsPerRound.size() > 0xFFFFFF, "MatchPairer: too many matchups");
 
   logGamesEvery = cfg.getInt64("logGamesEvery",1,1000000);
 }
 
-MatchPairer::~MatchPairer()
-{}
-
-int64_t MatchPairer::getNumGamesTotalToGenerate() const {
-  return numGamesTotal;
-}
+MatchPairer::~MatchPairer() = default;
 
 bool MatchPairer::getMatchup(
   BotSpec& botSpecB, BotSpec& botSpecW, Logger& logger
@@ -806,8 +769,7 @@ bool MatchPairer::getMatchup(
 
   if(numGamesStartedSoFar % logGamesEvery == 0)
     logger.write("Started " + Global::int64ToString(numGamesStartedSoFar) + " games");
-  int64_t logNNEvery = logGamesEvery*100 > 1000 ? logGamesEvery*100 : 1000;
-  if(numGamesStartedSoFar % logNNEvery == 0) {
+  if(int64_t logNNEvery = logGamesEvery*100 > 1000 ? logGamesEvery*100 : 1000; numGamesStartedSoFar % logNNEvery == 0) {
     //Bots may share a neural net, so log each one once.
     std::set<const NNEvaluator*> logged;
     for(int i = 0; i<nnEvals.size(); i++) {
@@ -837,8 +799,7 @@ bool MatchPairer::getMatchup(
 
 pair<int,int> MatchPairer::getMatchupPairUnsynchronized() {
   if(nextMatchups.size() <= 0) {
-    if(numBots == 0)
-      throw StringError("MatchPairer::getMatchupPairUnsynchronized: no bots to match up");
+    StringError::raiseIf(numBots == 0, "MatchPairer::getMatchupPairUnsynchronized: no bots to match up");
 
     //Append all matches for the next round
     nextMatchups.clear();
@@ -978,8 +939,7 @@ static void extractQValueTargets(
       continue;
 
     ReportedSearchValues values;
-    bool success = toMoveBot->getNodeValues(child, values);
-    if(!success)
+    if(!toMoveBot->getNodeValues(child, values))
       continue;
     if(values.visits <= 0)
       continue;
@@ -1013,8 +973,7 @@ static NNRawStats computeNNRawStats(const Search* bot, const Board& board, const
     double entropy = 0.0;
     int policySize = NNPos::getPolicySize(nnOutput.nnXLen,nnOutput.nnYLen);
     for(int pos = 0; pos<policySize; pos++) {
-      double prob = nnOutput.policyProbs[pos];
-      if(prob >= 1e-30)
+      if(double prob = nnOutput.policyProbs[pos]; prob >= 1e-30)
         entropy += -prob * log(prob);
     }
     nnRawStats.policyEntropy = entropy;
@@ -1125,8 +1084,7 @@ static void recordTreePositionsRec(
     if(moveLoc == excludeLoc0 || moveLoc == excludeLoc1)
       continue;
 
-    int64_t numVisits = child->stats.visits.load(std::memory_order_acquire);
-    if(numVisits < minVisitsAtNode)
+    if(int64_t numVisits = child->stats.visits.load(std::memory_order_acquire); numVisits < minVisitsAtNode)
       continue;
 
     if(hist.isLegal(board, moveLoc, pla)) {
@@ -1175,7 +1133,6 @@ static void recordTreePositions(
     excludeLoc0,excludeLoc1
   );
 }
-
 
 struct SearchLimitsThisMove {
   bool doAlterVisitsPlayouts;
@@ -1238,10 +1195,8 @@ static SearchLimitsThisMove getSearchLimitsThisMove(
     cheapSearchProb *= 0.5;
   }
 
-
   if(hintLoc == Board::NULL_LOC && cheapSearchProb > 0.0 && gameRand.nextBool(cheapSearchProb)) {
-    if(playSettings.cheapSearchVisits <= 0)
-      throw StringError("playSettings.cheapSearchVisits <= 0");
+    StringError::raiseIf(playSettings.cheapSearchVisits <= 0, "playSettings.cheapSearchVisits <= 0");
     if(playSettings.cheapSearchVisits > toMoveBot->searchParams.maxVisits ||
        playSettings.cheapSearchVisits > toMoveBot->searchParams.maxPlayouts)
       throw StringError("playSettings.cheapSearchVisits > maxVisits and/or maxPlayouts");
@@ -1259,8 +1214,7 @@ static SearchLimitsThisMove getSearchLimitsThisMove(
     }
   }
   else if(hintLoc == Board::NULL_LOC && playSettings.reduceVisits) {
-    if(playSettings.reducedVisitsMin <= 0)
-      throw StringError("playSettings.reducedVisitsMin <= 0");
+    StringError::raiseIf(playSettings.reducedVisitsMin <= 0, "playSettings.reducedVisitsMin <= 0");
     if(playSettings.reducedVisitsMin > toMoveBot->searchParams.maxVisits ||
        playSettings.reducedVisitsMin > toMoveBot->searchParams.maxPlayouts)
       throw StringError("playSettings.reducedVisitsMin > maxVisits and/or maxPlayouts");
@@ -1281,8 +1235,7 @@ static SearchLimitsThisMove getSearchLimitsThisMove(
       testAssert(signedMostExtreme <= 1.000001);
       if(signedMostExtreme > 1.0)
         signedMostExtreme = 1.0;
-      double amountThrough = signedMostExtreme - playSettings.reduceVisitsThreshold;
-      if(amountThrough > 0) {
+      if(double amountThrough = signedMostExtreme - playSettings.reduceVisitsThreshold; amountThrough > 0) {
         double proportionThrough = amountThrough / (1.0 - playSettings.reduceVisitsThreshold);
         testAssert(proportionThrough >= 0.0 && proportionThrough <= 1.0);
         double visitReductionProp = proportionThrough * proportionThrough;
@@ -1308,7 +1261,6 @@ static SearchLimitsThisMove getSearchLimitsThisMove(
     else
       factor = 2.0 * (1.0 / (factor + 1.0));
 
-
     doAlterVisitsPlayouts = true;
     //Set this back to true - we need to always clear the search if we are doing asymmetric playouts
     clearBotBeforeSearchThisMove = true;
@@ -1316,10 +1268,8 @@ static SearchLimitsThisMove getSearchLimitsThisMove(
     numAlterPlayouts = (int64_t)round(numAlterPlayouts * factor);
 
     //Hardcoded limit here to ensure sanity
-    if(numAlterVisits < 5)
-      throw StringError("ERROR: asymmetric playout doubling resulted in fewer than 5 visits");
-    if(numAlterPlayouts < 5)
-      throw StringError("ERROR: asymmetric playout doubling resulted in fewer than 5 playouts");
+    StringError::raiseIf(numAlterVisits < 5, "ERROR: asymmetric playout doubling resulted in fewer than 5 visits");
+    StringError::raiseIf(numAlterPlayouts < 5, "ERROR: asymmetric playout doubling resulted in fewer than 5 playouts");
   }
 
   SearchLimitsThisMove limits;
@@ -1640,13 +1590,11 @@ static KomiBid bidKomi(
     std::swap(bid.bidB,bid.bidW);
   }
   double komi = 0.5 * (bid.bidB + bid.bidW);
-  double lower = floor(komi * 2.0) * 0.5;
-  if(komi != lower)
+  if(double lower = floor(komi * 2.0) * 0.5; komi != lower)
     komi = gameRand.nextBool(0.5) ? lower + 0.5 : lower;
   extraBlackAndKomi.komiMean = (float)komi;
   return bid;
 }
-
 
 //Run a game between two bots. It is OK if both bots are the same bot.
 FinishedGameData* Play::runGame(
@@ -1836,8 +1784,7 @@ FinishedGameData* Play::runGame(
     //game - re-adjudicating a game under a different mode than it started with would be worse than letting
     //the searches briefly disagree with the game-level adjudication for the remainder of this one game.
     if(checkForNewNNEval != nullptr && gameRand.nextBool(0.1)) {
-      NNEvaluator* newNNEval = checkForNewNNEval();
-      if(newNNEval != NULL) {
+      if(NNEvaluator* newNNEval = checkForNewNNEval(); newNNEval != NULL) {
         botB->setNNEval(newNNEval);
         if(botW != botB)
           botW->setNNEval(newNNEval);
@@ -1967,8 +1914,7 @@ FinishedGameData* Play::runGame(
     if(useDynamicSelfKomi) {
       //This might NOT work with selfplay data recording, we'd need to check on stuff like lead and such that
       //it doesn't get fiddled with. For now, use only for match
-      if(botB == botW || recordFullData)
-        throw StringError("Dynamic komi for matches only right now");
+      StringError::raiseIf(botB == botW || recordFullData, "Dynamic komi for matches only right now");
       double plaFactor = pla == P_BLACK ? -1 : 1;
       double currentKomiBonus = plaFactor * (toMoveBot->rootHistory.rules.komi - hist.rules.komi);
       if(historicalMctsWinLossValues.size() >= 2) {
@@ -2062,8 +2008,7 @@ FinishedGameData* Play::runGame(
       //If enabled, also record subtree positions from the search as training positions. Not in asymmetric games, since
       //these positions are written as side positions without playout doubling advantage, but the search used it.
       if(playSettings.recordTreePositions && playSettings.recordTreeTargetWeight > 0.0f && otherGameProps.playoutDoublingAdvantage == 0.0) {
-        if(playSettings.recordTreeTargetWeight > 1.0f)
-          throw StringError("playSettings.recordTreeTargetWeight > 1.0f");
+        StringError::raiseIf(playSettings.recordTreeTargetWeight > 1.0f, "playSettings.recordTreeTargetWeight > 1.0f");
 
         recordTreePositions(
           gameData,
@@ -2103,8 +2048,7 @@ FinishedGameData* Play::runGame(
     //Check for resignation
     if(playSettings.allowResignation && historicalMctsWinLossValues.size() >= playSettings.resignConsecTurns) {
       //Play at least some moves no matter what
-      int minTurnForResignation = 1 + board.x_size * board.y_size / 5;
-      if(i >= minTurnForResignation) {
+      if(int minTurnForResignation = 1 + board.x_size * board.y_size / 5; i >= minTurnForResignation) {
         if(playSettings.resignThreshold > 0 || std::isnan(playSettings.resignThreshold))
           throw StringError("playSettings.resignThreshold > 0 || std::isnan(playSettings.resignThreshold)");
 
@@ -2136,10 +2080,7 @@ FinishedGameData* Play::runGame(
   }
 
   gameData->endHist = hist;
-  if(hist.isGameFinished)
-    gameData->hitTurnLimit = false;
-  else
-    gameData->hitTurnLimit = true;
+  gameData->hitTurnLimit = !hist.isGameFinished;
 
   // In self-play or match play, it should ALWAYS be the case that the entire game history is legal.
   if(hist.numConsecValidTurnsThisGame != hist.moveHistory.size()) {
@@ -2408,8 +2349,7 @@ FinishedGameData* Play::runGame(
 
       //If enabled, also record subtree positions from the search as training positions
       if(playSettings.recordTreePositions && playSettings.recordTreeTargetWeight > 0.0f) {
-        if(playSettings.recordTreeTargetWeight > 1.0f)
-          throw StringError("playSettings.recordTreeTargetWeight > 1.0f");
+        StringError::raiseIf(playSettings.recordTreeTargetWeight > 1.0f, "playSettings.recordTreeTargetWeight > 1.0f");
         recordTreePositions(
           gameData,
           sp->board,sp->hist,sp->pla,
@@ -2493,7 +2433,6 @@ FinishedGameData* Play::runGame(
         gameData->sidePositions[i]->targetWeight = resolveWeight(gameData->sidePositions[i]->targetWeight);
     }
 
-
     //Fill in lead estimation on full-search positions
     if(playSettings.estimateLeadProb > 0.0) {
       testAssert(gameData->targetWeightByTurn.size() + 1 == gameData->whiteValueTargetsByTurn.size());
@@ -2535,8 +2474,7 @@ FinishedGameData* Play::runGame(
       OtherGameProperties sidePositionGameProps = otherGameProps;
       sidePositionGameProps.playoutDoublingAdvantage = 0.0;
       sidePositionGameProps.playoutDoublingAdvantagePla = C_EMPTY;
-      for(int i = 0; i<gameData->sidePositions.size(); i++) {
-        SidePosition* sp = gameData->sidePositions[i];
+      for(SidePosition* sp: gameData->sidePositions) {
         testAssert(sp->playoutDoublingAdvantage == 0.0);
         if(sp->targetWeight > 0 &&
            //Avoid computing lead when no result was considered to be very likely, since in such cases
@@ -2614,8 +2552,7 @@ static bool hasUnownedSpot(const FinishedGameData* finishedGameData) {
   const Board& board = finishedGameData->startBoard;
   for(int y = 0; y<board.y_size; y++) {
     for(int x = 0; x<board.x_size; x++) {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      if(finishedGameData->finalOwnership[loc] == C_EMPTY)
+      if(Loc loc = Location::getLoc(x,y,board.x_size); finishedGameData->finalOwnership[loc] == C_EMPTY)
         return true;
     }
   }
@@ -2723,7 +2660,6 @@ void Play::maybeForkGame(
   forkData->add(new InitialPosition(board,hist,pla,true,false,false,finishedGameData->trainingWeight));
 }
 
-
 void Play::maybeSekiForkGame(
   const FinishedGameData* finishedGameData,
   ForkData* forkData,
@@ -2807,29 +2743,24 @@ void Play::maybeHintForkGame(
   forkData->add(new InitialPosition(board,hist,pla,false,false,true,finishedGameData->trainingWeight));
 }
 
-
 GameRunner::GameRunner(ConfigParser& cfg, const PlaySettings& pSettings, Logger& logger)
-  :logSearchInfo(),logMoves(),maxMovesPerGame(),clearBotBeforeSearch(),
-   playSettings(pSettings),
-   gameInit(NULL)
+  :playSettings(pSettings)
 {
   logSearchInfo = cfg.getBool("logSearchInfo");
   logMoves = cfg.getBool("logMoves");
   maxMovesPerGame = cfg.getInt("maxMovesPerGame",0,1 << 30);
-  clearBotBeforeSearch = cfg.contains("clearBotBeforeSearch") ? cfg.getBool("clearBotBeforeSearch") : false;
+  clearBotBeforeSearch = cfg.getBoolOr("clearBotBeforeSearch",false);
 
   //Initialize object for randomizing game settings
   gameInit = new GameInitializer(cfg,logger);
 }
 GameRunner::GameRunner(ConfigParser& cfg, const string& gameInitRandSeed, const PlaySettings& pSettings, Logger& logger)
-  :logSearchInfo(),logMoves(),maxMovesPerGame(),clearBotBeforeSearch(),
-   playSettings(pSettings),
-   gameInit(NULL)
+  :playSettings(pSettings)
 {
   logSearchInfo = cfg.getBool("logSearchInfo");
   logMoves = cfg.getBool("logMoves");
   maxMovesPerGame = cfg.getInt("maxMovesPerGame",0,1 << 30);
-  clearBotBeforeSearch = cfg.contains("clearBotBeforeSearch") ? cfg.getBool("clearBotBeforeSearch") : false;
+  clearBotBeforeSearch = cfg.getBoolOr("clearBotBeforeSearch",false);
 
   //Initialize object for randomizing game settings
   gameInit = new GameInitializer(cfg,logger,gameInitRandSeed);
@@ -2837,10 +2768,6 @@ GameRunner::GameRunner(ConfigParser& cfg, const string& gameInitRandSeed, const 
 
 GameRunner::~GameRunner() {
   delete gameInit;
-}
-
-const GameInitializer* GameRunner::getGameInitializer() const {
-  return gameInit;
 }
 
 FinishedGameData* GameRunner::runGame(
@@ -2978,8 +2905,7 @@ FinishedGameData* GameRunner::runGame(
       delete botW;
     delete botB;
     delete finishedGameData;
-    if(initialPosition != NULL)
-      delete initialPosition;
+    delete initialPosition;
     return NULL;
   }
 
@@ -2995,8 +2921,7 @@ FinishedGameData* GameRunner::runGame(
     delete botW;
   delete botB;
 
-  if(initialPosition != NULL)
-    delete initialPosition;
+  delete initialPosition;
 
   return finishedGameData;
 }

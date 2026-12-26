@@ -217,6 +217,8 @@ struct OpenCLTuneParams {
   OpenCLParams::XGemmDirectParams xGemmDirect = OpenCLParams::XGemmDirectParams();
   OpenCLParams::XGemmParams xGemm = OpenCLParams::XGemmParams();
 
+  // Keep all eight bools together. Equality and stable deduplication compare
+  // the complete object representation (checked at compile time).
   bool canUseFP16Storage = false;
   bool canUseFP16Compute = false;
   bool canUseFP16TensorCores = false;
@@ -224,9 +226,10 @@ struct OpenCLTuneParams {
 
   bool shouldUseFP16Storage = false;
   bool shouldUseFP16Compute = false;
-  OpenCLParams::XGemmParams xGemm16 = OpenCLParams::XGemmParams();
   bool shouldUseFP16TensorCores = false;
   bool shouldUseFP16TensorCoresFor1x1 = false;
+
+  OpenCLParams::XGemmParams xGemm16 = OpenCLParams::XGemmParams();
   OpenCLParams::HGemmWmmaParams hGemmWmma = OpenCLParams::HGemmWmmaParams();
   OpenCLParams::HGemmWmmaNCHWParams hGemmWmmaNCHW = OpenCLParams::HGemmWmmaNCHWParams();
 

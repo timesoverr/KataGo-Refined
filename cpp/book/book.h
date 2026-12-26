@@ -37,25 +37,25 @@ struct BookHash {
   static void getHashAndSymmetry(const BoardHistory& hist, int repBound, BookHash& hashRet, int& symmetryToAlignRet, std::vector<int>& symmetriesRet, int bookVersion);
 
   friend std::ostream& operator<<(std::ostream& out, const BookHash& other);
-  std::string toString() const;
+  std::string toString() const { return stateHash.toString() + historyHash.toString(); }
   static BookHash ofString(const std::string& s);
 };
 
 struct BookMove {
   // If you play *move* from this position, you will reach the child node in some orientation...
-  Loc move;
+  Loc move = Board::NULL_LOC;
   // The symmetry you need to apply to a board aligned with this node so that it aligns with the child node's orientation. (nodespace -> childnodespace)
-  int symmetryToAlign;
+  int symmetryToAlign = 0;
   // The hash of the child node that you reach.
-  BookHash hash;
+  BookHash hash{};
 
   // The policy prior of this move from the neural net.
-  double rawPolicy;
+  double rawPolicy = 0.0;
 
   // Computed and filled in dynamically when costs are computed/recomputed.
-  double costFromRoot;
-  bool isWLPV; // Is this node the best winloss move from its parent?
-  double biggestWLCostFromRoot; // Largest single cost due to winloss during path from root
+  double costFromRoot = 0.0;
+  bool isWLPV = false; // Is this node the best winloss move from its parent?
+  double biggestWLCostFromRoot = 0.0; // Largest single cost due to winloss during path from root
 
   BookMove();
   BookMove(Loc move, int symmetryToAlign, const BookHash& hash, double rawPolicy);
@@ -132,31 +132,31 @@ class BookNode {
   // search restricted to that set of remaining moves, whose values are recorded here in `thisValuesNotInBook`.
   // At leaf nodes, this will of course be just the value of the node and the same as recursiveValues,
   // since there are no further children to exclude.
-  BookValues thisValuesNotInBook;
+  BookValues thisValuesNotInBook{};
 
-  bool canExpand; // Set to false to never attempt to add more children to this node.
-  bool canReExpand; // Set to false to disable reexpansion on this node for this run (not saved for future loads of book).
+  bool canExpand = true; // Set to false to never attempt to add more children to this node.
+  bool canReExpand = true; // Set to false to disable reexpansion on this node for this run (not saved for future loads of book).
 
   // -----------------------------------------------------------------------------------------------------------
   // Values maintained by the book
   // -----------------------------------------------------------------------------------------------------------
-  std::map<Loc,BookMove> moves;
-  std::vector<std::pair<BookHash,Loc>> parents; // Locations are in the parent's alignment space
-  int64_t bestParentIdx; // Lowest cost parent, updated whenever costs are recomputed.
+  std::map<Loc,BookMove> moves{};
+  std::vector<std::pair<BookHash,Loc>> parents{}; // Locations are in the parent's alignment space
+  int64_t bestParentIdx = 0; // Lowest cost parent, updated whenever costs are recomputed.
 
   // RecursiveValues is computed based on minimaxing over the book nodes, i.e. at P_WHITE nodes it maximizes
   // over the recursiveValues of all children together with thisValuesNotInBook, and at P_BLACK nodes it
   // minimizes over all of them.
-  RecursiveBookValues recursiveValues;
+  RecursiveBookValues recursiveValues{};
 
-  int minDepthFromRoot;    // Minimum number of moves to reach this node from root
-  double minCostFromRoot;  // Minimum sum of BookMove cost to reach this node from root
-  double thisNodeExpansionCost;  // The cost for picking this node to expand further.
-  double minCostFromRootWLPV;  // minCostFromRoot of the cheapest node that this node is the winLoss pv of.
-  bool expansionIsWLPV; // True if the winloss PV for this node is to expand it, rather than an existing child.
-  double biggestWLCostFromRoot; // Largest single cost due to winloss during path from root
+  int minDepthFromRoot = 0;    // Minimum number of moves to reach this node from root
+  double minCostFromRoot = 0;  // Minimum sum of BookMove cost to reach this node from root
+  double thisNodeExpansionCost = 0;  // The cost for picking this node to expand further.
+  double minCostFromRootWLPV = 0;  // minCostFromRoot of the cheapest node that this node is the winLoss pv of.
+  bool expansionIsWLPV = false; // True if the winloss PV for this node is to expand it, rather than an existing child.
+  double biggestWLCostFromRoot = 0; // Largest single cost due to winloss during path from root
 
-  std::atomic<int> visitedFlag; // Used for multithreaded coordination
+  std::atomic<int> visitedFlag{0}; // Used for multithreaded coordination
 
   BookNode(const BookHash& hash, Book* book, Player pla, const std::vector<int>& symmetries);
   ~BookNode();
@@ -187,7 +187,7 @@ class SymBookNode {
   SymBookNode(const SymBookNode& other) = default;
   SymBookNode& operator=(const SymBookNode& other) = default;
 
-  bool isNull() const;
+  bool isNull() const { return node == nullptr; }
   SymBookNode applySymmetry(int symmetry) const;
 
   bool isMoveInBook(Loc move) const;
@@ -197,8 +197,8 @@ class SymBookNode {
   // node's symmetries. Returns false and changes nothing if the move is not in the book.
   bool setRawPolicyOfMoveInBook(Loc move, double rawPolicy);
 
-  Player pla() const;
-  BookHash hash() const;
+  Player pla() const { return node->pla; }
+  BookHash hash() const { return node->hash; }
   std::vector<int> getSymmetries() const;
 
   BookValues& thisValuesNotInBook();
@@ -247,11 +247,11 @@ class ConstSymBookNode {
   ConstSymBookNode& operator=(const SymBookNode& other);
   ConstSymBookNode& operator=(const ConstSymBookNode& other) = default;
 
-  bool isNull() const;
+  bool isNull() const { return node == nullptr; }
   ConstSymBookNode applySymmetry(int symmetry) const;
 
-  Player pla() const;
-  BookHash hash() const;
+  Player pla() const { return node->pla; }
+  BookHash hash() const { return node->hash; }
   std::vector<int> getSymmetries() const;
 
   bool isMoveInBook(Loc move) const;
@@ -282,68 +282,21 @@ class ConstSymBookNode {
 };
 
 struct BookParams {
-  double errorFactor = 1.0;
-  // Fixed cost per move
-  double costPerMove = 1.0;
-  // Cost per 1 unit of winloss value that a move's UCB is worse than the best UCB
-  // As well as versions that compare winloss^3 and winloss^7, to emphasize the tails.
-  double costPerUCBWinLossLoss = 0.0;
-  double costPerUCBWinLossLossPow3 = 0.0;
-  double costPerUCBWinLossLossPow7 = 0.0;
-  // Cost per point of score that a move's UCB is better than the best UCB
-  double costPerUCBScoreLoss = 0.0;
-  // Cost per nat of log policy that a move is less likely than 100%.
-  double costPerLogPolicy = 0.0;
-  // For expanding new moves - extra penalty per move or move squared already expanded at a node.
-  double costPerMovesExpanded = 1.0;
-  double costPerSquaredMovesExpanded = 0.0;
-  // Cost when pass is the favorite move (helps truncate lines that are solved to the end of game)
-  double costWhenPassFavored = 0.0;
-  // Bonuses per difference between UCB and LCB
-  double bonusPerWinLossError = 0.0;
-  double bonusPerScoreError = 0.0;
-  // Bonus per point of score difference between sharp score and plain lead
-  double bonusPerSharpScoreDiscrepancy = 0.0;
-  // Bonus per policy mass that is not expanded at a node, encourage expanding most of the policy mass.
-  double bonusPerExcessUnexpandedPolicy = 0.0;
-  // Bonus per winloss by which the unexpanded node is better than any of the moves that have been explored.
-  double bonusPerUnexpandedBestWinLoss = 0.0;
-  // Bonus if a move is the PV in terms of winloss, if that winloss value is near 0, as a cost reduction factor.
-  double bonusForWLPV1 = 0.0;
-  // Bonus if a move is the PV in terms of winloss, if that winloss value is near -0.5 or +0.5, as a cost reduction factor.
-  double bonusForWLPV2 = 0.0;
-  // Interpolate to applying the bonus for WLPV only to the leaf node at the end that is the final PV node, rather than all moves along the way.
-  double bonusForWLPVFinalProp = 0.5;
-  // Bonus for the biggest single WL cost on a given path, per unit of cost. (helps favor lines with only 1 mistake but not lines with more than one)
-  double bonusForBiggestWLCost = 0.0;
-  // Bonus for moves that are very behind in visits relative to moves that they are near or better than.
-  double bonusBehindInVisitsScale = 0.0;
-  // Cap on how bad UCBScoreLoss can be.
-  double scoreLossCap = 10000.0;
-  // Reduce costs near the start of a book. First move costs are reduced by earlyBookCostReductionFactor
-  // and this gets multiplied by by earlyBookCostReductionLambda per move deeper.
-  double earlyBookCostReductionFactor = 0.0;
-  double earlyBookCostReductionLambda = 0.0;
-  // Affects html rendering - used for integrating score into sorting of moves.
-  double utilityPerScore = 0.0;
-  double policyBoostSoftUtilityScale = 1.0;
-  double utilityPerPolicyForSorting = 0.0;
-  // The scale of WL difference at which we are averaging for adjusting visit counts.
-  double adjustedVisitsWLScale = 0.05;
-  // Allow re-expanding a node if it has <= this many visits
-  double maxVisitsForReExpansion = 1000.0;
-  // How many visits such that below this many is considered not many? Used to scale some visit-based cost heuristics.
-  double visitsScale = 1000.0;
-  // Same, but notes how many visits are used at leaves of the book.
-  double visitsScaleLeaves = 100.0;
-  // When rendering - cap sharp scores that differ by more than this many points from regular score.
-  double sharpScoreOutlierCap = 10000.0;
+#define KG_BOOK_FIELD(name, init, low, high, cfg, legacy) double name = init;
+#include "bookparams.inc"
+#undef KG_BOOK_FIELD
 
   BookParams() = default;
   ~BookParams() = default;
   BookParams(const BookParams& other) = default;
   BookParams& operator=(const BookParams& other) = default;
 
+  struct Comparison {
+    std::string key;
+    double configValue;
+    double bookValue;
+  };
+  std::vector<Comparison> compareWithBook(const BookParams& book) const;
   static BookParams loadFromCfg(ConfigParser& cfg, int64_t maxVisits, int64_t maxVisitsForLeaves);
 
   void randomizeParams(Rand& rand, double stdevFactor);
@@ -378,11 +331,11 @@ class Book {
   std::map<BookHash,double> visitsRequiredByHash;
   std::map<BookHash,int> branchRequiredByHash;
 
-  int initialSymmetry; // The symmetry that needs to be applied to initialBoard to align it with rootNode. (initialspace -> rootnodespace)
-  BookNode* root;
+  int initialSymmetry = 0; // The symmetry that needs to be applied to initialBoard to align it with rootNode. (initialspace -> rootnodespace)
+  BookNode* root = nullptr;
   std::vector<BookNode*> nodes;
-  std::map<BookHash,int64_t>* nodeIdxMapsByHash;
-  int64_t nextVisitedDoneValue; // Next value to use for visitedFlag coordination in multithreaded operations
+  std::map<BookHash,int64_t>* nodeIdxMapsByHash = nullptr;
+  int64_t nextVisitedDoneValue = 1; // Next value to use for visitedFlag coordination in multithreaded operations
  public:
   Book(
     int bookVersion,
@@ -415,11 +368,11 @@ class Book {
   Book(Book&& other) = delete;
   Book& operator=(Book&& other) = delete;
 
-  BoardHistory getInitialHist() const;
+  BoardHistory getInitialHist() const { return getInitialHist(0); }
   // Get the initial history, with symmetry applied
   BoardHistory getInitialHist(int symmetry) const;
 
-  size_t size() const;
+  size_t size() const { return nodes.size(); }
 
   const BookParams& getParams() const;
   void setParams(const BookParams& params);
@@ -562,10 +515,13 @@ class Book {
     double notInBookScoreUCB
   );
 
+  void recomputeInternal(const std::vector<SymBookNode>* changed, MutexPool* pool, int numThreads);
   void recomputeNodeValues(BookNode* node);
   void recomputeNodeCost(BookNode* node);
 
-  double getUtility(const RecursiveBookValues& values) const;
+  double getUtility(const RecursiveBookValues& values) const {
+    return values.winLossValue + values.scoreMean * params.utilityPerScore;
+  }
 
   MinCostResult computeMinCostToChangeWinLossHelper(
     const BookNode* node,

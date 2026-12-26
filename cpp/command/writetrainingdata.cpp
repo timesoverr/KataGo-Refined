@@ -1,3 +1,5 @@
+#include <initializer_list>
+#include <limits>
 #include "../core/global.h"
 #include "../core/datetime.h"
 #include "../core/fileutils.h"
@@ -126,126 +128,42 @@ static ValueTargets makeWhiteValueTarget(
   return targets;
 }
 
-static std::set<string> loadStrippedTxtFileLines(const string& filePath) {
-  std::vector<string> lines = FileUtils::readFileLines(filePath,'\n');
-  std::set<string> ret;
-  for(const string& line: lines) {
-    string s = Global::trim(line);
-    if(s.size() > 0)
-      ret.insert(s);
+static std::set<string> loadStrippedTxtFileLines(const string& path, bool stripComments = false) {
+  std::set<string> result;
+  for(const string& line: FileUtils::readFileLines(path,'\n')) {
+    string text = Global::trim(stripComments ? Global::stripComments(line) : line);
+    if(!text.empty())
+      result.insert(std::move(text));
   }
-  return ret;
+  return result;
 }
 
-static std::set<string> loadStrippedTxtFileLinesWithComments(const string& filePath) {
-  std::vector<string> lines = FileUtils::readFileLines(filePath,'\n');
-  std::set<string> ret;
-  for(const string& line: lines) {
-    string s = Global::trim(Global::stripComments(line));
-    if(s.size() > 0)
-      ret.insert(s);
+static bool isLikelyBot(const string& username, const string& source) {
+  const string s = Global::trim(Global::toLower(username));
+  static const char* const keywords[] = {
+    "gnugo","gnu go","fuego","katago","kata-bot","crazystone","leela","pachi","manyfaces","amybot",
+    "randombot","random_bot","random bot","weakbot","weak_bot","weak bot"
+  };
+  for(const char* keyword: keywords) {
+    if(s.find(keyword) != string::npos)
+      return true;
   }
-  return ret;
-}
+  if(source == "ogs")
+    return s.find("_bot_") != string::npos || Global::isSuffix(s,"_bot") || Global::isSuffix(s,"-bot");
+  if(source != "kgs")
+    return false;
 
-static bool isLikelyBot(const string& username, const string& whatDataSource) {
-  string s = Global::trim(Global::toLower(username));
-  if(s.find("gnugo") != std::string::npos)
-    return true;
-  if(s.find("gnu go") != std::string::npos)
-    return true;
-  if(s.find("fuego") != std::string::npos)
-    return true;
-  if(s.find("katago") != std::string::npos)
-    return true;
-  if(s.find("kata-bot") != std::string::npos)
-    return true;
-  if(s.find("crazystone") != std::string::npos)
-    return true;
-  if(s.find("leela") != std::string::npos)
-    return true;
-  if(s.find("pachi") != std::string::npos)
-    return true;
-  if(s.find("manyfaces") != std::string::npos)
-    return true;
-  if(s.find("amybot") != std::string::npos)
-    return true;
-  if(s.find("randombot") != std::string::npos)
-    return true;
-  if(s.find("random_bot") != std::string::npos)
-    return true;
-  if(s.find("random bot") != std::string::npos)
-    return true;
-  if(s.find("weakbot") != std::string::npos)
-    return true;
-  if(s.find("weak_bot") != std::string::npos)
-    return true;
-  if(s.find("weak bot") != std::string::npos)
-    return true;
-  if(whatDataSource == "ogs") {
-    if(s.find("_bot_") != std::string::npos)
-      return true;
-    if(Global::isSuffix(s,"_bot"))
-      return true;
-    if(Global::isSuffix(s,"-bot"))
+  static const char* const prefixes[] = {
+    "ayabot","ayamc","dcnn","jbxkata","hirabot","swissbot","golois","hiramc","petgo","easybot",
+    "zen19","darkfmcts","valkyria","mogobot","orego","neuralz","rankbot","sai0bot","postneo"
+  };
+  for(const char* prefix: prefixes) {
+    if(Global::isPrefix(s,prefix))
       return true;
   }
-  if(whatDataSource == "kgs") {
-    if(Global::isPrefix(s,"ayabot"))
-      return true;
-    if(Global::isPrefix(s,"ayamc"))
-      return true;
-    if(Global::isPrefix(s,"dcnn"))
-      return true;
-    if(Global::isPrefix(s,"jbxkata"))
-      return true;
-    if(Global::isPrefix(s,"hirabot"))
-      return true;
-    if(Global::isPrefix(s,"swissbot"))
-      return true;
-    if(Global::isPrefix(s,"golois"))
-      return true;
-    if(Global::isPrefix(s,"hiramc"))
-      return true;
-    if(Global::isPrefix(s,"petgo"))
-      return true;
-    if(Global::isPrefix(s,"easybot"))
-      return true;
-    if(Global::isPrefix(s,"zen19"))
-      return true;
-    if(Global::isPrefix(s,"darkfmcts"))
-      return true;
-    if(Global::isPrefix(s,"mfgo") && s.find("kyu") != std::string::npos)
-      return true;
-    if(Global::isPrefix(s,"mfgo") && s.find("dnnbot") != std::string::npos)
-      return true;
-    if(Global::isPrefix(s,"nexus") && s.find("5k") != std::string::npos)
-      return true;
-    if(Global::isPrefix(s,"nexus") && s.find("10k") != std::string::npos)
-      return true;
-    if(Global::isPrefix(s,"valkyria"))
-      return true;
-    if(Global::isPrefix(s,"mogobot"))
-      return true;
-    if(Global::isPrefix(s,"orego"))
-      return true;
-    if(Global::isPrefix(s,"neuralz"))
-      return true;
-    if(Global::isPrefix(s,"rankbot"))
-      return true;
-    if(Global::isPrefix(s,"sai0bot"))
-      return true;
-    if(Global::isPrefix(s,"postneo"))
-      return true;
-    if(s == "ericabot")
-      return true;
-    if(s == "bonobot")
-      return true;
-    if(s == "czechbot")
-      return true;
-  }
-
-  return false;
+  return (Global::isPrefix(s,"mfgo") && (s.find("kyu") != string::npos || s.find("dnnbot") != string::npos)) ||
+         (Global::isPrefix(s,"nexus") && (s.find("5k") != string::npos || s.find("10k") != string::npos)) ||
+         s == "ericabot" || s == "bonobot" || s == "czechbot";
 }
 
 static void parseSGFRank(
@@ -255,187 +173,58 @@ static void parseSGFRank(
   bool& isUnknownRet,
   const string& whatDataSource
 ) {
-  int rankNumber = 0;
-  bool isKyu = false;
-  bool isKyuAma = false;
-  bool isDan = false;
-  bool isDanAma = false;
-  bool isPro = false;
-  bool isUnranked = false;
-  bool isUnknown = false;
-
-  string rankStrLower = Global::toLower(rankStr);
-  try {
-    if(rankStr == "") {
-      isUnknown = true;
+  enum class Rank { Unknown, Unranked, Pro, Dan, AmateurDan, Kyu, AmateurKyu };
+  static const std::set<string> unknown = {"","?","insei","ama","ama.","amateur","nr"};
+  static const std::set<string> titles = {
+    "meijin","kisei","judan","holder","challenger","oza","tianyuan","mingren","tengen","guoshou","gosei"
+  };
+  // Titles ignore case. SGF suffixes retain their historical case sensitivity.
+  // Keep compound amateur labels before the bare "a" suffix.
+  static const std::pair<const char*,Rank> suffixes[] = {
+    {" kyu",Rank::Kyu},{" k",Rank::Kyu},{"kyu",Rank::Kyu},{"k",Rank::Kyu},{"\xE7\xBA\xA7",Rank::Kyu},
+    {"k ama",Rank::AmateurKyu},
+    {" dan",Rank::Dan},{" d",Rank::Dan},{"dan",Rank::Dan},{"d",Rank::Dan},{"\xE6\xAE\xB5",Rank::Dan},
+    {"d ama",Rank::AmateurDan},{"a",Rank::AmateurDan},
+    {" pro",Rank::Pro},{" p",Rank::Pro},{"pro",Rank::Pro},{"p",Rank::Pro}
+  };
+  const string lower = Global::toLower(rankStr);
+  int number = 0;
+  auto classify = [&]() {
+    if(unknown.count(lower)) return Rank::Unknown;
+    if(rankStr == "-") return Rank::Unranked;
+    if(titles.count(lower)) return Rank::Pro;
+    for(const auto& [suffix,kind]: suffixes) {
+      if(!Global::isSuffix(rankStr,suffix))
+        continue;
+      if(!Global::tryStringToInt(Global::chopSuffix(rankStr,suffix),number))
+        break;
+      return kind;
     }
-    else if(rankStr == "?") {
-      isUnknown = true;
-    }
-    else if(rankStr == "-") {
-      isUnranked = true;
-    }
-    //-------------------------------------------------------------
-    //Don't know how strong "insei" or "ama" are
-    else if(
-      rankStrLower == "insei"
-      || rankStrLower == "ama"
-      || rankStrLower == "ama."
-      || rankStrLower == "amateur"
-      || rankStrLower == "nr"
-    ) {
-      isUnknown = true;
-    }
-    else if(
-      rankStrLower == "meijin"
-      || rankStrLower == "kisei"
-      || rankStrLower == "judan"
-      || rankStrLower == "holder"
-      || rankStrLower == "challenger"
-      || rankStrLower == "oza"
-      || rankStrLower == "tianyuan"
-      || rankStrLower == "mingren"
-      || rankStrLower == "tengen"
-      || rankStrLower == "guoshou"
-      || rankStrLower == "gosei"
-
-    ) {
-      rankNumber = 9;
-      isPro = true;
-    }
-    //-------------------------------------------------------------
-    else if(Global::isSuffix(rankStr," kyu")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr," kyu"));
-      isKyu = true;
-    }
-    else if(Global::isSuffix(rankStr," k")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr," k"));
-      isKyu = true;
-    }
-    else if(Global::isSuffix(rankStr,"kyu")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"kyu"));
-      isKyu = true;
-    }
-    else if(Global::isSuffix(rankStr,"k")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"k"));
-      isKyu = true;
-    }
-    //UTF-8 for 级(kyu/grade)
-    else if(Global::isSuffix(rankStr,"\xE7\xBA\xA7")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"\xE7\xBA\xA7"));
-      isKyu = true;
-    }
-    //-------------------------------------------------------------
-    else if(Global::isSuffix(rankStr,"k ama")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"k ama"));
-      isKyuAma = true;
-    }
-    //-------------------------------------------------------------
-    else if(Global::isSuffix(rankStr," dan")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr," dan"));
-      isDan = true;
-    }
-    else if(Global::isSuffix(rankStr," d")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr," d"));
-      isDan = true;
-    }
-    else if(Global::isSuffix(rankStr,"dan")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"dan"));
-      isDan = true;
-    }
-    else if(Global::isSuffix(rankStr,"d")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"d"));
-      isDan = true;
-    }
-    //UTF-8 for 段(dan)
-    else if(Global::isSuffix(rankStr,"\xE6\xAE\xB5")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"\xE6\xAE\xB5"));
-      isDan = true;
-    }
-    //-------------------------------------------------------------
-    else if(Global::isSuffix(rankStr,"d ama")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"d ama"));
-      isDanAma = true;
-    }
-    else if(Global::isSuffix(rankStr,"a")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"a"));
-      isDanAma = true;
-    }
-    //-------------------------------------------------------------
-    else if(Global::isSuffix(rankStr," pro")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr," pro"));
-      isPro = true;
-    }
-    else if(Global::isSuffix(rankStr," p")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr," p"));
-      isPro = true;
-    }
-    else if(Global::isSuffix(rankStr,"pro")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"pro"));
-      isPro = true;
-    }
-    else if(Global::isSuffix(rankStr,"p")) {
-      rankNumber = Global::stringToInt(Global::chopSuffix(rankStr,"p"));
-      isPro = true;
-    }
-    //-------------------------------------------------------------
-    else {
-      throw StringError("Unable to parse rank: " + rankStr);
-    }
-    //-------------------------------------------------------------
-  }
-  catch(const StringError&) {
     throw StringError("Unable to parse rank: " + rankStr);
-  }
-
-  if((int)isKyu + (int)isKyuAma + (int)isDan + (int)isDanAma + (int)isPro + (int)isUnranked + (int)isUnknown != 1)
-    throw StringError("Unable to parse rank, ambiguous classification: " + rankStr);
-
-  //Special handling for gogod ranks. Gogod labels pro dan as d, and amateur dan sometimes as "a" or "d ama".
-  //Also Gogod kyu labels are not reliable to modern kyu since they could be historical very strong kyu.
+  };
+  Rank rank = classify();
+  // GoGoD labels professionals as ordinary dan. Historical kyu ranks cannot
+  // be reliably mapped to modern kyu; explicit amateur ranks remain usable.
   if(whatDataSource == "gogod") {
-    if(isDan) {
-      isPro = true;
-      isDan = false;
-    }
-    else if(isKyu) {
-      isUnknown = true;
-    }
+    if(rank == Rank::Dan) rank = Rank::Pro;
+    if(rank == Rank::Kyu) rank = Rank::Unknown;
   }
-
-  //--------------------------------------------------------------
-
-  if(isUnknown) {
-    inverseRankRet = 0;
-    isUnrankedRet = false;
-    isUnknownRet = true;
-  }
-  else if(isUnranked) {
-    inverseRankRet = 0;
-    isUnrankedRet = true;
-    isUnknownRet = false;
-  }
-  else if(isPro) {
-    inverseRankRet = 1;
-    isUnrankedRet = false;
-    isUnknownRet = false;
-  }
-  else if(isDan || isDanAma) {
-    if(rankNumber <= 0)
+  int inverse = 0;
+  if(rank == Rank::Pro)
+    inverse = 1;
+  else if(rank == Rank::Dan || rank == Rank::AmateurDan) {
+    if(number <= 0)
       throw StringError("Unable to parse rank: " + rankStr);
-    if(rankNumber > 9)
-      rankNumber = 9;
-    inverseRankRet = 10 - rankNumber;
-    isUnrankedRet = false;
-    isUnknownRet = false;
+    inverse = 10 - std::min(number,9);
   }
-  else {
-    if(rankNumber <= 0)
+  else if(rank == Rank::Kyu || rank == Rank::AmateurKyu) {
+    if(number <= 0 || number > std::numeric_limits<int>::max()-9)
       throw StringError("Unable to parse rank: " + rankStr);
-    inverseRankRet = 9 + rankNumber;
-    isUnrankedRet = false;
-    isUnknownRet = false;
+    inverse = 9 + number;
   }
+  inverseRankRet = inverse;
+  isUnrankedRet = rank == Rank::Unranked;
+  isUnknownRet = rank == Rank::Unknown;
 }
 
 struct KGSCsvLine {
@@ -521,8 +310,7 @@ static string parseFileNameToKgsCsvKey(
         fileDirDate = SimpleDate(year,month,day);
         parsedDate = true;
       }
-      catch(const StringError& e) {
-        (void)e;
+      catch(const StringError& /*e*/) {
       }
       if(parsedDate) {
         string fileNameBase = fileNamePieces[fileNamePieces.size()-1];
@@ -550,7 +338,6 @@ static string parseFileNameToKgsCsvKey(
   }
   return string();
 }
-
 
 int MainCmds::writetrainingdata(const vector<string>& args) {
   Board::initHash();
@@ -580,85 +367,45 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
   string outputDir;
   int verbosity;
 
-  try {
+  {
     KataGoCommandLine cmd("Generate training data from sgfs.");
     cmd.addConfigFileArg("","");
     cmd.addModelFileArg();
     cmd.addOverrideConfigArg();
 
-    TCLAP::MultiArg<string> sgfDirArg("","sgfdir","Directory of sgf files",false,"DIR");
-    TCLAP::ValueArg<string> noTrainUsersArg("","no-train-users-file","Avoid training on these player's moves",true,string(),"TXTFILE");
-    TCLAP::ValueArg<string> onlyTrainUsersArg("","only-train-users-file","Only train on these player's moves",false,string(),"TXTFILE");
-    TCLAP::ValueArg<string> noGameUsersArg("","no-game-users-file","Avoid training on games with these players",true,string(),"TXTFILE");
-    TCLAP::ValueArg<string> isBotUsersArg("","is-bot-users-file","Mark these usernames as bots",true,string(),"TXTFILE");
-    TCLAP::ValueArg<string> excludeGamesArg("","exclude-games-file","Exclude games whose paths contain these strings",false,string(),"TXTFILE");
-    TCLAP::SwitchArg noTrainOnBotsArg("","no-train-on-bots","Use bot users files as additional no train users file");
-    TCLAP::SwitchArg useFancyBotUsersArg("","use-fancy-bot-users","Use some hardcoded rules to mark as bots some common names");
-    TCLAP::ValueArg<string> whatDataSourceArg("","what-data-source","What data source",true,string(),"NAME");
-    TCLAP::ValueArg<string> kgsCsvArg("","kgs-csv","KGS keeps whether games are rated as separate csv",false,string(),"CSVFILE");
     TCLAP::ValueArg<string> kgsCsvMinDateArg("","kgs-csv-min-date","Min date to use from csv",false,string(),"DATE");
     TCLAP::ValueArg<string> kgsCsvMaxDateArg("","kgs-csv-max-date","Max date to use from csv",false,string(),"DATE");
-    TCLAP::ValueArg<size_t> maxFilesToLoadArg("","max-files-to-load","Max sgf files to try to load",false,(size_t)10000000000000ULL,"NUM");
-    TCLAP::SwitchArg shuffleFilesArg("","shuffle-files","Shuffle order of files handled");
-    TCLAP::ValueArg<double> keepProbArg("","keep-prob","Keep poses with this prob",false,1.0,"PROB");
-    TCLAP::ValueArg<double> gameKeepFracMinArg("","game-keep-frac-min","Keep games frac min",false,0.0,"MIN");
-    TCLAP::ValueArg<double> gameKeepFracMaxArg("","game-keep-frac-max","Keep games frac max",false,1.0,"MAX");
-    TCLAP::ValueArg<int> maxVisitsArg("","max-visits","Max visits",false,30,"NUM");
-    TCLAP::ValueArg<string> outputDirArg("","output-dir","Dir to output files",true,string(),"DIR");
-    TCLAP::ValueArg<int> verbosityArg("","verbosity","1-3",false,1,"NUM");
 
-    cmd.add(sgfDirArg);
-    cmd.add(noTrainUsersArg);
-    cmd.add(onlyTrainUsersArg);
-    cmd.add(noGameUsersArg);
-    cmd.add(isBotUsersArg);
-    cmd.add(excludeGamesArg);
-    cmd.add(noTrainOnBotsArg);
-    cmd.add(useFancyBotUsersArg);
-    cmd.add(whatDataSourceArg);
-    cmd.add(kgsCsvArg);
+    cmd.bindStrings(sgfDirs, "sgfdir","Directory of sgf files",false,"DIR");
+    cmd.bindValue(noTrainUsersFile, "no-train-users-file","Avoid training on these player's moves",true,string(),"TXTFILE");
+    cmd.bindValue(onlyTrainUsersFile, "only-train-users-file","Only train on these player's moves",false,string(),"TXTFILE");
+    cmd.bindValue(noGameUsersFile, "no-game-users-file","Avoid training on games with these players",true,string(),"TXTFILE");
+    cmd.bindValue(isBotUsersFile, "is-bot-users-file","Mark these usernames as bots",true,string(),"TXTFILE");
+    cmd.bindValue(excludeGamesFile, "exclude-games-file","Exclude games whose paths contain these strings",false,string(),"TXTFILE");
+    cmd.bindSwitch(noTrainOnBots, "no-train-on-bots","Use bot users files as additional no train users file");
+    cmd.bindSwitch(useFancyBotUsers, "use-fancy-bot-users","Use some hardcoded rules to mark as bots some common names");
+    cmd.bindValue(whatDataSource, "what-data-source","What data source",true,string(),"NAME");
+    cmd.bindValue(kgsCsv, "kgs-csv","KGS keeps whether games are rated as separate csv",false,string(),"CSVFILE");
     cmd.add(kgsCsvMinDateArg);
     cmd.add(kgsCsvMaxDateArg);
-    cmd.add(maxFilesToLoadArg);
-    cmd.add(shuffleFilesArg);
-    cmd.add(keepProbArg);
-    cmd.add(gameKeepFracMinArg);
-    cmd.add(gameKeepFracMaxArg);
-    cmd.add(maxVisitsArg);
-    cmd.add(outputDirArg);
-    cmd.add(verbosityArg);
+    cmd.bindValue(maxFilesToLoad, "max-files-to-load","Max sgf files to try to load",false,(size_t)10000000000000ULL,"NUM");
+    cmd.bindSwitch(shuffleFiles, "shuffle-files","Shuffle order of files handled");
+    cmd.bindValue(keepProb, "keep-prob","Keep poses with this prob",false,1.0,"PROB");
+    cmd.bindValue(gameKeepFracMin, "game-keep-frac-min","Keep games frac min",false,0.0,"MIN");
+    cmd.bindValue(gameKeepFracMax, "game-keep-frac-max","Keep games frac max",false,1.0,"MAX");
+    cmd.bindValue(maxVisits, "max-visits","Max visits",false,30,"NUM");
+    cmd.bindValue(outputDir, "output-dir","Dir to output files",true,string(),"DIR");
+    cmd.bindValue(verbosity, "verbosity","1-3",false,1,"NUM");
 
     cmd.parseArgs(args);
 
     nnModelFile = cmd.getModelFile();
-    sgfDirs = sgfDirArg.getValue();
-    noTrainUsersFile = noTrainUsersArg.getValue();
-    onlyTrainUsersFile = onlyTrainUsersArg.getValue();
-    noGameUsersFile = noGameUsersArg.getValue();
-    isBotUsersFile = isBotUsersArg.getValue();
-    excludeGamesFile = excludeGamesArg.getValue();
-    noTrainOnBots = noTrainOnBotsArg.getValue();
-    useFancyBotUsers = useFancyBotUsersArg.getValue();
-    whatDataSource = whatDataSourceArg.getValue();
-    kgsCsv = kgsCsvArg.getValue();
     if(kgsCsvMinDateArg.getValue() != "")
       kgsCsvMinDate = SimpleDate(kgsCsvMinDateArg.getValue());
     if(kgsCsvMaxDateArg.getValue() != "")
       kgsCsvMaxDate = SimpleDate(kgsCsvMaxDateArg.getValue());
-    maxFilesToLoad = maxFilesToLoadArg.getValue();
-    shuffleFiles = shuffleFilesArg.getValue();
-    keepProb = keepProbArg.getValue();
-    gameKeepFracMin = gameKeepFracMinArg.getValue();
-    gameKeepFracMax = gameKeepFracMaxArg.getValue();
-    maxVisits = maxVisitsArg.getValue();
-    outputDir = outputDirArg.getValue();
-    verbosity = verbosityArg.getValue();
 
     cmd.getConfig(cfg);
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
   if(maxVisits < 1) {
     cerr << "Error: -max-visits must be at least 1" << endl;
@@ -666,9 +413,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
   }
 
   const bool logToStdout = true;
-  const bool logToStderr = false;
-  const bool logTimeStamp = true;
-  Logger logger(nullptr, logToStdout, logToStderr, logTimeStamp);
+  Logger logger(nullptr, logToStdout, /*logToStderr=*/false, /*logTimeStamp=*/true);
   for(const string& arg: args)
     logger.write(string("Command: ") + arg);
 
@@ -692,8 +437,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
   const std::vector<std::pair<int,int>> allowedBoardSizes =
     cfg.getNonNegativeIntDashedPairs("allowedBoardSizes", 2, Board::MAX_LEN);
 
-  if(dataBoardLen > Board::MAX_LEN)
-    throw StringError("dataBoardLen > maximum board len, must recompile to increase");
+  StringError::raiseIf(dataBoardLen > Board::MAX_LEN, "dataBoardLen > maximum board len, must recompile to increase");
 
   static_assert(NNModelVersion::latestInputsVersionImplemented == 7, "");
   const int inputsVersion = 7;
@@ -706,20 +450,12 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
   const std::set<string> noGameUsers = loadStrippedTxtFileLines(noGameUsersFile);
   const std::set<string> isBotUsers = loadStrippedTxtFileLines(isBotUsersFile);
   const std::set<string> excludeFiles =
-    (excludeGamesFile != "") ? loadStrippedTxtFileLinesWithComments(excludeGamesFile) : std::set<string>();
+    (excludeGamesFile != "") ? loadStrippedTxtFileLines(excludeGamesFile,true) : std::set<string>();
 
   NNEvaluator* nnEval;
   {
     Setup::initializeSession(cfg);
-    const int expectedConcurrentEvals = numTotalThreads;
-    const bool defaultRequireExactNNLen = false;
-    const bool disableFP16 = false;
-    const string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      nnModelFile,nnModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      NNPos::MAX_BOARD_LEN,NNPos::MAX_BOARD_LEN,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_ANALYSIS
-    );
+    nnEval = Setup::LocalModelSetup{cfg,logger,seedRand,numTotalThreads,Setup::SETUP_FOR_ANALYSIS}.load(nnModelFile);
   }
   logger.write("Loaded neural net");
 
@@ -743,8 +479,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
 
   std::map<string,KGSCsvLine> kgsCsvMap;
   if(kgsCsv != "") {
-    if(whatDataSource != "kgs")
-      throw StringError("Provided kgs csv but data source is not kgs");
+    StringError::raiseIf(whatDataSource != "kgs", "Provided kgs csv but data source is not kgs");
     readKgsCsv(kgsCsv, kgsCsvMinDate, kgsCsvMaxDate, logger, kgsCsvMap);
   }
 
@@ -767,29 +502,15 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
   std::atomic<int64_t> numTotalRows(0);
 
   std::mutex statsLock;
-  std::map<string,int64_t> gameCountByUsername;
-  std::map<string,int64_t> gameCountByRank;
-  std::map<string,int64_t> gameCountByBSize;
-  std::map<string,int64_t> gameCountByRules;
-  std::map<string,int64_t> gameCountByKomi;
-  std::map<string,int64_t> gameCountByHandicap;
-  std::map<string,int64_t> gameCountByResult;
-  std::map<string,int64_t> gameCountByTimeControl;
-  std::map<string,int64_t> gameCountByIsRated;
-  std::map<string,int64_t> gameCountByEvent;
-  std::map<string,int64_t> gameCountByPlace;
-
-  std::map<string,int64_t> acceptedGameCountByUsername;
-  std::map<string,int64_t> acceptedGameCountByRank;
-  std::map<string,int64_t> acceptedGameCountByBSize;
-  std::map<string,int64_t> acceptedGameCountByRules;
-  std::map<string,int64_t> acceptedGameCountByKomi;
-  std::map<string,int64_t> acceptedGameCountByHandicap;
-  std::map<string,int64_t> acceptedGameCountByResult;
-  std::map<string,int64_t> acceptedGameCountByTimeControl;
-  std::map<string,int64_t> acceptedGameCountByIsRated;
-  std::map<string,int64_t> acceptedGameCountByEvent;
-  std::map<string,int64_t> acceptedGameCountByPlace;
+  using Counts = std::map<string,int64_t>;
+  struct GameCounts {
+    Counts username, rank, bSize, rules, komi, handicap, result, timeControl, isRated, event, place;
+    void recordPlayer(const string& name, const string& level) {
+      username[name]++;
+      rank[level]++;
+    }
+  };
+  GameCounts seen, accepted;
   std::map<string,int64_t> acceptedGameCountByYear;
 
   std::map<string,int64_t> acceptedGameCountByUsage;
@@ -819,7 +540,6 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
   std::vector<Search*> threadSearchers;
   for(int threadIdx = 0; threadIdx<numWorkerThreads; threadIdx++) {
     threadRands.push_back(new Rand());
-    const bool hasMetadataInput = true;
     threadDataBuffers.push_back(
       new TrainingWriteBuffers(
         inputsVersion,
@@ -828,7 +548,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         numGlobalChannels,
         dataBoardLen,
         dataBoardLen,
-        hasMetadataInput
+        /*hasMetadataInput=*/true
       )
     );
     Search* search = new Search(params,nnEval,&logger,searchRandSeed);
@@ -847,6 +567,16 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     numTotalRows.fetch_add(numRows);
   };
 
+  auto containsAny = [](const string& text, std::initializer_list<const char*> phrases) {
+    for(const char* phrase : phrases)
+      if(text.find(phrase) != string::npos)
+        return true;
+    return false;
+  };
+  auto rejectSgf = [&](const char* reason, const string& message) {
+    logger.write(message);
+    reportSgfDone(false,reason);
+  };
 
   auto processSgf = [&](int threadIdx, size_t index) {
     TrainingWriteBuffers* dataBuffer = threadDataBuffers[threadIdx];
@@ -855,17 +585,13 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     const string& fileName = sgfFiles[index];
     {
       double d = Hash::seededHashFloat(fileName,"writeTrainingDataKeepFrac");
-      if(d < gameKeepFracMin || d >= gameKeepFracMax) {
-        reportSgfDone(false,"SGFNotInKeepFrac");
-        return;
-      }
+      if(d < gameKeepFracMin || d >= gameKeepFracMax)
+        return reportSgfDone(false,"SGFNotInKeepFrac");
     }
 
     for(const string& excluded: excludeFiles) {
-      if(fileName.find(excluded) != string::npos) {
-        reportSgfDone(false,"SGFExcluded");
-        return;
-      }
+      if(fileName.find(excluded) != string::npos)
+        return reportSgfDone(false,"SGFExcluded");
     }
 
     std::unique_ptr<Sgf> sgfRaw = nullptr;
@@ -875,9 +601,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       xySize = sgfRaw->getXYSize();
     }
     catch(const StringError& e) {
-      logger.write("Invalid SGF " + fileName + ": " + e.what());
-      reportSgfDone(false,"SGFInvalid");
-      return;
+      return rejectSgf("SGFInvalid","Invalid SGF " + fileName + ": " + e.what());
     }
 
     if(xySize.x > dataBoardLen || xySize.y > dataBoardLen) {
@@ -887,8 +611,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         + " " + Global::intToString(xySize.y)
         + " " + Global::intToString(dataBoardLen)
       );
-      reportSgfDone(false,"SGFGreaterThanDataBoardLen");
-      return;
+      return reportSgfDone(false,"SGFGreaterThanDataBoardLen");
     }
     {
       bool foundBoardSize = false;
@@ -904,8 +627,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
           + " " + Global::intToString(xySize.x)
           + " " + Global::intToString(xySize.y)
         );
-        reportSgfDone(false,"SGFDisallowedBoardSize");
-        return;
+        return reportSgfDone(false,"SGFDisallowedBoardSize");
       }
     }
 
@@ -924,9 +646,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       sgf = std::make_unique<CompactSgf>(*sgfRaw);
     }
     catch(const StringError& e) {
-      logger.write("Invalid SGF " + fileName + ": " + e.what());
-      reportSgfDone(false,"SGFInvalidCompact");
-      return;
+      return rejectSgf("SGFInvalidCompact","Invalid SGF " + fileName + ": " + e.what());
     }
 
     string sgfBUsername;
@@ -954,9 +674,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       sgfPlace = sgfRaw->getRootPropertyWithDefault("PC", "");
     }
     catch(const StringError& e) {
-      logger.write("Invalid SGF " + fileName + ": " + e.what());
-      reportSgfDone(false,"SGFInvalid");
-      return;
+      return rejectSgf("SGFInvalid","Invalid SGF " + fileName + ": " + e.what());
     }
 
     bool sgfGameIsRated = false;
@@ -974,11 +692,8 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         if(s == "unranked")
           isUnrated = true;
       }
-      if(!isRated && !isUnrated) {
-        logger.write("Unknown rating status in SGF " + fileName);
-        reportSgfDone(false,"GameUnknownRatingStatus");
-        return;
-      }
+      if(!isRated && !isUnrated)
+        return rejectSgf("GameUnknownRatingStatus","Unknown rating status in SGF " + fileName);
       sgfGameIsRated = isRated;
     }
     else if(whatDataSource == "kgs") {
@@ -1064,28 +779,28 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       throw StringError("Unknown data source: " + whatDataSource);
     }
 
+    auto countGame = [&](GameCounts& counts, bool black, bool white) {
+      if(black)
+        counts.recordPlayer(sgfBUsername,sgfBRank);
+      if(white)
+        counts.recordPlayer(sgfWUsername,sgfWRank);
+      counts.bSize[bSizeStr] += 1;
+      counts.rules[sgfRules] += 1;
+      counts.komi[sgfKomi] += 1;
+      counts.handicap[sgfHandicap] += 1;
+      counts.result[sgfResult] += 1;
+      counts.timeControl[sgfTimeControl] += 1;
+      counts.isRated[sgfGameRatednessIsUnknown ? "unknown" : sgfGameIsRated ? "true" : "false"] += 1;
+      counts.event[sgfEvent] += 1;
+      counts.place[sgfPlace] += 1;
+    };
     {
       std::lock_guard<std::mutex> lock(statsLock);
-      gameCountByUsername[sgfBUsername] += 1;
-      gameCountByUsername[sgfWUsername] += 1;
-      gameCountByRank[sgfBRank] += 1;
-      gameCountByRank[sgfWRank] += 1;
-      gameCountByBSize[bSizeStr] += 1;
-      gameCountByRules[sgfRules] += 1;
-      gameCountByKomi[sgfKomi] += 1;
-      gameCountByHandicap[sgfHandicap] += 1;
-      gameCountByResult[sgfResult] += 1;
-      gameCountByTimeControl[sgfTimeControl] += 1;
-      gameCountByIsRated[sgfGameRatednessIsUnknown ? "unknown" : sgfGameIsRated ? "true" : "false"] += 1;
-      gameCountByEvent[sgfEvent] += 1;
-      gameCountByPlace[sgfPlace] += 1;
+      countGame(seen,true,true);
     }
 
-    if(noGameUsers.find(sgfBUsername) != noGameUsers.end() || noGameUsers.find(sgfWUsername) != noGameUsers.end()) {
-      logger.write("Filtering due to undesired user in sgf " + fileName);
-      reportSgfDone(false,"UserInNoGameUsers");
-      return;
-    }
+    if(noGameUsers.find(sgfBUsername) != noGameUsers.end() || noGameUsers.find(sgfWUsername) != noGameUsers.end())
+      return rejectSgf("UserInNoGameUsers","Filtering due to undesired user in sgf " + fileName);
 
     bool isBotB = isBotUsers.find(sgfBUsername) != isBotUsers.end();
     bool isBotW = isBotUsers.find(sgfWUsername) != isBotUsers.end();
@@ -1106,8 +821,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     if(!shouldTrainB && !shouldTrainW) {
       if(verbosity >= 2)
         logger.write("Filtering due to both users no training in sgf " + fileName);
-      reportSgfDone(false,"UserBothNoTrain");
-      return;
+      return reportSgfDone(false,"UserBothNoTrain");
     }
 
     int sgfHandicapParsed = -1;
@@ -1117,16 +831,14 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         // Yay
       }
       else {
-        logger.write("Unable to parse handicap or handicap too extreme in sgf " + fileName + ": " + sgfHandicap + sizeStr);
-        reportSgfDone(false,"GameBadHandicap");
-        return;
+        return rejectSgf("GameBadHandicap",
+          "Unable to parse handicap or handicap too extreme in sgf " + fileName + ": " + sgfHandicap + sizeStr);
       }
     }
     //Some Fox games have implict handicap placement, rather than trying to match/replicate we just ignore it.
     if(whatDataSource == "fox" && sgfHandicapParsed != 0 && sgfHandicapParsed != 1) {
-      logger.write("Skipping handicap game, not implemented, for sgf: " + fileName + ": " + sgfHandicap + sizeStr);
-      reportSgfDone(false,"GameSkipHandicap");
-      return;
+      return rejectSgf("GameSkipHandicap",
+        "Skipping handicap game, not implemented, for sgf: " + fileName + ": " + sgfHandicap + sizeStr);
     }
 
     Rules rules;
@@ -1136,9 +848,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         rules = sgf->getRulesOrFail();
       }
       catch(const StringError& e) {
-        logger.write("Failed to get rules for sgf: " + fileName + " " + e.what());
-        reportSgfDone(false,"GameBadRules");
-        return;
+        return rejectSgf("GameBadRules","Failed to get rules for sgf: " + fileName + " " + e.what());
       }
     }
     else if(whatDataSource == "fox") {
@@ -1146,9 +856,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         rules = sgf->getRulesOrFail();
       }
       catch(const StringError& e) {
-        logger.write("Failed to get rules for sgf: " + fileName + " " + e.what());
-        reportSgfDone(false,"GameBadRules");
-        return;
+        return rejectSgf("GameBadRules","Failed to get rules for sgf: " + fileName + " " + e.what());
       }
       //Ugly hack for fox that seems to have komi 0 when the real komi is 6.5
       if(sgfRules == "Japanese" && rules.komi == 0.0 && sgfHandicapParsed == 0) {
@@ -1165,8 +873,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       }
       else if(sgfHandicapParsed == 1 && rules.komi != 0.0) {
         //Weird, let's filter this out.
-        reportSgfDone(false,"GameHandicap1MismatchKomi");
-        return;
+        return reportSgfDone(false,"GameHandicap1MismatchKomi");
       }
       else {
         throw StringError(
@@ -1178,63 +885,37 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       string sgfPlaceAndEvent = sgfPlace + " | " + sgfEvent;
 
       // Filter out unusual events and games that are hard to know the rules and player strengths
-      if(
-        sgfPlaceAndEvent.find("Environmental Go") != string::npos
-        || sgfRules.find("gives komi") != string::npos
-        || sgfPlaceAndEvent.find("Children") != string::npos
-        || sgfPlaceAndEvent.find("Student") != string::npos
-        || sgfPlaceAndEvent.find("Youth") != string::npos
-        || sgfPlaceAndEvent.find("Young ") != string::npos
-        || sgfPlaceAndEvent.find("1-dans v. 9-dans") != string::npos
-        || sgfPlaceAndEvent.find("Teaching") != string::npos
-        || sgfPlaceAndEvent.find("teaching") != string::npos
-        || sgfPlaceAndEvent.find("pair go") != string::npos
-        || sgfPlaceAndEvent.find("Pair go") != string::npos
-        || sgfPlaceAndEvent.find("Amateur") != string::npos
-        || sgfPlaceAndEvent.find("amateur") != string::npos
-        || sgfPlaceAndEvent.find("Internet") != string::npos
-        || sgfPlaceAndEvent.find("Online") != string::npos
-        || sgfPlaceAndEvent.find("online") != string::npos
-        || sgfPlaceAndEvent.find("on-line") != string::npos
-        || sgfPlaceAndEvent.find("High School") != string::npos
-        || sgfPlaceAndEvent.find("Middle School") != string::npos
-        || sgfPlaceAndEvent.find("Primary School") != string::npos
-        || sgfPlaceAndEvent.find("Elementary School") != string::npos
-        || sgfPlaceAndEvent.find("Cross-Straits") != string::npos
-        || sgfPlaceAndEvent.find("Computer") != string::npos
-        || sgfPlaceAndEvent.find("computer") != string::npos
-        || sgfPlaceAndEvent.find("Machine") != string::npos
-        || sgfPlaceAndEvent.find("Sunjang") != string::npos
-        || sgfRules.find("Sunjang") != string::npos
-        || sgfPlaceAndEvent.find("World AI ") != string::npos
-        || Global::isPrefix(sgfPlaceAndEvent,"AI ")
-        || sgfBRank.find("&") != string::npos
-        || sgfWRank.find("&") != string::npos
-      ) {
+      const bool excludedEvent = containsAny(sgfPlaceAndEvent,{
+        "Environmental Go", "Children", "Student", "Youth", "Young ",
+        "1-dans v. 9-dans", "Teaching", "teaching", "pair go", "Pair go",
+        "Amateur", "amateur", "Internet", "Online", "online",
+        "on-line", "High School", "Middle School", "Primary School", "Elementary School",
+        "Cross-Straits", "Computer", "computer", "Machine", "Sunjang",
+        "World AI ",
+      });
+      if(excludedEvent || containsAny(sgfRules,{"gives komi","Sunjang"}) ||
+         Global::isPrefix(sgfPlaceAndEvent,"AI ") || sgfBRank.find("&") != string::npos || sgfWRank.find("&") != string::npos) {
         if(verbosity >= 2)
           logger.write("Unable to handle rules in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-        reportSgfDone(false,"UnsupportedRules");
-        return;
+        return reportSgfDone(false,"UnsupportedRules");
       }
 
+      auto unrecognizedRules = [&]() {
+        return rejectSgf("GameRulesParsing",
+          "Unable to handle rules, need more cases in sgf " + fileName + ": " +
+          sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
+      };
       bool whiteWinsJigo = false;
       if(sgfRules == "Chinese" || sgfRules == "Korean" || sgfRules == "Japanese" || sgfRules == "NZ" || sgfRules == "AGA") {
         rules = Rules::parseRules(sgfRules);
       }
       else if(sgfRules == "Ing" || sgfRules == "Ing Goe") {
         rules = Rules::parseRules("Chinese");
-        if(rules.komi == 7.5) {
-          //Good!
-        }
-        // Ing rules with komi 8 are basically 7.5 with black wins draws
-        else if(rules.komi == 8) {
+        // Ing rules with komi 8 are basically 7.5 with black winning draws.
+        if(rules.komi == 8)
           rules.komi = 7.5;
-        }
-        else {
-          logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-          reportSgfDone(false,"GameRulesParsing");
-          return;
-        }
+        else if(rules.komi != 7.5)
+          return unrecognizedRules();
       }
       else if(Global::isPrefix(sgfRules,"Tang")) {
         rules = Rules::parseRules("Japanese");
@@ -1253,9 +934,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         bool mentionsJapan = sgfPlaceAndEvent.find("Japan") != string::npos;
         bool mentionsChina = sgfPlaceAndEvent.find("China") != string::npos || sgfPlaceAndEvent.find("Chinese") != string::npos;
         if((int)mentionsKorea + (int)mentionsJapan + (int)mentionsChina > 1) {
-          logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-          reportSgfDone(false,"GameRulesParsing");
-          return;
+          return unrecognizedRules();
         }
 
         if(
@@ -1323,26 +1002,20 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
           rules = Rules::parseRules("Chinese");
         }
         else {
-          logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-          reportSgfDone(false,"GameRulesParsing");
-          return;
+          return unrecognizedRules();
         }
 
         // If komi is unrecorded, just go ahead and use modern komi, maybe some results will differ but otherwise it's not too bad.
         if(sgfKomi != "") {
           //Also rejects NaN and huge values, for which the conversions to int below would be undefined.
           if(!Global::tryStringToFloat(sgfKomi,rules.komi) || !(rules.komi >= Rules::MIN_USER_KOMI && rules.komi <= Rules::MAX_USER_KOMI)) {
-            logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-            reportSgfDone(false,"GameRulesParsing");
-            return;
+            return unrecognizedRules();
           }
         }
 
         // gogod uses zi for chinese komi, we should check if there's any weirdness
         if(rules.scoringRule == Rules::SCORING_AREA && rules.komi >= 4) {
-          logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-          reportSgfDone(false,"GameRulesParsing");
-          return;
+          return unrecognizedRules();
         }
         if(rules.scoringRule == Rules::SCORING_AREA) {
           rules.komi *= 2;
@@ -1350,17 +1023,13 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
 
         if(whiteWinsJigo) {
           if(rules.komi != (int)rules.komi) {
-            logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-            reportSgfDone(false,"GameRulesParsing");
-            return;
+            return unrecognizedRules();
           }
           rules.komi += 0.5f;
         }
 
         if(!Rules::komiIsIntOrHalfInt(rules.komi)) {
-          logger.write("Unable to handle rules, need more cases in sgf " + fileName + ": " + sgfRules + "|" + sgfKomi + "|" + sgfPlace + "|" + sgfEvent);
-          reportSgfDone(false,"GameRulesParsing");
-          return;
+          return unrecognizedRules();
         }
       }
     }
@@ -1373,11 +1042,8 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         rules = Rules::parseRulesWithoutKomi("chinese",7.5);
       else if(sgfKomi == "8")
         rules = Rules::parseRulesWithoutKomi("ing",7.5);
-      else {
-        logger.write("Failed to get rules for sgf: " + fileName);
-        reportSgfDone(false,"GameBadRules");
-        return;
-      }
+      else
+        return rejectSgf("GameBadRules","Failed to get rules for sgf: " + fileName);
     }
     else {
       throw StringError("Unknown data source: " + whatDataSource);
@@ -1394,29 +1060,20 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       //with each other and with the searches (whose setPosition resolves to the same value from params).
       //Only main-phase positions are used below, where a game is cut off once it reaches a cleanup phase, so also
       //start in the main phase even if the sgf records that the game began in a cleanup phase.
-      const bool useBeganInEncorePhase = false;
-      sgf->setupInitialBoardAndHist(rules, board, nextPla, hist, historyModes, useBeganInEncorePhase);
+      sgf->setupInitialBoardAndHist(rules, board, nextPla, hist, historyModes, /*useBeganInEncorePhase=*/false);
     }
     catch(const StringError& e) {
-      logger.write("Bad initial setup in sgf " + fileName + " " + e.what());
-      reportSgfDone(false,"BadInitialSetup");
-      return;
+      return rejectSgf("BadInitialSetup","Bad initial setup in sgf " + fileName + " " + e.what());
     }
     const vector<Move>& sgfMoves = sgf->moves;
 
     if(sgfMoves.size() > boardArea * 1.5 + 40.0) {
-      logger.write("Too many moves in sgf " + fileName + ": " + Global::uint64ToString(sgfMoves.size()) + sizeStr);
-      reportSgfDone(false,"MovesTooManyMoves");
-      return;
+      return rejectSgf("MovesTooManyMoves",
+        "Too many moves in sgf " + fileName + ": " + Global::uint64ToString(sgfMoves.size()) + sizeStr);
     }
 
-    bool sgfGameEnded = false;
-    bool sgfGameEndedByTime = false;
-    bool sgfGameEndedByResign = false;
-    bool sgfGameEndedByScore = false;
-    bool sgfGameEndedByForfeit = false;
-    bool sgfGameEndedButRecordIncomplete = false;
-    bool sgfGameEndedByOther = false;
+    enum class Finish { Other, Resign, Time, Score, Incomplete };
+    Finish finish = Finish::Other;
     Player sgfGameWinner = C_EMPTY;
     double sgfGameWhiteFinalScore = 0.0;
 
@@ -1424,23 +1081,16 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       string s = Global::trim(Global::toLower(sgfResult));
       // Remove annotations for score in zi, we don't use the actual score so it doesn't matter if
       // it's inaccurate.
-      {
-        size_t found = s.find(" (zi)");
-        if (found != std::string::npos)
-          s.erase(found, 5);
-      }
-      {
-        size_t found = s.find(" {zi}");
-        if (found != std::string::npos)
-          s.erase(found, 5);
+      for(const char* annotation : {" (zi)", " {zi}"}) {
+        if(size_t found = s.find(annotation); found != string::npos)
+          s.erase(found,5);
       }
       // Remove annotations for ko connecting
       {
         size_t foundConnect = s.find("connect");
         if(foundConnect == string::npos)
           foundConnect = s.find("win");
-        size_t foundKo = s.find("ko");
-        if(foundConnect != string::npos && foundKo != string::npos) {
+        if(size_t foundKo = s.find("ko"); foundConnect != string::npos && foundKo != string::npos) {
           size_t foundL = s.find_last_of('(',foundConnect);
           if(foundL == string::npos)
             foundL = s.find_last_of('{',foundConnect);
@@ -1458,147 +1108,44 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       if(s.find("time penalty") != string::npos)
         rulesDisableValueTraining = true;
 
-      if(s == "b+r" || s == "black+r" || s == "b+resign") {
-        sgfGameEnded = true;
-        sgfGameEndedByResign = true;
-        sgfGameWinner = P_BLACK;
-      }
-      else if(s == "w+r" || s == "white+r" || s == "w+resign") {
-        sgfGameEnded = true;
-        sgfGameEndedByResign = true;
-        sgfGameWinner = P_WHITE;
-      }
-      else if(s == "b+t" || s == "black+t" || s == "b+time") {
-        sgfGameEnded = true;
-        sgfGameEndedByTime = true;
-        sgfGameWinner = P_BLACK;
-      }
-      else if(s == "w+t" || s == "white+t" || s == "w+time") {
-        sgfGameEnded = true;
-        sgfGameEndedByTime = true;
-        sgfGameWinner = P_WHITE;
-      }
-      else if(s == "b+f" || s == "black+f" || s == "b+forfeit") {
-        sgfGameEnded = true;
-        sgfGameEndedByForfeit = true;
-        sgfGameWinner = P_BLACK;
-      }
-      else if(s == "w+f" || s == "white+f" || s == "w+forfeit") {
-        sgfGameEnded = true;
-        sgfGameEndedByForfeit = true;
-        sgfGameWinner = P_WHITE;
-      }
-      else if(s == "void") {
-        sgfGameEnded = true;
-        sgfGameEndedByOther = true;
-      }
-      else if(s == "?") {
-        sgfGameEnded = true;
-        sgfGameEndedByOther = true;
-      }
-      else if(s == "draw" || s == "0" || s == "jigo") {
-        sgfGameEnded = true;
-        sgfGameEndedByScore = true;
-        sgfGameWinner = C_EMPTY;
-        sgfGameWhiteFinalScore = 0.0;
-      }
-      else if(
-        (Global::isPrefix(s,"b+")
-         && Global::tryStringToDouble(Global::chopPrefix(s,"b+"), sgfGameWhiteFinalScore))
-        ||
-        (Global::isPrefix(s,"black+")
-         && Global::tryStringToDouble(Global::chopPrefix(s,"black+"), sgfGameWhiteFinalScore))
-      ) {
-        if(
-          std::isfinite(sgfGameWhiteFinalScore)
-          && std::abs(sgfGameWhiteFinalScore) < boardArea
-        ) {
-          sgfGameEnded = true;
-          sgfGameEndedByScore = true;
-          sgfGameWinner = P_BLACK;
+      const bool black = Global::isPrefix(s,"b+") || Global::isPrefix(s,"black+");
+      const bool white = Global::isPrefix(s,"w+") || Global::isPrefix(s,"white+");
+      const bool shortName = (black || white) && s[1] == '+';
+      const string suffix = (black || white) ? s.substr(s.find('+')+1) : "";
+      sgfGameWinner = black ? P_BLACK : white ? P_WHITE : C_EMPTY;
+
+      auto invalidScore = [&]() {
+        logger.write("Game ended with invalid score " + fileName + " result " + sgfResult + sizeStr);
+        reportSgfDone(false,"ResultInvalidScore");
+      };
+      // Preserve the original SGF spellings: long result names require b+ or w+.
+      if(suffix == "r" || (shortName && suffix == "resign"))
+        finish = Finish::Resign;
+      else if(suffix == "t" || (shortName && suffix == "time"))
+        finish = Finish::Time;
+      else if(suffix == "f" || (shortName && suffix == "forfeit") || s == "void" || s == "?")
+        finish = Finish::Other;
+      else if(s == "draw" || s == "0" || s == "jigo")
+        finish = Finish::Score;
+      else if((black || white) && Global::tryStringToDouble(suffix,sgfGameWhiteFinalScore)) {
+        if(!std::isfinite(sgfGameWhiteFinalScore) || std::abs(sgfGameWhiteFinalScore) >= boardArea)
+          return invalidScore();
+        finish = Finish::Score;
+        if(black)
           sgfGameWhiteFinalScore *= -1;
-          if(sgfGameWhiteFinalScore == 0.0)
-            sgfGameWinner = C_EMPTY;
-        }
-        else {
-          logger.write("Game ended with invalid score " + fileName + " result " + sgfResult + sizeStr);
-          reportSgfDone(false,"ResultInvalidScore");
-          return;
-        }
-      }
-      else if(
-        (Global::isPrefix(s,"w+")
-         && Global::tryStringToDouble(Global::chopPrefix(s,"w+"), sgfGameWhiteFinalScore))
-        ||
-        (Global::isPrefix(s,"white+")
-         && Global::tryStringToDouble(Global::chopPrefix(s,"white+"), sgfGameWhiteFinalScore))
-      ) {
-        if(
-          std::isfinite(sgfGameWhiteFinalScore)
-          && std::abs(sgfGameWhiteFinalScore) < boardArea
-        ) {
-          sgfGameEnded = true;
-          sgfGameEndedByScore = true;
-          sgfGameWinner = P_WHITE;
-          sgfGameWhiteFinalScore *= 1;
-          if(sgfGameWhiteFinalScore == 0.0)
-            sgfGameWinner = C_EMPTY;
-        }
-        else {
-          logger.write("Game ended with invalid score " + fileName + " result " + sgfResult + sizeStr);
-          reportSgfDone(false,"ResultInvalidScore");
-          return;
-        }
-      }
-      else if(
-        (
-          s.find("oves beyond") != string::npos ||
-          s.find("oves after") != string::npos ||
-          s.find("urther moves") != string::npos
-        )
-        && (
-          s.find("not known") != string::npos ||
-          s.find("not recorded") != string::npos ||
-          s.find("not given") != string::npos ||
-          s.find("no further") != string::npos ||
-          s.find("omitted") != string::npos
-        )
-      ) {
-        if(Global::isPrefix(s,"b+") || Global::isPrefix(s,"black+")) {
-          sgfGameEnded = true;
-          sgfGameEndedButRecordIncomplete = true;
-          sgfGameWinner = P_BLACK;
-        }
-        else if(Global::isPrefix(s,"w+") || Global::isPrefix(s,"white+")) {
-          sgfGameEnded = true;
-          sgfGameEndedButRecordIncomplete = true;
-          sgfGameWinner = P_WHITE;
-        }
-        else if(Global::isPrefix(s,"draw") || Global::isPrefix(s,"jigo")) {
-          sgfGameEnded = true;
-          sgfGameEndedButRecordIncomplete = true;
+        if(sgfGameWhiteFinalScore == 0.0)
           sgfGameWinner = C_EMPTY;
-        }
-        else {
-          logger.write("Game ended with invalid score " + fileName + " result " + sgfResult + sizeStr);
-          reportSgfDone(false,"ResultInvalidScore");
-          return;
-        }
-      }
-      else if(s == "b+") {
-        sgfGameEnded = true;
-        sgfGameEndedButRecordIncomplete = true;
-        sgfGameWinner = P_BLACK;
-      }
-      else if(s == "w+") {
-        sgfGameEnded = true;
-        sgfGameEndedButRecordIncomplete = true;
-        sgfGameWinner = P_WHITE;
       }
       else {
-        logger.write("Game ended with unknown result " + fileName + " result " + sgfResult);
-        reportSgfDone(false,"ResultUnknown");
-        return;
+        const bool incomplete = containsAny(s,{"oves beyond","oves after","urther moves"})
+          && containsAny(s,{"not known","not recorded","not given","no further","omitted"});
+        if(incomplete || s == "b+" || s == "w+") {
+          if(!black && !white && !Global::isPrefix(s,"draw") && !Global::isPrefix(s,"jigo"))
+            return invalidScore();
+          finish = Finish::Incomplete;
+        }
+        else
+          return rejectSgf("ResultUnknown","Game ended with unknown result " + fileName + " result " + sgfResult);
       }
     }
 
@@ -1623,57 +1170,35 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         overrideNumHandicapStones = sgfHandicapParsed;
 
       if(sgfTM != "" && sgfOT != "") {
-        if(sgfOT.find(" byo-yomi") != std::string::npos) {
-          tcIsByoYomi = true;
+        tcIsByoYomi = sgfOT.find(" byo-yomi") != string::npos;
+        tcIsFischer = !tcIsByoYomi && sgfOT.find(" fischer") != string::npos;
+        tcIsSimple = !tcIsByoYomi && !tcIsFischer && sgfOT.find(" simple") != string::npos;
+        tcIsCanadian = !tcIsByoYomi && !tcIsFischer && !tcIsSimple &&
+          (sgfOT.find(" canadian") != string::npos || sgfOT.find(" Canadian") != string::npos);
+        if(tcIsByoYomi || tcIsFischer || tcIsSimple || tcIsCanadian) {
           mainTimeSeconds = Global::stringToDouble(sgfTM);
-          vector<string> pieces = Global::split(Global::split(sgfOT,' ')[0],'x');
-          if(pieces.size() != 2)
-            throw StringError("Could not parse OT: " + sgfOT);
-          byoYomiPeriods = Global::stringToInt(pieces[0]);
-          periodTimeSeconds = Global::stringToDouble(pieces[1]);
-          if(byoYomiPeriods <= 0 || byoYomiPeriods > 1000 || !std::isfinite(periodTimeSeconds) || periodTimeSeconds <= 0 || periodTimeSeconds > 100000000) {
-            logger.write("Could not parse OT: " + sgfOT);
-            reportSgfDone(false,"BadTimeControl");
-            return;
+          const string field = Global::split(sgfOT,' ').at(0);
+          int count = 1;
+          if(tcIsByoYomi || tcIsCanadian) {
+            const vector<string> pieces = Global::split(field,tcIsByoYomi ? 'x' : '/');
+            if(pieces.size() != 2)
+              throw StringError("Could not parse OT: " + sgfOT);
+            count = Global::stringToInt(pieces[0]);
+            if(tcIsByoYomi)
+              byoYomiPeriods = count;
+            else
+              canadianMoves = count;
+            periodTimeSeconds = Global::stringToDouble(pieces[1]);
           }
-        }
-        else if(sgfOT.find(" fischer") != std::string::npos) {
-          tcIsFischer = true;
-          mainTimeSeconds = Global::stringToDouble(sgfTM);
-          vector<string> pieces = Global::split(sgfOT,' ');
-          periodTimeSeconds = Global::stringToDouble(pieces[0]);
-          if(!std::isfinite(periodTimeSeconds) || periodTimeSeconds <= 0 || periodTimeSeconds > 100000000) {
-            logger.write("Could not parse OT: " + sgfOT);
-            reportSgfDone(false,"BadTimeControl");
-            return;
+          else
+            periodTimeSeconds = Global::stringToDouble(field);
+          if(count <= 0 || count > 1000 || !std::isfinite(periodTimeSeconds) ||
+             periodTimeSeconds <= 0 || periodTimeSeconds > 100000000) {
+            return rejectSgf("BadTimeControl","Could not parse OT: " + sgfOT);
           }
-        }
-        else if(sgfOT.find(" simple") != std::string::npos) {
-          tcIsSimple = true;
-          mainTimeSeconds = Global::stringToDouble(sgfTM);
-          vector<string> pieces = Global::split(sgfOT,' ');
-          periodTimeSeconds = Global::stringToDouble(pieces[0]);
-          if(!std::isfinite(periodTimeSeconds) || periodTimeSeconds <= 0 || periodTimeSeconds > 100000000) {
-            logger.write("Could not parse OT: " + sgfOT);
-            reportSgfDone(false,"BadTimeControl");
-            return;
-          }
-        }
-        else if(sgfOT.find(" canadian") != std::string::npos || sgfOT.find(" Canadian") != std::string::npos) {
-          tcIsCanadian = true;
-          mainTimeSeconds = Global::stringToDouble(sgfTM);
-          vector<string> pieces = Global::split(Global::split(sgfOT,' ')[0],'/');
-          if(pieces.size() != 2)
-            throw StringError("Could not parse OT: " + sgfOT);
-          canadianMoves = Global::stringToInt(pieces[0]);
-          periodTimeSeconds = Global::stringToDouble(pieces[1]);
-          if(canadianMoves <= 0 || canadianMoves > 1000 || !std::isfinite(periodTimeSeconds) || periodTimeSeconds <= 0 || periodTimeSeconds > 100000000) {
-            logger.write("Could not parse OT: " + sgfOT);
-            reportSgfDone(false,"BadTimeControl");
-            return;
-          }
-          // Switch it to permove time to make it more comparable
-          periodTimeSeconds = periodTimeSeconds / canadianMoves;
+          // Compare Canadian periods using their per-move time.
+          if(tcIsCanadian)
+            periodTimeSeconds /= canadianMoves;
         }
         if(!std::isfinite(mainTimeSeconds) || mainTimeSeconds < 0 || mainTimeSeconds > 1000000000)
           throw StringError("Could not parse TM: " + sgfTM);
@@ -1691,17 +1216,8 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         tcIsNone = true;
       }
 
-      if(whatDataSource == "ogs") {
-        gameDate = SimpleDate(sgfDate);
-        sgfSource = SGFMetadata::SOURCE_OGS;
-      }
-      else if(whatDataSource == "kgs") {
-        gameDate = SimpleDate(sgfDate);
-        sgfSource = SGFMetadata::SOURCE_KGS;
-      }
-      else {
-        ASSERT_UNREACHABLE;
-      }
+      gameDate = SimpleDate(sgfDate);
+      sgfSource = whatDataSource == "ogs" ? SGFMetadata::SOURCE_OGS : SGFMetadata::SOURCE_KGS;
     }
     else if(whatDataSource == "fox") {
       assumeMultipleStartingBlackMovesAreHandicap = false;
@@ -1713,11 +1229,8 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         mainTimeSeconds = Global::stringToDouble(sgfTM);
         byoYomiPeriods = Global::stringToInt(sgfTC);
         periodTimeSeconds = Global::stringToDouble(sgfTT);
-        if(byoYomiPeriods <= 0 || byoYomiPeriods > 1000 || !std::isfinite(periodTimeSeconds) || periodTimeSeconds <= 0 || periodTimeSeconds > 100000000) {
-          logger.write("Could not parse time control: " + sgfTM + " " + sgfTC + " " + sgfTT);
-          reportSgfDone(false,"BadTimeControl");
-          return;
-        }
+        if(byoYomiPeriods <= 0 || byoYomiPeriods > 1000 || !std::isfinite(periodTimeSeconds) || periodTimeSeconds <= 0 || periodTimeSeconds > 100000000)
+          return rejectSgf("BadTimeControl","Could not parse time control: " + sgfTM + " " + sgfTC + " " + sgfTT);
       }
       else if(sgfTM != "") {
         tcIsAbsolute = true;
@@ -1769,11 +1282,8 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
           sgfDateToParse = sgfDate.substr(startIdx,4) + "-01-01";
         }
       }
-      else {
-        logger.write("Unable to handle date" + fileName + ": " + sgfDate);
-        reportSgfDone(false,"GameDateParsing");
-        return;
-      }
+      else
+        return rejectSgf("GameDateParsing","Unable to handle date" + fileName + ": " + sgfDate);
 
       if(Global::isSuffix(sgfDateToParse,"-00-00"))
         sgfDateToParse = Global::chopSuffix(sgfDateToParse,"-00-00") + "-01-01";
@@ -1784,9 +1294,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         gameDate = SimpleDate(sgfDateToParse);
       }
       catch(const StringError& e) {
-        logger.write("Failed to get date for sgf: " + fileName + " " + e.what());
-        reportSgfDone(false,"GameBadDate");
-        return;
+        return rejectSgf("GameBadDate","Failed to get date for sgf: " + fileName + " " + e.what());
       }
       sgfSource = SGFMetadata::SOURCE_GOGOD;
     }
@@ -1809,7 +1317,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       float k;
       if(Global::tryStringToFloat(sgfKomi,k) && k != kgsEntry.komi)
         throw StringError("Komi doesn't match csv for " + fileName);
-      if(sgfGameEndedByScore && sgfGameWhiteFinalScore != kgsEntry.result)
+      if(finish == Finish::Score && sgfGameWhiteFinalScore != kgsEntry.result)
         throw StringError("Score doesn't match csv for " + fileName);
     }
 
@@ -1819,9 +1327,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       parseSGFRank(sgfWRank, sgfMeta.inverseWRank, sgfMeta.wIsUnranked, sgfMeta.wRankIsUnknown, whatDataSource);
     }
     catch(const std::exception& e) {
-      logger.write("Failed to get rules for sgf: " + fileName + " " + e.what());
-      reportSgfDone(false,"GameBadRankParse");
-      return;
+      return rejectSgf("GameBadRankParse","Failed to get rules for sgf: " + fileName + " " + e.what());
     }
     sgfMeta.bIsHuman = !isBotB;
     sgfMeta.wIsHuman = !isBotW;
@@ -1866,8 +1372,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
           Global::intToString(skipEarlyPassesTurns) + "-" + Global::intToString(disallowEarlyPassesTurns)
           + " in " + fileName + sizeStr
         );
-        reportSgfDone(false,"MovesSemiEarlyPass");
-        return;
+        return reportSgfDone(false,"MovesSemiEarlyPass");
       }
     }
 
@@ -1881,8 +1386,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     if(startGameAt >= sgfMoves.size()) {
       if(verbosity >= 2)
         logger.write("Game too short overlaps with start in " + fileName + " turns " + Global::uint64ToString(sgfMoves.size()) + sizeStr);
-      reportSgfDone(false,"MovesTooShortOverlaps");
-      return;
+      return reportSgfDone(false,"MovesTooShortOverlaps");
     }
 
     // Fastforward through initial bit before we start
@@ -1890,19 +1394,13 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       Move move = sgfMoves[m];
 
       // Quit out if according to our rules, we already finished the game, or we're somehow in a cleanup phase
-      if(hist.isGameFinished || hist.encorePhase > 0) {
-        logger.write("Game unexpectedly ended near start in " + fileName + sizeStr);
-        reportSgfDone(false,"MovesUnexpectedGameEndNearStart");
-        return;
+      if(hist.isGameFinished || hist.encorePhase > 0)
+        return rejectSgf("MovesUnexpectedGameEndNearStart","Game unexpectedly ended near start in " + fileName + sizeStr);
+      if(!hist.isLegal(board,move.loc,move.pla)) {
+        return rejectSgf("MovesIllegalMoveNearStart",
+          "Illegal move near start in " + fileName + " move " + Location::toString(move.loc, board.x_size, board.y_size) + sizeStr);
       }
-      bool suc = hist.isLegal(board,move.loc,move.pla);
-      if(!suc) {
-        logger.write("Illegal move near start in " + fileName + " move " + Location::toString(move.loc, board.x_size, board.y_size) + sizeStr);
-        reportSgfDone(false,"MovesIllegalMoveNearStart");
-        return;
-      }
-      bool preventEncore = false;
-      hist.makeBoardMoveAssumeLegal(board,move.loc,move.pla,NULL,preventEncore);
+      hist.makeBoardMoveAssumeLegal(board,move.loc,move.pla,NULL,/*preventEncore=*/false);
     }
 
     // Use the actual first player of the game.
@@ -1956,18 +1454,14 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
 
       // Bad data checks
       if(move.pla != nextPla && m > 0) {
-        logger.write("Bad SGF " + fileName + " due to non-alternating players on turn " + Global::intToString(m));
-        reportSgfDone(false,"MovesNonAlternating");
-        return;
+        return rejectSgf("MovesNonAlternating",
+          "Bad SGF " + fileName + " due to non-alternating players on turn " + Global::intToString(m));
       }
-      bool suc = hist.isLegal(board,move.loc,move.pla);
-      if(!suc) {
-        logger.write("Illegal move in " + fileName + " turn " + Global::intToString(m) + " move " + Location::toString(move.loc, board.x_size, board.y_size));
-        reportSgfDone(false,"MovesIllegal");
-        return;
+      if(!hist.isLegal(board,move.loc,move.pla)) {
+        return rejectSgf("MovesIllegal",
+          "Illegal move in " + fileName + " turn " + Global::intToString(m) + " move " + Location::toString(move.loc, board.x_size, board.y_size));
       }
-      bool preventEncore = false;
-      hist.makeBoardMoveAssumeLegal(board,move.loc,move.pla,NULL,preventEncore);
+      hist.makeBoardMoveAssumeLegal(board,move.loc,move.pla,NULL,/*preventEncore=*/false);
       nextPla = getOpp(move.pla);
     }
 
@@ -1989,8 +1483,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     if(policyTargets.size() < minGameLenToWrite) {
       if(verbosity >= 2)
         logger.write("Game too short in " + fileName + " turns " + Global::uint64ToString(policyTargets.size()) + sizeStr);
-      reportSgfDone(false,"MovesTooShort");
-      return;
+      return reportSgfDone(false,"MovesTooShort");
     }
 
     int endIdxFromSgf = (int)policyTargets.size();
@@ -2009,7 +1502,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
 
     // If this was a scored position, fill out the remaining turns with KataGo making moves, just to clean
     // up the position and carry out encore for JP-style rules.
-    if(sgfGameEndedByScore && !rulesDisableValueTraining) {
+    if(finish == Finish::Score && !rulesDisableValueTraining) {
       Search* search = threadSearchers[threadIdx];
 
       // Before we have KataGo play anything, require KataGo to agree that the game ended in a position
@@ -2068,8 +1561,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
           moves.push_back(moveLoc);
           policyTargets.emplace_back();
           // With -max-visits 1 the root has no children and the move above came from the raw policy, so use that as the target too.
-          const bool allowDirectPolicyMoves = true;
-          Play::extractPolicyTarget(policyTargets.back(),search,search->rootNode,locsBuf,playSelectionValuesBuf,allowDirectPolicyMoves);
+          Play::extractPolicyTarget(policyTargets.back(),search,search->rootNode,locsBuf,playSelectionValuesBuf,/*allowDirectPolicyMoves=*/true);
 
           // KataGo cleanup moves get weighted a tiny bit, so we can preserve the instinct to cleanup
           // in the right way for strict rules as according to KataGo's cleanup instincts.
@@ -2078,8 +1570,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
           bool suc = hist.isLegal(board,moveLoc,nextPla);
           testAssert(suc);
 
-          bool preventEncore = false;
-          hist.makeBoardMoveAssumeLegal(board,moveLoc,nextPla,NULL,preventEncore);
+          hist.makeBoardMoveAssumeLegal(board,moveLoc,nextPla,NULL,/*preventEncore=*/false);
           nextPla = getOpp(nextPla);
 
           boards.push_back(board);
@@ -2113,19 +1604,16 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
             getNNEval(board,hist,nextPla,drawEquivalentWinsForWhite,playoutDoublingAdvantagePla,playoutDoublingAdvantage,maxHistory,nnEval,buf);
             int ownershipDisagreeCount = 0;
             int unscoredCount = 0;
-            for(int y = 0; y<board.y_size; y++) {
-              for(int x = 0; x<board.x_size; x++) {
-                int pos = NNPos::xyToPos(x,y,nnEval->getNNXLen());
-                Loc loc = Location::getLoc(x,y,board.x_size);
-                if(buf.result->whiteOwnerMap[pos] > 0.90 && finalOwnership[loc] != P_WHITE)
-                  ownershipDisagreeCount += 1;
-                else if(buf.result->whiteOwnerMap[pos] < -0.90 && finalOwnership[loc] != P_BLACK)
-                  ownershipDisagreeCount += 1;
+            Location::forEachPoint(board.x_size,board.y_size,[&](int x, int y, Loc loc) {
+              int pos = NNPos::xyToPos(x,y,nnEval->getNNXLen());
+              if(buf.result->whiteOwnerMap[pos] > 0.90 && finalOwnership[loc] != P_WHITE)
+                ownershipDisagreeCount += 1;
+              else if(buf.result->whiteOwnerMap[pos] < -0.90 && finalOwnership[loc] != P_BLACK)
+                ownershipDisagreeCount += 1;
 
-                if(finalOwnership[loc] == C_EMPTY)
-                  unscoredCount += 1;
-              }
-            }
+              if(finalOwnership[loc] == C_EMPTY)
+                unscoredCount += 1;
+            });
 
             const double maxFractionOfBoardUnscored = 0.01 + 5.0 / boardArea;
             const double maxFractionOfBoardDisagree = 0.01 + 5.0 / boardArea;
@@ -2192,7 +1680,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         }
       }
     }
-    else if((sgfGameEndedByResign || sgfGameEndedByTime) && !rulesDisableValueTraining) {
+    else if((finish == Finish::Resign || finish == Finish::Time) && !rulesDisableValueTraining) {
       const double whiteFinalWinProb = std::max(whiteValueTargets[whiteValueTargets.size()-1].win, 0.0f);
       const double whiteFinalLossProb = std::max(whiteValueTargets[whiteValueTargets.size()-1].loss, 0.0f);
       if(sgfGameWinner == P_WHITE) {
@@ -2234,7 +1722,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       }
       // For games ending by time, treat them similarly to resigns except use a lower and sharper weighting for outcome.
       // Square so that we require the winrate to have been more clear to accept such a loss, and further downeight by constant factor.
-      if(sgfGameEndedByTime) {
+      if(finish == Finish::Time) {
         valueTargetWeight = 0.5f * valueTargetWeight * valueTargetWeight;
         usageStr += "EndedByTime";
       }
@@ -2242,7 +1730,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
         usageStr += "EndedByResign";
       }
     }
-    else if(sgfGameEndedButRecordIncomplete && !rulesDisableValueTraining) {
+    else if(finish == Finish::Incomplete && !rulesDisableValueTraining) {
       const double whiteFinalWinProb = std::max(whiteValueTargets[whiteValueTargets.size()-1].win, 0.0f);
       const double whiteFinalLossProb = std::max(whiteValueTargets[whiteValueTargets.size()-1].loss, 0.0f);
       if(sgfGameWinner == P_WHITE) {
@@ -2286,9 +1774,6 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
       valueTargetWeight = 0.0f;
       hasOwnershipTargets = false;
       usageStr += "NoValueOtherResult";
-      (void)sgfGameEnded;
-      (void)sgfGameEndedByForfeit;
-      (void)sgfGameEndedByOther;
     }
 
     // Everything in gogod is sketchy for value learning, due to the uneven mix of data
@@ -2395,23 +1880,7 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
 
     {
       std::lock_guard<std::mutex> lock(statsLock);
-      if(shouldTrainB)
-        acceptedGameCountByUsername[sgfBUsername] += 1;
-      if(shouldTrainW)
-        acceptedGameCountByUsername[sgfWUsername] += 1;
-      if(shouldTrainB)
-        acceptedGameCountByRank[sgfBRank] += 1;
-      if(shouldTrainW)
-        acceptedGameCountByRank[sgfWRank] += 1;
-      acceptedGameCountByBSize[bSizeStr] += 1;
-      acceptedGameCountByRules[sgfRules] += 1;
-      acceptedGameCountByKomi[sgfKomi] += 1;
-      acceptedGameCountByHandicap[sgfHandicap] += 1;
-      acceptedGameCountByResult[sgfResult] += 1;
-      acceptedGameCountByTimeControl[sgfTimeControl] += 1;
-      acceptedGameCountByIsRated[sgfGameRatednessIsUnknown ? "unknown" : sgfGameIsRated ? "true" : "false"] += 1;
-      acceptedGameCountByEvent[sgfEvent] += 1;
-      acceptedGameCountByPlace[sgfPlace] += 1;
+      countGame(accepted,shouldTrainB,shouldTrainW);
       acceptedGameCountByUsage[usageStr] += 1;
       acceptedGameCountByYear[Global::intToString(gameDate.year)] += 1;
     }
@@ -2426,14 +1895,11 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     std::function<void(int,size_t)>(processSgf)
   );
 
-  auto saveDataBufferJob = [&](int threadIdx, size_t bufferToSaveIdx) {
-    (void)threadIdx;
+  auto saveDataBufferJob = [&](int /*threadIdx*/, size_t bufferToSaveIdx) {
     Rand& rand = *threadRands[bufferToSaveIdx];
-    TrainingWriteBuffers* dataBuffer = threadDataBuffers[bufferToSaveIdx];
-    if(dataBuffer->curRows > 0)
+    if(TrainingWriteBuffers* dataBuffer = threadDataBuffers[bufferToSaveIdx]; dataBuffer->curRows > 0)
       saveDataBuffer(dataBuffer,rand);
   };
-
 
   Parallel::iterRange(
     std::min(8,numWorkerThreads),
@@ -2471,30 +1937,23 @@ int MainCmds::writetrainingdata(const vector<string>& args) {
     }
     logger.write("===================================================");
   };
-  printGameCountsMap(gameCountByUsername,"username",true,&acceptedGameCountByUsername);
-  printGameCountsMap(acceptedGameCountByUsername,"username (accepted)",true,NULL);
-  printGameCountsMap(gameCountByRank,"rank",false,&acceptedGameCountByRank);
-  printGameCountsMap(acceptedGameCountByRank,"rank (accepted)",false,NULL);
-  printGameCountsMap(gameCountByBSize,"bSize",true,&acceptedGameCountByBSize);
-  printGameCountsMap(acceptedGameCountByBSize,"bSize (accepted)",true,NULL);
-  printGameCountsMap(gameCountByTimeControl,"time control",false,&acceptedGameCountByTimeControl);
-  printGameCountsMap(acceptedGameCountByTimeControl,"time control (accepted)",false,NULL);
-  printGameCountsMap(gameCountByRules,"rules",false,&acceptedGameCountByRules);
-  printGameCountsMap(acceptedGameCountByRules,"rules (accepted)",false,NULL);
-  printGameCountsMap(gameCountByKomi,"komi",false,&acceptedGameCountByKomi);
-  printGameCountsMap(acceptedGameCountByKomi,"komi (accepted)",false,NULL);
-  printGameCountsMap(gameCountByHandicap,"handicap",false,&acceptedGameCountByHandicap);
-  printGameCountsMap(acceptedGameCountByHandicap,"handicap (accepted)",false,NULL);
-  printGameCountsMap(gameCountByResult,"result",false,&acceptedGameCountByResult);
-  printGameCountsMap(acceptedGameCountByResult,"result (accepted)",false,NULL);
-  printGameCountsMap(gameCountByEvent,"event",false,&acceptedGameCountByEvent);
-  printGameCountsMap(acceptedGameCountByEvent,"event (accepted)",false,NULL);
+  auto printBoth = [&](Counts GameCounts::*field, const string& label, bool sortByCount) {
+    printGameCountsMap(seen.*field,label,sortByCount,&(accepted.*field));
+    printGameCountsMap(accepted.*field,label+" (accepted)",sortByCount,nullptr);
+  };
+  printBoth(&GameCounts::username,"username",true);
+  printBoth(&GameCounts::rank,"rank",false);
+  printBoth(&GameCounts::bSize,"bSize",true);
+  printBoth(&GameCounts::timeControl,"time control",false);
+  printBoth(&GameCounts::rules,"rules",false);
+  printBoth(&GameCounts::komi,"komi",false);
+  printBoth(&GameCounts::handicap,"handicap",false);
+  printBoth(&GameCounts::result,"result",false);
+  printBoth(&GameCounts::event,"event",false);
   if(whatDataSource != "ogs") {
-    printGameCountsMap(gameCountByPlace,"place",false,&acceptedGameCountByPlace);
-    printGameCountsMap(acceptedGameCountByPlace,"place (accepted)",false,NULL);
+    printBoth(&GameCounts::place,"place",false);
   }
-  printGameCountsMap(gameCountByIsRated,"isRated",false,&acceptedGameCountByIsRated);
-  printGameCountsMap(acceptedGameCountByIsRated,"isRated (accepted)",false,NULL);
+  printBoth(&GameCounts::isRated,"isRated",false);
   printGameCountsMap(acceptedGameCountByUsage,"usage (accepted)",false,NULL);
   printGameCountsMap(acceptedGameCountByYear,"year (accepted)",false,NULL);
   printGameCountsMap(doneGameCountByReason,"done",false,NULL);

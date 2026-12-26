@@ -84,8 +84,7 @@ int ConsoleStreamBufWindows::sync()
       DWORD sizeToWrite = (DWORD)std::min((size_t)0xFFFFFFFFU,toWrite.size());
 
       DWORD writtenSize;
-      bool success = WriteConsoleW(handle, toWrite.c_str(), sizeToWrite, &writtenSize, NULL);
-      if(!success)
+      if(!WriteConsoleW(handle, toWrite.c_str(), sizeToWrite, &writtenSize, NULL))
         break;
 
       if((size_t)writtenSize >= toWrite.size())
@@ -100,8 +99,7 @@ int ConsoleStreamBufWindows::sync()
       DWORD sizeToWrite = (DWORD)std::min((size_t)0xFFFFFFFFU,buf.size());
 
       DWORD writtenSize;
-      bool success = WriteFile(handle, buf.c_str(), sizeToWrite, &writtenSize, NULL);
-      if(!success)
+      if(!WriteFile(handle, buf.c_str(), sizeToWrite, &writtenSize, NULL))
         break;
 
       if((size_t)writtenSize >= buf.size())

@@ -5,6 +5,9 @@
 #include "../dataio/loadmodel.h"
 #include "../neuralnet/desc.h"
 #include "../neuralnet/nneval.h"
+#ifdef USE_OPENCL_BACKEND
+#include "../neuralnet/opencltuner.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -38,6 +41,22 @@ void Tests::runCollectFilesTests() {
 }
 
 void Tests::runLoadModelTests() {
+  {
+    // Check both move operations, including fields once missing from the
+    // hand-written descriptor moves. No model file or backend is required.
+    GlobalPoolingResidualBlockDesc block;
+    testAssert(block.modelVersion == -1);
+    block.modelVersion = 16;
+    block.gpoolConv.weights = {0.25f,0.75f};
+    GlobalPoolingResidualBlockDesc moved(std::move(block));
+    testAssert(moved.modelVersion == 16);
+    GlobalPoolingResidualBlockDesc dest;
+    dest = std::move(moved);
+    testAssert(dest.modelVersion == 16);
+    testAssert(dest.gpoolConv.weights.size() == 2 && dest.gpoolConv.weights[1] == 0.75f);
+    testAssert(NestedBottleneckResidualBlockDesc().numBlocks == 0);
+    testAssert(PolicyHeadDesc().policyOutChannels == 0);
+  }
   bool logToStdoutDefault = true;
   bool logToStderrDefault = false;
   bool logTimeDefault = false;
@@ -131,7 +150,7 @@ void Tests::runLoadModelTests() {
     testAssert(modelTime > 0);
     testAssert(modelName == "def");
     testAssert(modelDir == "tests/models/findLatestModelTest4/def" || modelDir == "tests\\models\\findLatestModelTest4\\def");
-    testAssert(modelFile == "tests/models/findLatestModelTest4/def/model.bin.gz" || "tests\\models\\findLatestModelTest4\\def\\model.bin.gz");
+    testAssert(modelFile == "tests/models/findLatestModelTest4/def/model.bin.gz" || modelFile == "tests\\models\\findLatestModelTest4\\def\\model.bin.gz");
     testAssert(FileUtils::weaklyCanonical(modelDir) != FileUtils::weaklyCanonical(modelsDir));
     testAssert(Global::isPrefix(FileUtils::weaklyCanonical(modelDir), FileUtils::weaklyCanonical(modelsDir)));
   }
@@ -329,3 +348,38 @@ void Tests::runNNCacheTableTests() {
   }
   cout << "Done" << endl;
 }
+
+#ifdef USE_OPENCL_BACKEND
+void Tests::runOpenCLTuneParamsTests() {
+  OpenCLTuneParams params;
+  testAssert(params.isValid());
+  testAssert(params == OpenCLTuneParams());
+  params.canUseFP16Storage = true;
+  testAssert(!(params == OpenCLTuneParams()));
+
+  // Positive inputs can still produce an invalid zero work-group divisor.
+  auto direct = params.xGemmDirect;
+  direct.MDIMAD = 4;
+  testAssert(!direct.isValid());
+  auto gemm = params.xGemm;
+  gemm.NDIMB = 4;
+  testAssert(!gemm.isValid());
+
+  auto conv = params.conv3x3;
+  conv.untransLocalSize0 = 65536;
+  conv.untransLocalSize1 = 65536;
+  testAssert(!conv.isValid());
+  auto pool = params.gPool;
+  pool.XYSTRIDE = 65536;
+  pool.CHANNELSTRIDE = 65536;
+  testAssert(!pool.isValid());
+
+  auto loaded = params.hGemmWmmaNCHW;
+  loaded.PAD_ELTS_PER_THREAD = 4;
+  auto copy = params.hGemmWmmaNCHW;
+  copy.fillFromDesc("test",loaded.desc());
+  testAssert(loaded.desc() == copy.desc());
+  testAssert(copy.compileOptions().find("-DELTS_PER_THREAD=4") != string::npos);
+  testAssert(copy.padCompileOptions() == loaded.padCompileOptions());
+}
+#endif

@@ -47,7 +47,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
   int printMaxDepth;
   bool rawNN;
   string dumpNpzInputTo;
-  try {
+  {
     KataGoCommandLine cmd("Run a search on a position from an sgf file, for debugging.");
     cmd.addConfigFileArg("","gtp_example.cfg");
     cmd.addModelFileArg();
@@ -55,98 +55,54 @@ int MainCmds::evalsgf(const vector<string>& args) {
 
     TCLAP::UnlabeledValueArg<string> sgfFileArg("","Sgf file to analyze",true,string(),"FILE");
     TCLAP::ValueArg<int> moveNumArg("m","move-num","Sgf move num to analyze",true,0,"MOVENUM");
-    TCLAP::ValueArg<int> moveNumEndArg("","move-num-end","End sgf move num range to analyze, inclusive",false,-1,"MOVENUM");
 
-    TCLAP::ValueArg<string> printBranchArg("","print-branch","Move branch in search tree to print",false,string(),"MOVE MOVE ...");
     TCLAP::ValueArg<string> printArg("p","print","Alias for -print-branch",false,string(),"MOVE MOVE ...");
-    TCLAP::ValueArg<string> extraMovesArg("","extra-moves","Extra moves to force-play before doing search",false,string(),"MOVE MOVE ...");
     TCLAP::ValueArg<string> extraArg("e","extra","Alias for -extra-moves",false,string(),"MOVE MOVE ...");
-    TCLAP::ValueArg<string> avoidMovesArg("","avoid-moves","Avoid moves in search",false,string(),"MOVE MOVE ...");
-    TCLAP::ValueArg<string> hintLocArg("","hint-loc","Hint loc",false,string(),"MOVE");
     TCLAP::ValueArg<long> visitsArg("v","visits","Set the number of visits",false,-1,"VISITS");
     TCLAP::ValueArg<int> threadsArg("t","threads","Set the number of threads",false,-1,"THREADS");
-    TCLAP::ValueArg<float> overrideKomiArg("","override-komi","Artificially set komi",false,std::numeric_limits<float>::quiet_NaN(),"KOMI");
-    TCLAP::ValueArg<string> overrideRulesArg("","override-rules","Artifically set rules",false,string(),"RULES");
-    TCLAP::SwitchArg printOwnershipArg("","print-ownership","Print ownership");
-    TCLAP::SwitchArg printRootNNValuesArg("","print-root-nn-values","Print root nn values");
-    TCLAP::SwitchArg printPolicyArg("","print-policy","Print policy");
-    TCLAP::SwitchArg printLogPolicyArg("","print-log-policy","Print log policy");
-    TCLAP::SwitchArg printDirichletShapeArg("","print-dirichlet-shape","Print dirichlet shape");
-    TCLAP::SwitchArg printScoreNowArg("","print-score-now","Print score now");
-    TCLAP::SwitchArg printRootEndingBonusArg("","print-root-ending-bonus","Print root ending bonus now");
-    TCLAP::SwitchArg printLeadArg("","print-lead","Compute and print lead");
-    TCLAP::SwitchArg printAvgShorttermErrorArg("","print-avg-shortterm-error","Compute and print avgShorttermError");
-    TCLAP::SwitchArg printSharpScoreArg("","print-sharp-score","Compute and print sharp weighted score");
-    TCLAP::SwitchArg printGraphArg("","print-graph","Print graph structure of the search");
-    TCLAP::SwitchArg printJsonArg("","print-json","Print analysis json of the search");
-    TCLAP::ValueArg<int> printMaxDepthArg("","print-max-depth","How deep to print",false,1,"DEPTH");
-    TCLAP::SwitchArg rawNNArg("","raw-nn","Perform single raw neural net eval");
-    TCLAP::ValueArg<string> dumpNpzInputToArg("","dump-npz-input-to","Dump the nn input tensor to npz file",false,string(),"NPZFILE");
     cmd.add(sgfFileArg);
     cmd.add(moveNumArg);
-    cmd.add(moveNumEndArg);
+    cmd.bindValue(moveNumEnd, "move-num-end","End sgf move num range to analyze, inclusive",false,-1,"MOVENUM");
 
     cmd.setShortUsageArgLimit();
 
     cmd.addOverrideConfigArg();
 
-    cmd.add(printBranchArg);
+    cmd.bindValue(printBranch, "print-branch","Move branch in search tree to print",false,string(),"MOVE MOVE ...");
     cmd.add(printArg);
-    cmd.add(extraMovesArg);
+    cmd.bindValue(extraMoves, "extra-moves","Extra moves to force-play before doing search",false,string(),"MOVE MOVE ...");
     cmd.add(extraArg);
-    cmd.add(avoidMovesArg);
-    cmd.add(hintLocArg);
+    cmd.bindValue(avoidMoves, "avoid-moves","Avoid moves in search",false,string(),"MOVE MOVE ...");
+    cmd.bindValue(hintLoc, "hint-loc","Hint loc",false,string(),"MOVE");
     cmd.add(visitsArg);
     cmd.add(threadsArg);
-    cmd.add(overrideKomiArg);
-    cmd.add(overrideRulesArg);
-    cmd.add(printOwnershipArg);
-    cmd.add(printRootNNValuesArg);
-    cmd.add(printPolicyArg);
-    cmd.add(printLogPolicyArg);
-    cmd.add(printDirichletShapeArg);
-    cmd.add(printScoreNowArg);
-    cmd.add(printRootEndingBonusArg);
-    cmd.add(printLeadArg);
-    cmd.add(printAvgShorttermErrorArg);
-    cmd.add(printSharpScoreArg);
-    cmd.add(printGraphArg);
-    cmd.add(printJsonArg);
-    cmd.add(printMaxDepthArg);
-    cmd.add(rawNNArg);
-    cmd.add(dumpNpzInputToArg);
+    cmd.bindValue(overrideKomi, "override-komi","Artificially set komi",false,std::numeric_limits<float>::quiet_NaN(),"KOMI");
+    cmd.bindValue(overrideRules, "override-rules","Artifically set rules",false,string(),"RULES");
+    cmd.bindSwitch(printOwnership, "print-ownership","Print ownership");
+    cmd.bindSwitch(printRootNNValues, "print-root-nn-values","Print root nn values");
+    cmd.bindSwitch(printPolicy, "print-policy","Print policy");
+    cmd.bindSwitch(printLogPolicy, "print-log-policy","Print log policy");
+    cmd.bindSwitch(printDirichletShape, "print-dirichlet-shape","Print dirichlet shape");
+    cmd.bindSwitch(printScoreNow, "print-score-now","Print score now");
+    cmd.bindSwitch(printRootEndingBonus, "print-root-ending-bonus","Print root ending bonus now");
+    cmd.bindSwitch(printLead, "print-lead","Compute and print lead");
+    cmd.bindSwitch(printAvgShorttermError, "print-avg-shortterm-error","Compute and print avgShorttermError");
+    cmd.bindSwitch(printSharpScore, "print-sharp-score","Compute and print sharp weighted score");
+    cmd.bindSwitch(printGraph, "print-graph","Print graph structure of the search");
+    cmd.bindSwitch(printJson, "print-json","Print analysis json of the search");
+    cmd.bindValue(printMaxDepth, "print-max-depth","How deep to print",false,1,"DEPTH");
+    cmd.bindSwitch(rawNN, "raw-nn","Perform single raw neural net eval");
+    cmd.bindValue(dumpNpzInputTo, "dump-npz-input-to","Dump the nn input tensor to npz file",false,string(),"NPZFILE");
     cmd.parseArgs(args);
 
     modelFile = cmd.getModelFile();
     humanModelFile = cmd.getHumanModelFile();
     sgfFile = sgfFileArg.getValue();
     moveNumStart = moveNumArg.getValue();
-    moveNumEnd = moveNumEndArg.getValue();
-    printBranch = printBranchArg.getValue();
     string print = printArg.getValue();
-    extraMoves = extraMovesArg.getValue();
     string extra = extraArg.getValue();
-    avoidMoves = avoidMovesArg.getValue();
-    hintLoc = hintLocArg.getValue();
     maxVisits = (int64_t)visitsArg.getValue();
     numThreads = threadsArg.getValue();
-    overrideKomi = overrideKomiArg.getValue();
-    overrideRules = overrideRulesArg.getValue();
-    printOwnership = printOwnershipArg.getValue();
-    printRootNNValues = printRootNNValuesArg.getValue();
-    printPolicy = printPolicyArg.getValue();
-    printLogPolicy = printLogPolicyArg.getValue();
-    printDirichletShape = printDirichletShapeArg.getValue();
-    printScoreNow = printScoreNowArg.getValue();
-    printRootEndingBonus = printRootEndingBonusArg.getValue();
-    printLead = printLeadArg.getValue();
-    printAvgShorttermError = printAvgShorttermErrorArg.getValue();
-    printSharpScore = printSharpScoreArg.getValue();
-    printGraph = printGraphArg.getValue();
-    printJson = printJsonArg.getValue();
-    printMaxDepth = printMaxDepthArg.getValue();
-    rawNN = rawNNArg.getValue();
-    dumpNpzInputTo = dumpNpzInputToArg.getValue();
 
     if(!isnan(overrideKomi) && !Rules::komiIsIntOrHalfInt(overrideKomi)) {
       cerr << "Error: -override-komi must be an integer or half-integer" << endl;
@@ -171,10 +127,6 @@ int MainCmds::evalsgf(const vector<string>& args) {
 
     cmd.getConfig(cfg);
   }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
-  }
 
   //Parse rules -------------------------------------------------------------------
   Rules defaultRules = Rules::getTrompTaylorish();
@@ -193,8 +145,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
   auto setUpBoardUsingRules = [&board,&nextPla,&hist,overrideKomi,&sgf,&extraMoves,&historyModes](const Rules& initialRules, int moveNum) {
     //Set up before replaying moves so any adjudication during replay is consistent with the searches.
     //Moves are replayed below without preventing cleanup phases, so also start in any recorded cleanup phase.
-    const bool useBeganInEncorePhase = true;
-    sgf->setupInitialBoardAndHist(initialRules, board, nextPla, hist, historyModes, useBeganInEncorePhase);
+    sgf->setupInitialBoardAndHist(initialRules, board, nextPla, hist, historyModes, /*useBeganInEncorePhase=*/true);
     vector<Move>& moves = sgf->moves;
 
     if(!isnan(overrideKomi)) {
@@ -211,8 +162,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
     sgf->playMovesTolerant(board,nextPla,hist,moveNum,false);
 
     vector<Loc> extraMoveLocs = Location::parseSequence(extraMoves,board);
-    for(size_t i = 0; i<extraMoveLocs.size(); i++) {
-      Loc loc = extraMoveLocs[i];
+    for(Loc loc: extraMoveLocs) {
       if(!hist.isLegal(board,loc,nextPla)) {
         cerr << board << endl;
         cerr << "Extra illegal move for " << PlayerIO::colorToChar(nextPla) << ": " << Location::toString(loc,board) << endl;
@@ -244,8 +194,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
 
   //Load neural net and start bot------------------------------------------
 
-  const bool logToStdoutDefault = true;
-  Logger logger(&cfg, logToStdoutDefault);
+  Logger logger(&cfg, /*logToStdoutDefault=*/true);
   logger.write("Engine starting...");
 
   bool hasHumanModel = humanModelFile != "";
@@ -276,21 +225,12 @@ int MainCmds::evalsgf(const vector<string>& args) {
   NNEvaluator* humanEval = NULL;
   {
     Setup::initializeSession(cfg);
-    int expectedConcurrentEvals = params.numThreads;
-    bool defaultRequireExactNNLen = true;
-    bool disableFP16 = false;
-    string expectedSha256 = "";
-    nnEval = Setup::initializeNNEvaluator(
-      modelFile,modelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-      board.x_size,board.y_size,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-      Setup::SETUP_FOR_GTP
-    );
+    const Setup::LocalModelSetup models{
+      cfg,logger,seedRand,params.numThreads,Setup::SETUP_FOR_GTP,board.x_size,board.y_size,true
+    };
+    nnEval = models.load(modelFile);
     if(humanModelFile != "") {
-      humanEval = Setup::initializeNNEvaluator(
-        humanModelFile,humanModelFile,expectedSha256,cfg,logger,seedRand,expectedConcurrentEvals,
-        board.x_size,board.y_size,Setup::MaxBatchSizeRequest::fromConcurrency(),defaultRequireExactNNLen,disableFP16,
-        Setup::SETUP_FOR_GTP
-      );
+      humanEval = models.load(humanModelFile);
     }
   }
   logger.write("Loaded neural net");
@@ -427,8 +367,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
       Board copy = board;
       BoardHistory copyHist = hist;
       Player pla = nextPla;
-      for(int i = 0; i<options.branch_.size(); i++) {
-        Loc loc = options.branch_[i];
+      for(Loc loc: options.branch_) {
         if(!copyHist.isLegal(copy,loc,pla)) {
           cerr << board << endl;
           cerr << "Branch Illegal move for " << PlayerIO::colorToChar(pla) << ": " << Location::toString(loc,board) << endl;
@@ -461,8 +400,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
     }
 
     if(printRootNNValues) {
-      const NNOutput* nnOutput = search->rootNode->getNNOutput();
-      if(nnOutput != NULL) {
+      if(const NNOutput* nnOutput = search->rootNode->getNNOutput(); nnOutput != NULL) {
         cout << "White win: " << nnOutput->whiteWinProb << endl;
         cout << "White loss: " << nnOutput->whiteLossProb << endl;
         cout << "White noresult: " << nnOutput->whiteNoResultProb << endl;
@@ -491,7 +429,6 @@ int MainCmds::evalsgf(const vector<string>& args) {
     //     cout << values << endl;
     // }
 
-
     if(printSharpScore) {
       double ret = 0.0;
       bool suc = search->getSharpScore(NULL,ret);
@@ -516,14 +453,12 @@ int MainCmds::evalsgf(const vector<string>& args) {
         cout << "Pass " << Global::strprintf("%5.2f",prob*100) << endl;
       };
 
-      const NNOutput* nnOutput = search->rootNode->getNNOutput();
-      if(nnOutput != NULL) {
+      if(const NNOutput* nnOutput = search->rootNode->getNNOutput(); nnOutput != NULL) {
         const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
         cout << "Root policy: " << endl;
         doPrintPolicy(policyProbs, nnOutput->nnXLen, nnOutput->nnYLen);
       }
-      const NNOutput* humanOutput = search->rootNode->getHumanOutput();
-      if(humanOutput != NULL) {
+      if(const NNOutput* humanOutput = search->rootNode->getHumanOutput(); humanOutput != NULL) {
         const float* policyProbs = humanOutput->getPolicyProbsMaybeNoised();
         cout << "Root human policy: " << endl;
         doPrintPolicy(policyProbs, humanOutput->nnXLen, humanOutput->nnYLen);
@@ -546,14 +481,12 @@ int MainCmds::evalsgf(const vector<string>& args) {
         cout << "Pass " << Global::strprintf("%+5.2f",log(prob)) << endl;
       };
 
-      const NNOutput* nnOutput = search->rootNode->getNNOutput();
-      if(nnOutput != NULL) {
+      if(const NNOutput* nnOutput = search->rootNode->getNNOutput(); nnOutput != NULL) {
         const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
         cout << "Root policy: " << endl;
         doPrintLogPolicy(policyProbs, nnOutput->nnXLen, nnOutput->nnYLen);
       }
-      const NNOutput* humanOutput = search->rootNode->getHumanOutput();
-      if(humanOutput != NULL) {
+      if(const NNOutput* humanOutput = search->rootNode->getHumanOutput(); humanOutput != NULL) {
         const float* policyProbs = humanOutput->getPolicyProbsMaybeNoised();
         cout << "Root human policy: " << endl;
         doPrintLogPolicy(policyProbs, humanOutput->nnXLen, humanOutput->nnYLen);
@@ -561,8 +494,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
     }
 
     if(printDirichletShape) {
-      const NNOutput* nnOutput = search->rootNode->getNNOutput();
-      if(nnOutput != NULL) {
+      if(const NNOutput* nnOutput = search->rootNode->getNNOutput(); nnOutput != NULL) {
         const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
         double alphaDistr[NNPos::MAX_NN_POLICY_SIZE];
         int policySize = NNPos::getPolicySize(nnOutput->nnXLen, nnOutput->nnYLen);
@@ -714,9 +646,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
       cout << "Wrote to " << dumpNpzInputTo << endl;
 
       NNResultBuf buf;
-      bool skipCache = true;
-      bool includeOwnerMap = true;
-      nnEval->evaluate(board,hist,nextPla,nnInputParams,buf,skipCache,includeOwnerMap);
+      nnEval->evaluate(board,hist,nextPla,nnInputParams,buf,/*skipCache=*/true,/*includeOwnerMap=*/true);
       buf.result->debugPrint(cout,board);
     }
 
@@ -724,8 +654,7 @@ int MainCmds::evalsgf(const vector<string>& args) {
   }
 
   delete nnEval;
-  if(humanEval != NULL)
-    delete humanEval;
+  delete humanEval;
   NeuralNet::globalCleanup();
   ScoreValue::freeTables();
 

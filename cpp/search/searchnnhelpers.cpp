@@ -160,8 +160,7 @@ bool Search::initNodeNNOutput(
     // Store human result first, so that the presence of the main result guarantees
     // that the human result exists in the case we have a human evaluator.
     if(humanResult != NULL) {
-      bool humanSuc = node.storeHumanOutputIfNull(humanResult);
-      if(!humanSuc)
+      if(!node.storeHumanOutputIfNull(humanResult))
         delete humanResult;
     }
     bool suc = node.storeNNOutputIfNull(result);
@@ -187,8 +186,7 @@ bool Search::maybeRecomputeExistingNNOutput(
     //We accept this and tolerate that for a few iterations potentially we will be using the OLD policy - without noise,
     //or without root temperature, etc.
     //Or if we have none of those things, then we'll not end up updating anything except the age, which is okay too.
-    uint32_t oldAge = node.nodeAge.exchange(searchNodeAge,std::memory_order_acq_rel);
-    if(oldAge < searchNodeAge) {
+    if(uint32_t oldAge = node.nodeAge.exchange(searchNodeAge,std::memory_order_acq_rel); oldAge < searchNodeAge) {
       NNOutput* nnOutput = node.getNNOutput();
       NNOutput* humanOutput = node.getHumanOutput();
       testAssert(nnOutput != NULL);
@@ -211,8 +209,7 @@ bool Search::maybeRecomputeExistingNNOutput(
         //Symmetry averaging skips the cache on its own when it does symmetry sampling without replacement
         //The optimism is part of the nn hash
         //When pre-root history is ignored at the root, maxHistory is 0 and the nn cache distinguishes 0 from nonzero.
-        const bool skipCache = false;
-        initNodeNNOutput(thread,node,isRoot,skipCache,true);
+        initNodeNNOutput(thread,node,isRoot,/*skipCache=*/false,true);
         recomputeHappened = true;
       }
       //We also need to recompute the root nn if we have root noise or temperature and that's missing.

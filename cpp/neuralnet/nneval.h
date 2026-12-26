@@ -29,14 +29,12 @@ class NNCacheTable {
  private:
   struct Bucket {
     // Low 32 bits of hash1 of each occupied slot, so that a lookup only dereferences an entry whose tag matches.
-    uint32_t tags[BUCKET_SIZE];
+    uint32_t tags[BUCKET_SIZE]{};
     // Value of the bucket's clock at the slot's last use. Ages are unsigned differences from the clock, so wraparound
     // can only matter for a slot unused for 2^32 uses of its bucket, and then only affects which slot is replaced.
-    uint32_t lastUsed[BUCKET_SIZE];
-    uint32_t clock;
+    uint32_t lastUsed[BUCKET_SIZE]{};
+    uint32_t clock = 0;
     std::shared_ptr<NNOutput> ptrs[BUCKET_SIZE];
-    Bucket();
-    ~Bucket();
   };
 
   Bucket* buckets;
@@ -61,20 +59,20 @@ class NNCacheTable {
 
 // Each thread should allocate and re-use one of these
 struct NNResultBuf {
-  std::condition_variable clientWaitingForResult;
-  std::mutex resultMutex;
-  bool hasResult;
-  bool includeOwnerMap;
-  int boardXSizeForServer;
-  int boardYSizeForServer;
-  std::vector<float> rowSpatialBuf;
-  std::vector<float> rowGlobalBuf;
-  std::vector<float> rowMetaBuf;
-  bool hasRowMeta;
-  std::shared_ptr<NNOutput> result;
-  bool errorLogLockout; // error flag to restrict log to 1 error to prevent spam
-  int symmetry; // The symmetry to use for this eval
-  double policyOptimism; // The policy optimism to use for this eval
+  std::condition_variable clientWaitingForResult{};
+  std::mutex resultMutex{};
+  bool hasResult = false;
+  bool includeOwnerMap = false;
+  int boardXSizeForServer = 0;
+  int boardYSizeForServer = 0;
+  std::vector<float> rowSpatialBuf{};
+  std::vector<float> rowGlobalBuf{};
+  std::vector<float> rowMetaBuf{};
+  bool hasRowMeta = false;
+  std::shared_ptr<NNOutput> result = nullptr;
+  bool errorLogLockout = false; // error flag to restrict log to 1 error to prevent spam
+  int symmetry = NNInputs::SYMMETRY_NOTSPECIFIED; // Use the configured default or random symmetry if unspecified
+  double policyOptimism = 0.0; // The policy optimism to use for this eval
 
   NNResultBuf();
   ~NNResultBuf();
@@ -141,42 +139,42 @@ class NNEvaluator {
   NNEvaluator(const NNEvaluator& other) = delete;
   NNEvaluator& operator=(const NNEvaluator& other) = delete;
 
-  std::string getModelName() const;
-  std::string getModelFileName() const;
-  std::string getInternalModelName() const;
+  std::string getModelName() const { return modelName; }
+  std::string getModelFileName() const { return modelFileName; }
+  std::string getInternalModelName() const { return internalModelName; }
   std::string getAbbrevInternalModelName() const;
-  Logger* getLogger();
-  bool isNeuralNetLess() const;
+  Logger* getLogger() { return logger; }
+  bool isNeuralNetLess() const { return debugSkipNeuralNet; }
   // The build-time max batch size: backend buffers are allocated for this many rows, and
   // fixed-shape backends (NeuralNet::BatchPolicy::FixedShape) pad every inference up to exactly
   // this many rows, so it is also the one input shape their sessions get compiled for.
-  int getMaxBatchSize() const;
+  int getMaxBatchSize() const { return maxBatchSize; }
   // An additional cap, at most maxBatchSize, on how many queued queries the server threads will
   // actually send in each batch. On fixed-shape backends lowering this below maxBatchSize only
   // wastes padding rows, since the batch still runs maxBatchSize rows of compute. To genuinely
   // run smaller batches there, recreate the NNEvaluator with a smaller maxBatchSize, as the
   // benchmark does.
-  int getMaxRowsToSendPerBatch() const;
+  int getMaxRowsToSendPerBatch() const { return maxRowsToSendPerBatch.load(std::memory_order_acquire); }
   void setMaxRowsToSendPerBatch(int maxRows);
-  bool requiresSGFMetadata() const;
+  bool requiresSGFMetadata() const { return numInputMetaChannels > 0; }
 
-  int getNumGpus() const;
-  int getNumServerThreads() const;
+  int getNumGpus() const { return numEffectiveDevices; }
+  int getNumServerThreads() const { return (int)gpuIdxByServerThread.size(); }
   std::set<int> getGpuIdxs() const;
   // One entry per server thread, in thread order, -1 meaning the backend's default device.
-  const std::vector<int>& getGpuIdxByServerThread() const;
-  int getNNXLen() const;
-  int getNNYLen() const;
-  bool getRequireExactNNLen() const;
-  int getModelVersion() const;
+  const std::vector<int>& getGpuIdxByServerThread() const { return gpuIdxByServerThread; }
+  int getNNXLen() const { return nnXLen; }
+  int getNNYLen() const { return nnYLen; }
+  bool getRequireExactNNLen() const { return requireExactNNLen; }
+  int getModelVersion() const { return modelVersion; }
   double getTrunkSpatialConvDepth() const;
   int64_t getNumModelParameters() const;
   bool modelHasAnyTransformerBlocks() const;
   bool modelHasAnyNestedBottleneckBlocks() const;
-  enabled_t getUsingFP16Mode() const;
+  enabled_t getUsingFP16Mode() const { return usingFP16Mode; }
 
   // Check if the loaded neural net supports shorttermError fields
-  bool supportsShorttermError() const;
+  bool supportsShorttermError() const { return modelVersion >= 9; }
 
   // Whether the loaded model declares that it expects pass-alive area input features to be
   // computed as if multi-stone suicide were always legal, regardless of the actual suicide rule.
@@ -263,8 +261,8 @@ class NNEvaluator {
 
   // These are thread-safe. Setting them in the middle of operation might only affect future
   // neural net evals, rather than any in-flight.
-  bool getDoRandomize() const;
-  int getDefaultSymmetry() const;
+  bool getDoRandomize() const { return currentDoRandomize.load(std::memory_order_acquire); }
+  int getDefaultSymmetry() const { return currentDefaultSymmetry.load(std::memory_order_acquire); }
   void setDoRandomize(bool b);
   void setDefaultSymmetry(int s);
 
@@ -283,10 +281,10 @@ class NNEvaluator {
   );
 
   // Some stats
-  uint64_t numRowsProcessed() const;
-  uint64_t numBatchesProcessed() const;
+  uint64_t numRowsProcessed() const { return m_numRowsProcessed.load(std::memory_order_relaxed); }
+  uint64_t numBatchesProcessed() const { return m_numBatchesProcessed.load(std::memory_order_relaxed); }
   double averageProcessedBatchSize() const;
-  uint64_t numCacheHits() const;
+  uint64_t numCacheHits() const { return m_numCacheHits.load(std::memory_order_relaxed); }
 
   void clearStats();
 
@@ -303,46 +301,46 @@ class NNEvaluator {
   std::vector<int> gpuIdxByServerThread;
   const std::string randSeed;
   const bool debugSkipNeuralNet;
-  bool warmupForTiming;
+  bool warmupForTiming = false;
 
-  ComputeContext* computeContext;
-  LoadedModel* loadedModel;
-  NNCacheTable* nnCacheTable;
+  ComputeContext* computeContext = nullptr;
+  LoadedModel* loadedModel = nullptr;
+  NNCacheTable* nnCacheTable = nullptr;
   Logger* logger;
 
-  std::string internalModelName;
-  int modelVersion;
-  int inputsVersion;
-  int numInputMetaChannels;
+  std::string internalModelName{};
+  int modelVersion = -1;
+  int inputsVersion = -1;
+  int numInputMetaChannels = 0;
 
-  ModelPostProcessParams postProcessParams;
+  ModelPostProcessParams postProcessParams{};
 
-  int numServerThreadsEverSpawned;
-  std::vector<std::thread*> serverThreads;
+  int numServerThreadsEverSpawned = 0;
+  std::vector<std::thread*> serverThreads{};
 
   const int maxBatchSize;
   // NeuralNet::getNumEffectiveDevices at construction, see getNumGpus()
   const int numEffectiveDevices;
 
   // Counters for statistics
-  std::atomic<uint64_t> m_numRowsProcessed;
-  std::atomic<uint64_t> m_numBatchesProcessed;
-  std::atomic<uint64_t> m_numCacheHits;
+  std::atomic<uint64_t> m_numRowsProcessed{0};
+  std::atomic<uint64_t> m_numBatchesProcessed{0};
+  std::atomic<uint64_t> m_numCacheHits{0};
 
-  mutable std::mutex bufferMutex;
+  mutable std::mutex bufferMutex{};
 
   // Everything in this section is protected under bufferMutex--------------------------------------------
 
-  bool isKilled; // Flag used for killing server threads
-  int numServerThreadsStartingUp; // Counter for waiting until server threads are spawned
-  std::condition_variable mainThreadWaitingForSpawn; // Condvar for waiting until server threads are spawned
+  bool isKilled = false; // Flag used for killing server threads
+  int numServerThreadsStartingUp = 0; // Counter for waiting until server threads are spawned
+  std::condition_variable mainThreadWaitingForSpawn{}; // Condvar for waiting until server threads are spawned
 
   std::vector<int> serverThreadsIsUsingFP16;
 
-  int numOngoingEvals; // Current number of ongoing evals.
-  int numWaitingEvals; // Current number of things waiting for finish.
-  int numEvalsToAwaken; // Current number of things waitingForFinish that should be woken up. Used to avoid spurious wakeups.
-  std::condition_variable waitingForFinish; // Condvar for waiting for at least one ongoing eval to finish.
+  int numOngoingEvals = 0; // Current number of ongoing evals.
+  int numWaitingEvals = 0; // Current number of things waiting for finish.
+  int numEvalsToAwaken = 0; // Current number of things waitingForFinish that should be woken up. Used to avoid spurious wakeups.
+  std::condition_variable waitingForFinish{}; // Condvar for waiting for at least one ongoing eval to finish.
 
   //-------------------------------------------------------------------------------------------------
 
@@ -353,11 +351,11 @@ class NNEvaluator {
   std::atomic<int> maxRowsToSendPerBatch;
 
   // Queued up requests
-  ThreadSafeQueue<NNResultBuf*> queryQueue;
+  ThreadSafeQueue<NNResultBuf*> queryQueue{};
 
   // Makes one server thread build and warm up its compute handle before the others start theirs.
   // Recreated on each spawnServerThreads. See ComputeHandleStartupLatch in nneval.cpp.
-  std::unique_ptr<ComputeHandleStartupLatch> handleStartupLatch;
+  std::unique_ptr<ComputeHandleStartupLatch> handleStartupLatch{};
 
   // Fill buf.row{Spatial,Global,Meta}Buf from a position. Shared by evaluate() and warmup.
   void fillRowBufs(

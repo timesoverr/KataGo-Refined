@@ -2,140 +2,14 @@
 
 #include "../core/test.h"
 
-AnalysisData::AnalysisData()
-  :move(Board::NULL_LOC),
-   numVisits(0),
-   playSelectionValue(0.0),
-   lcb(0.0),
-   radius(0.0),
-   utility(0.0),
-   resultUtility(0.0),
-   scoreUtility(0.0),
-   winLossValue(0.0),
-   noResultValue(0.0),
-   policyPrior(0.0),
-   scoreMean(0.0),
-   scoreStdev(0.0),
-   lead(0.0),
-   ess(0.0),
-   weightFactor(0.0),
-   weightSum(0.0),
-   weightSqSum(0.0),
-   utilitySqAvg(0.0),
-   scoreMeanSqAvg(0.0),
-   childVisits(0),
-   childWeightSum(0.0),
-   order(0),
-   isSymmetryOf(Board::NULL_LOC),
-   symmetry(0),
-   pv(),
-   pvVisits(),
-   pvEdgeVisits(),
-   node(NULL)
-{}
+AnalysisData::AnalysisData() = default;
 
-AnalysisData::AnalysisData(const AnalysisData& other)
-  :move(other.move),
-   numVisits(other.numVisits),
-   playSelectionValue(other.playSelectionValue),
-   lcb(other.lcb),
-   radius(other.radius),
-   utility(other.utility),
-   resultUtility(other.resultUtility),
-   scoreUtility(other.scoreUtility),
-   winLossValue(other.winLossValue),
-   noResultValue(other.noResultValue),
-   policyPrior(other.policyPrior),
-   scoreMean(other.scoreMean),
-   scoreStdev(other.scoreStdev),
-   lead(other.lead),
-   ess(other.ess),
-   weightFactor(other.weightFactor),
-   weightSum(other.weightSum),
-   weightSqSum(other.weightSqSum),
-   utilitySqAvg(other.utilitySqAvg),
-   scoreMeanSqAvg(other.scoreMeanSqAvg),
-   childVisits(other.childVisits),
-   childWeightSum(other.childWeightSum),
-   order(other.order),
-   isSymmetryOf(other.isSymmetryOf),
-   symmetry(other.symmetry),
-   pv(other.pv),
-   pvVisits(other.pvVisits),
-   pvEdgeVisits(other.pvEdgeVisits),
-   node(other.node)
-{}
+AnalysisData::AnalysisData(const AnalysisData&) = default;
+AnalysisData::AnalysisData(AnalysisData&&) noexcept = default;
+AnalysisData::~AnalysisData() = default;
+AnalysisData& AnalysisData::operator=(const AnalysisData&) = default;
 
-AnalysisData::AnalysisData(AnalysisData&& other) noexcept
-  :move(other.move),
-   numVisits(other.numVisits),
-   playSelectionValue(other.playSelectionValue),
-   lcb(other.lcb),
-   radius(other.radius),
-   utility(other.utility),
-   resultUtility(other.resultUtility),
-   scoreUtility(other.scoreUtility),
-   winLossValue(other.winLossValue),
-   noResultValue(other.noResultValue),
-   policyPrior(other.policyPrior),
-   scoreMean(other.scoreMean),
-   scoreStdev(other.scoreStdev),
-   lead(other.lead),
-   ess(other.ess),
-   weightFactor(other.weightFactor),
-   weightSum(other.weightSum),
-   weightSqSum(other.weightSqSum),
-   utilitySqAvg(other.utilitySqAvg),
-   scoreMeanSqAvg(other.scoreMeanSqAvg),
-   childVisits(other.childVisits),
-   childWeightSum(other.childWeightSum),
-   order(other.order),
-   isSymmetryOf(other.isSymmetryOf),
-   symmetry(other.symmetry),
-   pv(std::move(other.pv)),
-   pvVisits(std::move(other.pvVisits)),
-   pvEdgeVisits(std::move(other.pvEdgeVisits)),
-   node(other.node)
-{}
-
-AnalysisData::~AnalysisData()
-{}
-
-AnalysisData& AnalysisData::operator=(const AnalysisData& other) {
-  if(this == &other)
-    return *this;
-  move = other.move;
-  numVisits = other.numVisits;
-  playSelectionValue = other.playSelectionValue;
-  lcb = other.lcb;
-  radius = other.radius;
-  utility = other.utility;
-  resultUtility = other.resultUtility;
-  scoreUtility = other.scoreUtility;
-  winLossValue = other.winLossValue;
-  noResultValue = other.noResultValue;
-  policyPrior = other.policyPrior;
-  scoreMean = other.scoreMean;
-  scoreStdev = other.scoreStdev;
-  lead = other.lead;
-  ess = other.ess;
-  weightFactor = other.weightFactor;
-  weightSum = other.weightSum;
-  weightSqSum = other.weightSqSum;
-  utilitySqAvg = other.utilitySqAvg;
-  scoreMeanSqAvg = other.scoreMeanSqAvg;
-  childVisits = other.childVisits;
-  childWeightSum = other.childWeightSum;
-  order = other.order;
-  isSymmetryOf = other.isSymmetryOf;
-  symmetry = other.symmetry;
-  pv = other.pv;
-  pvVisits = other.pvVisits;
-  pvEdgeVisits = other.pvEdgeVisits;
-  node = other.node;
-  return *this;
-}
-
+// Preserve the PV even if a caller moves an entry onto itself.
 AnalysisData& AnalysisData::operator=(AnalysisData&& other) noexcept {
   if(this == &other)
     return *this;
@@ -199,30 +73,7 @@ bool AnalysisData::pvContainsPass() const {
   return false;
 }
 
-void AnalysisData::writePV(std::ostream& out, const Board& board) const {
-  for(int j = 0; j<pv.size(); j++) {
-    if(j > 0)
-      out << " ";
-    out << Location::toString(pv[j],board);
-  }
-}
-
-void AnalysisData::writePVVisits(std::ostream& out) const {
-  for(int j = 0; j<pvVisits.size(); j++) {
-    if(j > 0)
-      out << " ";
-    out << pvVisits[j];
-  }
-}
-void AnalysisData::writePVEdgeVisits(std::ostream& out) const {
-  for(int j = 0; j<pvEdgeVisits.size(); j++) {
-    if(j > 0)
-      out << " ";
-    out << pvEdgeVisits[j];
-  }
-}
-
-//Includes the move that ends the phase, the same as writePVUpToPhaseEnd.
+// Includes the move that ends the phase.
 int AnalysisData::getPVLenUpToPhaseEnd(const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const {
   Board board(initialBoard);
   BoardHistory hist(initialHist);
@@ -236,52 +87,68 @@ int AnalysisData::getPVLenUpToPhaseEnd(const Board& initialBoard, const BoardHis
   return (int)pv.size();
 }
 
-void AnalysisData::writePVUpToPhaseEnd(std::ostream& out, const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const {
-  Board board(initialBoard);
-  BoardHistory hist(initialHist);
-  Player nextPla = initialPla;
-  for(int j = 0; j<pv.size(); j++) {
+int AnalysisData::getPVLenForDisplay(const Board& board, const BoardHistory& hist, Player pla, bool preventEncore) const {
+  return (!preventEncore || !pvContainsPass()) ? (int)pv.size() : getPVLenUpToPhaseEnd(board,hist,pla);
+}
+
+static void writeMoves(std::ostream& out, const Board& board, const std::vector<Loc>& moves, size_t len) {
+  for(size_t j = 0; j < len; j++) {
     if(j > 0)
       out << " ";
-    out << Location::toString(pv[j],board);
-
-    hist.makeBoardMoveAssumeLegal(board,pv[j],nextPla,NULL);
-    nextPla = getOpp(nextPla);
-    if(hist.encorePhase != initialHist.encorePhase)
-      break;
+    out << Location::toString(moves[j],board);
   }
 }
 
-void AnalysisData::writePVVisitsUpToPhaseEnd(std::ostream& out, const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const {
-  Board board(initialBoard);
-  BoardHistory hist(initialHist);
-  Player nextPla = initialPla;
+static void writeCounts(std::ostream& out, const std::vector<int64_t>& counts, size_t len) {
+  for(size_t j = 0; j < len; j++) {
+    if(j > 0)
+      out << " ";
+    out << counts[j];
+  }
+}
+
+void AnalysisData::writeGTPPV(
+  std::ostream& out, const Board& board, const BoardHistory& hist, Player pla,
+  bool preventEncore, bool showVisits, bool showEdgeVisits
+) const {
+  // All three lists stop at the same move. Replay a pass-containing PV at most once.
+  const size_t len = getPVLenForDisplay(board,hist,pla,preventEncore);
+  out << " pv ";
+  writeMoves(out,board,pv,len);
+  if(showVisits) {
+    testAssert(pvVisits.size() == pv.size());
+    out << " pvVisits ";
+    writeCounts(out,pvVisits,len);
+  }
+  if(showEdgeVisits) {
+    testAssert(pvEdgeVisits.size() == pv.size());
+    out << " pvEdgeVisits ";
+    writeCounts(out,pvEdgeVisits,len);
+  }
+}
+
+void AnalysisData::writePV(std::ostream& out, const Board& board) const {
+  writeMoves(out,board,pv,pv.size());
+}
+
+void AnalysisData::writePVVisits(std::ostream& out) const {
+  writeCounts(out,pvVisits,pvVisits.size());
+}
+
+void AnalysisData::writePVEdgeVisits(std::ostream& out) const {
+  writeCounts(out,pvEdgeVisits,pvEdgeVisits.size());
+}
+
+void AnalysisData::writePVUpToPhaseEnd(std::ostream& out, const Board& board, const BoardHistory& hist, Player pla) const {
+  writeMoves(out,board,pv,getPVLenUpToPhaseEnd(board,hist,pla));
+}
+
+void AnalysisData::writePVVisitsUpToPhaseEnd(std::ostream& out, const Board& board, const BoardHistory& hist, Player pla) const {
   testAssert(pv.size() == pvVisits.size());
-  for(int j = 0; j<pv.size(); j++) {
-    if(j > 0)
-      out << " ";
-    out << pvVisits[j];
-
-    hist.makeBoardMoveAssumeLegal(board,pv[j],nextPla,NULL);
-    nextPla = getOpp(nextPla);
-    if(hist.encorePhase != initialHist.encorePhase)
-      break;
-  }
+  writeCounts(out,pvVisits,getPVLenUpToPhaseEnd(board,hist,pla));
 }
 
-void AnalysisData::writePVEdgeVisitsUpToPhaseEnd(std::ostream& out, const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const {
-  Board board(initialBoard);
-  BoardHistory hist(initialHist);
-  Player nextPla = initialPla;
+void AnalysisData::writePVEdgeVisitsUpToPhaseEnd(std::ostream& out, const Board& board, const BoardHistory& hist, Player pla) const {
   testAssert(pv.size() == pvEdgeVisits.size());
-  for(int j = 0; j<pv.size(); j++) {
-    if(j > 0)
-      out << " ";
-    out << pvEdgeVisits[j];
-
-    hist.makeBoardMoveAssumeLegal(board,pv[j],nextPla,NULL);
-    nextPla = getOpp(nextPla);
-    if(hist.encorePhase != initialHist.encorePhase)
-      break;
-  }
+  writeCounts(out,pvEdgeVisits,getPVLenUpToPhaseEnd(board,hist,pla));
 }

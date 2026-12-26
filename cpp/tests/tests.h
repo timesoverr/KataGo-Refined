@@ -153,6 +153,9 @@ namespace Tests {
   void runCollectFilesTests();
   void runLoadModelTests();
   void runNNCacheTableTests();
+#ifdef USE_OPENCL_BACKEND
+  void runOpenCLTuneParamsTests();
+#endif
 
   //testbook.cpp
   void runBookTests();

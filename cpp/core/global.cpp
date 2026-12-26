@@ -6,6 +6,8 @@
  */
 
 #include <cctype>
+#include <charconv>
+#include <type_traits>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -39,247 +41,106 @@ string Global::boolToString(bool b)
   return b ? string("true") : string("false");
 }
 
-string Global::charToString(char c)
-{
-  char buf[2];
-  buf[0] = c;
-  buf[1] = 0;
-  return string(buf);
+string Global::charToString(char c) {
+  return c == 0 ? string() : string(1,c);
 }
 
-string Global::intToString(int x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
+// Use the same locale and stream formatting for all numeric diagnostics.
+template<class T>
+static string formatNumber(T x, int precision = 6) {
+  ostringstream out;
+  out.precision(precision);
+  out << x;
+  return out.str();
 }
 
-string Global::floatToString(float x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
+string Global::intToString(int x) { return formatNumber(x); }
+string Global::floatToString(float x) { return formatNumber(x); }
+string Global::doubleToString(double x) { return formatNumber(x); }
+string Global::doubleToStringHighPrecision(double x) { return formatNumber(x,17); }
+string Global::int64ToString(int64_t x) { return formatNumber(x); }
+string Global::uint32ToString(uint32_t x) { return formatNumber(x); }
+string Global::uint64ToString(uint64_t x) { return formatNumber(x); }
+string Global::sizeToString(size_t x) { return formatNumber(x); }
+
+template<class UInt>
+static string fixedHex(UInt value) {
+  constexpr char digits[] = "0123456789ABCDEF";
+  string text(sizeof(UInt)*2,'0');
+  for(auto i = text.rbegin(); i != text.rend(); ++i) {
+    *i = digits[value & 0x0f];
+    value >>= 4;
+  }
+  return text;
 }
 
-string Global::doubleToString(double x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
-}
+string Global::uint32ToHexString(uint32_t x) { return fixedHex(x); }
+string Global::uint64ToHexString(uint64_t x) { return fixedHex(x); }
 
-string Global::doubleToStringHighPrecision(double x)
-{
-  stringstream ss;
-  ss.precision(17);
-  ss << x;
-  return ss.str();
-}
-
-string Global::int64ToString(int64_t x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
-}
-
-string Global::uint32ToString(uint32_t x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
-}
-
-string Global::uint64ToString(uint64_t x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
-}
-
-string Global::uint32ToHexString(uint32_t x)
-{
-  static const char* digits = "0123456789ABCDEF";
-  size_t hex_len = sizeof(uint32_t) * 2;
-  string s(hex_len,'0');
-  for(size_t i = 0; i < hex_len; i++)
-    s[hex_len-i-1] = digits[(x >> (i*4)) & 0x0f];
-  return s;
-}
-
-string Global::uint64ToHexString(uint64_t x)
-{
-  static const char* digits = "0123456789ABCDEF";
-  size_t hex_len = sizeof(uint64_t) * 2;
-  string s(hex_len,'0');
-  for(size_t i = 0; i < hex_len; i++)
-    s[hex_len-i-1] = digits[(x >> (i*4)) & 0x0f];
-  return s;
-}
-
-string Global::sizeToString(size_t x)
-{
-  stringstream ss;
-  ss << x;
-  return ss.str();
-}
-
-bool Global::tryStringToInt(const string& str, int& x)
-{
-  int val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    return false;
-  x = val;
-  return true;
-}
-
-int Global::stringToInt(const string& str)
-{
-  int val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    throw IOError(string("could not parse int: ") + str);
-  return val;
-}
-
-bool Global::tryStringToInt64(const string& str, int64_t& x)
-{
-  int64_t val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    return false;
-  x = val;
-  return true;
-}
-
-int64_t Global::stringToInt64(const string& str)
-{
-  int64_t val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    throw IOError(string("could not parse int: ") + str);
-  return val;
-}
-
-bool Global::tryStringToBool(const string& str, bool& x)
-{
-  string s = toLower(trim(str));
-  if(s == "false")
-  {x = false; return true;}
-  if(s == "true")
-  {x = true; return true;}
-  return false;
-}
-
-bool Global::stringToBool(const string& str)
-{
-  string s = toLower(trim(str));
-  if(s == "false")
-    return false;
-  if(s == "true")
-    return true;
-
-  throw IOError(string("could not parse bool: ") + str);
-  return false;
-}
-
-bool Global::tryStringToUInt64(const string& str, uint64_t& x)
-{
-  uint64_t val = 0;
-  string s = trim(str);
-  if(s.size() > 0 && s[0] == '-')
-    return false;
-  istringstream in(s);
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    return false;
-  x = val;
-  return true;
-}
-
-bool Global::tryHexStringToUInt64(const string& str, uint64_t& x)
-{
-  uint64_t val = 0;
-  for(char c: str) {
-    if(!(c >= '0' && c <= '9') &&
-       !(c >= 'A' && c <= 'F') &&
-       !(c >= 'a' && c <= 'f')
-    ) {
-      return false;
+// Fast path for plain decimal integers (e.g. board coordinates). Retain
+// stream parsing for whitespace, leading plus, locale and floating point.
+// Never update the caller's value when a conversion fails partway through.
+template<class T>
+static bool tryNumber(const string& text, T& result) {
+  T value = 0;
+  if constexpr(std::is_integral_v<T>) {
+    const char* end = text.data()+text.size();
+    const auto parsed = std::from_chars(text.data(),end,value);
+    if(parsed.ec == std::errc() && parsed.ptr == end) {
+      result = value;
+      return true;
     }
   }
-  istringstream in(str);
-  in >> std::hex >> val;
-  if(in.fail() || in.peek() != EOF)
+  const string trimmed = Global::trim(text);
+  if(std::is_unsigned_v<T> && !trimmed.empty() && trimmed[0] == '-')
     return false;
-  x = val;
+  istringstream in(trimmed);
+  if(!(in >> value) || in.peek() != EOF)
+    return false;
+  result = value;
   return true;
 }
 
-uint64_t Global::stringToUInt64(const string& str)
-{
-  uint64_t val;
-  bool suc = tryStringToUInt64(str,val);
-  if(!suc)
-    throw IOError(string("could not parse uint64: ") + str);
-  return val;
-}
+bool Global::tryStringToInt(const string& s, int& x) { return tryNumber(s,x); }
+bool Global::tryStringToInt64(const string& s, int64_t& x) { return tryNumber(s,x); }
+bool Global::tryStringToUInt64(const string& s, uint64_t& x) { return tryNumber(s,x); }
+bool Global::tryStringToFloat(const string& s, float& x) { return tryNumber(s,x); }
+bool Global::tryStringToDouble(const string& s, double& x) { return tryNumber(s,x); }
 
-uint64_t Global::hexStringToUInt64(const string& str)
-{
-  uint64_t val;
-  bool suc = tryHexStringToUInt64(str,val);
-  if(!suc)
-    throw IOError(string("could not parse uint64 from hex: ") + str);
-  return val;
-}
-
-bool Global::tryStringToFloat(const string& str, float& x)
-{
-  float val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
+bool Global::tryStringToBool(const string& str, bool& x) {
+  const string s = toLower(trim(str));
+  if(s != "true" && s != "false")
     return false;
-  x = val;
+  x = s == "true";
   return true;
 }
 
-float Global::stringToFloat(const string& str)
-{
-  float val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    throw IOError(string("could not parse float: ") + str);
-  return val;
-}
-
-bool Global::tryStringToDouble(const string& str, double& x)
-{
-  double val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
+bool Global::tryHexStringToUInt64(const string& str, uint64_t& x) {
+  // Base 16 only. As before, no whitespace, signs, or 0x prefix.
+  uint64_t value;
+  const char* end = str.data()+str.size();
+  const auto parsed = std::from_chars(str.data(),end,value,16);
+  if(parsed.ec != std::errc() || parsed.ptr != end)
     return false;
-  x = val;
+  x = value;
   return true;
 }
 
-double Global::stringToDouble(const string& str)
-{
-  double val = 0;
-  istringstream in(trim(str));
-  in >> val;
-  if(in.fail() || in.peek() != EOF)
-    throw IOError(string("could not parse double: ") + str);
-  return val;
+template<class T>
+static T parseRequired(const string& s, const char* type, bool (*parse)(const string&,T&)) {
+  T value;
+  if(!parse(s,value))
+    throw IOError(string("could not parse ") + type + ": " + s);
+  return value;
 }
+
+int Global::stringToInt(const string& s) { return parseRequired(s,"int",tryStringToInt); }
+int64_t Global::stringToInt64(const string& s) { return parseRequired(s,"int",tryStringToInt64); }
+uint64_t Global::stringToUInt64(const string& s) { return parseRequired(s,"uint64",tryStringToUInt64); }
+uint64_t Global::hexStringToUInt64(const string& s) { return parseRequired(s,"uint64 from hex",tryHexStringToUInt64); }
+float Global::stringToFloat(const string& s) { return parseRequired(s,"float",tryStringToFloat); }
+double Global::stringToDouble(const string& s) { return parseRequired(s,"double",tryStringToDouble); }
+bool Global::stringToBool(const string& s) { return parseRequired(s,"bool",tryStringToBool); }
 
 bool Global::isWhitespace(char c)
 {

@@ -17,22 +17,11 @@
 #include "../main.h"
 
 #include <chrono>
-#include <csignal>
+#include "../command/stopsignals.h"
 
 using namespace std;
 
-static std::atomic<bool> sigReceived(false);
-static std::atomic<bool> shouldStop(false);
-static void signalHandler(int signal)
-{
-  if(signal == SIGINT || signal == SIGTERM) {
-    sigReceived.store(true);
-    shouldStop.store(true);
-  }
-}
-
 //-----------------------------------------------------------------------------------------
-
 
 int MainCmds::selfplay(const vector<string>& args) {
   Board::initHash();
@@ -44,25 +33,20 @@ int MainCmds::selfplay(const vector<string>& args) {
   string modelsDir;
   string outputDir;
   int64_t maxGamesTotal = ((int64_t)1) << 62;
-  try {
+  {
     KataGoCommandLine cmd("Generate training data via self play.");
     cmd.addConfigFileArg("","");
     cmd.addOverrideConfigArg();
 
-    TCLAP::ValueArg<string> modelsDirArg("","models-dir","Dir to poll and load models from",true,string(),"DIR");
-    TCLAP::ValueArg<string> outputDirArg("","output-dir","Dir to output files",true,string(),"DIR");
     TCLAP::ValueArg<string> maxGamesTotalArg("","max-games-total","Terminate after this many games",false,string(),"NGAMES");
-    cmd.add(modelsDirArg);
-    cmd.add(outputDirArg);
+    cmd.bindValue(modelsDir, "models-dir","Dir to poll and load models from",true,string(),"DIR");
+    cmd.bindValue(outputDir, "output-dir","Dir to output files",true,string(),"DIR");
     cmd.add(maxGamesTotalArg);
     cmd.parseArgs(args);
 
-    modelsDir = modelsDirArg.getValue();
-    outputDir = outputDirArg.getValue();
     string maxGamesTotalStr = maxGamesTotalArg.getValue();
     if(maxGamesTotalStr != "") {
-      bool suc = Global::tryStringToInt64(maxGamesTotalStr,maxGamesTotal);
-      if(!suc || maxGamesTotal <= 0)
+      if(!(Global::tryStringToInt64(maxGamesTotalStr,maxGamesTotal)) || maxGamesTotal <= 0)
         throw StringError("-max-games-total must be a positive integer");
     }
 
@@ -75,10 +59,6 @@ int MainCmds::selfplay(const vector<string>& args) {
 
     cmd.getConfig(cfg);
     overrideConfigArgs = cmd.getOverrideConfigArgs();
-  }
-  catch (TCLAP::ArgException &e) {
-    cerr << "Error: " << e.error() << " for argument " << e.argId() << endl;
-    return 1;
   }
 
   MakeDir::make(outputDir);
@@ -113,8 +93,7 @@ int MainCmds::selfplay(const vector<string>& args) {
   const SearchParams baseParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_OTHER);
 
   //Initialize object for randomizing game settings and running games
-  const bool isDistributed = false;
-  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, isDistributed);
+  PlaySettings playSettings = PlaySettings::loadForSelfplay(cfg, /*isDistributed=*/false);
   GameRunner* gameRunner = new GameRunner(cfg, playSettings, logger);
   bool autoCleanupAllButLatestIfUnused = true;
   SelfplayManager* manager = new SelfplayManager(maxDataQueueSize, &logger, logGamesEvery, autoCleanupAllButLatestIfUnused);
@@ -143,9 +122,7 @@ int MainCmds::selfplay(const vector<string>& args) {
 
   if(!std::atomic_is_lock_free(&shouldStop))
     throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
-
+  installStopSignals();
 
   //Returns true if a new net was loaded.
   auto loadLatestNeuralNetIntoManager =
@@ -257,10 +234,8 @@ int MainCmds::selfplay(const vector<string>& args) {
   //Initialize the initial neural net
   {
     bool success = loadLatestNeuralNetIntoManager(NULL);
-    if(!success && shouldStop.load())
-      throw StringError("Stopped by a signal before the initial neural net was loaded");
-    if(!success)
-      throw StringError("Either could not load latest neural net or access/write appropriate directories");
+    StringError::raiseIf(!success && shouldStop.load(), "Stopped by a signal before the initial neural net was loaded");
+    StringError::raiseIf(!success, "Either could not load latest neural net or access/write appropriate directories");
   }
 
   //Check for unused config keys
@@ -318,8 +293,7 @@ int MainCmds::selfplay(const vector<string>& args) {
 
       FinishedGameData* gameData = NULL;
 
-      int64_t gameIdx = numGamesStarted.fetch_add(1,std::memory_order_acq_rel);
-      if(gameIdx < maxGamesTotal) {
+      if(int64_t gameIdx = numGamesStarted.fetch_add(1,std::memory_order_acq_rel); gameIdx < maxGamesTotal) {
         manager->countOneGameStarted(nnEval);
         MatchPairer::BotSpec botSpecB;
         botSpecB.botIdx = 0;

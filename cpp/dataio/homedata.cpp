@@ -115,8 +115,7 @@ string HomeData::getHomeDataDir(bool makeDir, const string& homeDataDirOverride)
   }
 
   string homeDataDir;
-  const char* home =  getenv("HOME");
-  if(home != NULL) {
+  if(const char* home =  getenv("HOME"); home != NULL) {
     homeDataDir = string(home) + "/.katago";
     if(makeDir) MakeDir::make(homeDataDir);
     return homeDataDir;
@@ -128,8 +127,7 @@ string HomeData::getHomeDataDir(bool makeDir, const string& homeDataDirOverride)
   char* buf = new char[bufSize];
   struct passwd pwd;
   struct passwd *result;
-  int err = getpwuid_r(getuid(), &pwd, buf, bufSize, &result);
-  if(err != 0) {
+  if(int err = getpwuid_r(getuid(), &pwd, buf, bufSize, &result); err != 0) {
     delete[] buf;
     throw StringError("Could not find home directory for reading/writing data, errno " + Global::intToString(err));
   }

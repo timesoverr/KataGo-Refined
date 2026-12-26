@@ -2552,6 +2552,7 @@ void Tests::runBoardStressTest() {
         }
         else {
           if(loc == Board::PASS_LOC) {
+            testAssert(!copy.isSuicide(loc,pla));
             testAssert(boardsSeemEqual(copy,board));
             testAssert(board.ko_loc == Board::NULL_LOC);
             passCount++;
@@ -2570,6 +2571,7 @@ void Tests::runBoardStressTest() {
             testAssert(board.getNumLiberties(loc) == copy.getNumLibertiesAfterPlay(loc,pla,1000));
             testAssert(std::min(2,board.getNumLiberties(loc)) == copy.getNumLibertiesAfterPlay(loc,pla,2));
             testAssert(std::min(4,board.getNumLiberties(loc)) == copy.getNumLibertiesAfterPlay(loc,pla,4));
+            testAssert(copy.getKoCaptureLoc(loc,pla) == board.ko_loc);
             if(board.ko_loc != Board::NULL_LOC) {
               koCaptureCount++;
               testAssert(copy.wouldBeKoCapture(loc,pla));

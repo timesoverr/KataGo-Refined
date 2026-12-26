@@ -6,11 +6,7 @@
 #include "../core/using.h"
 //------------------------
 
-FirstExploreEval::FirstExploreEval()
-  :avgWinLoss(0.0f),
-   avgScoreMean(0.0f),
-   cacheWeight(0.0f)
-{}
+FirstExploreEval::FirstExploreEval() = default;
 FirstExploreEval::FirstExploreEval(float avgWL, float avgSM, float w)
   :avgWinLoss(avgWL),
    avgScoreMean(avgSM),
@@ -18,14 +14,7 @@ FirstExploreEval::FirstExploreEval(float avgWL, float avgSM, float w)
 {}
 
 
-EvalCacheEntry::EvalCacheEntry()
-  :avgWinLoss(0.0f),
-   avgNoResult(0.0f),
-   avgScoreMean(0.0f),
-   avgLead(0.0f),
-   cacheWeight(0.0f),
-   firstExploreEvals()
-{}
+EvalCacheEntry::EvalCacheEntry() = default;
 
 EvalCacheTable::EvalCacheTable(int32_t numShards) {
   mutexPool = new MutexPool(numShards);
@@ -41,9 +30,7 @@ std::shared_ptr<EvalCacheEntry> EvalCacheTable::find(Hash128 graphHash) {
   std::lock_guard<std::mutex> lock(mutex);
 
   auto iter = entries[subMapIdx].find(graphHash);
-  if(iter == entries[subMapIdx].end())
-    return nullptr;
-  return iter->second;
+  return iter == entries[subMapIdx].end() ? nullptr : iter->second;
 }
 
 void EvalCacheTable::update(Hash128 graphHash, const SearchNode* node, int64_t evalCacheMinVisits, bool isRootNode) {
